@@ -1,0 +1,133 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    font-family: 'Plus Jakarta Sans', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
+  }
+
+  code, pre, kbd, samp, .font-mono {
+    font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Custom subtle scrollbar */
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: rgba(148, 163, 184, 0.2);
+    border-radius: 9999px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: rgba(148, 163, 184, 0.4);
+  }
+}
+
+/* The app's components share the original slate palette. Re-map those surface
+   utilities in light mode so every section, modal, and nested widget follows
+   the same theme without losing its accent colors. */
+html.light {
+  color-scheme: light;
+  background: #f3f6fb;
+}
+
+html.light body {
+  background-color: #f3f6fb;
+  color: #172033;
+}
+
+html.light [class~="bg-slate-950"],
+html.light [class*="bg-slate-950/"] {
+  background-color: #f4f7fb !important;
+}
+
+html.light [class~="bg-slate-900"],
+html.light [class*="bg-slate-900/"] {
+  background-color: #ffffff !important;
+}
+
+html.light [class~="bg-slate-800"],
+html.light [class*="bg-slate-800/"],
+html.light [class~="bg-slate-850"] {
+  background-color: #e9eef5 !important;
+}
+
+html.light [class~="bg-slate-700"],
+html.light [class*="bg-slate-700/"] {
+  background-color: #dce5ef !important;
+}
+
+html.light [class~="text-slate-100"],
+html.light [class~="text-slate-200"],
+html.light [class~="text-slate-300"] {
+  color: #263449 !important;
+}
+
+html.light [class~="text-slate-400"],
+html.light [class~="text-slate-500"] {
+  color: #58677c !important;
+}
+
+html.light [class~="text-slate-600"],
+html.light [class~="text-slate-700"] {
+  color: #344258 !important;
+}
+
+html.light [class~="border-slate-800"],
+html.light [class*="border-slate-800/"],
+html.light [class~="border-slate-700"],
+html.light [class*="border-slate-700/"],
+html.light [class~="border-slate-600"] {
+  border-color: #d3dce8 !important;
+}
+
+html.light [class~="divide-slate-800"] > :not(:first-child) {
+  border-color: #d3dce8 !important;
+}
+
+html.light [class*="from-slate-950"] {
+  --tw-gradient-from: #f4f7fb var(--tw-gradient-from-position) !important;
+}
+
+html.light [class*="via-slate-950"] {
+  --tw-gradient-via: #f4f7fb var(--tw-gradient-via-position) !important;
+}
+
+html.light [class*="to-slate-950"] {
+  --tw-gradient-to: #f4f7fb var(--tw-gradient-to-position) !important;
+}
+
+/* White headings on slate cards need dark ink in light mode, while white text
+   on vivid accent buttons remains white. */
+html.light [class*="bg-slate-950"].text-white,
+html.light [class*="bg-slate-900"].text-white,
+html.light [class*="bg-slate-800"].text-white,
+html.light [class*="bg-slate-950"] .text-white,
+html.light [class*="bg-slate-900"] .text-white,
+html.light [class*="bg-slate-800"] .text-white {
+  color: #172033 !important;
+}
+
+html.light [class*="hover:text-white"]:hover {
+  color: #172033 !important;
+}
+
+html.light input,
+html.light textarea,
+html.light select {
+  color-scheme: light;
+}
+
+html.light ::-webkit-scrollbar-thumb {
+  background: rgba(71, 85, 105, 0.3);
+}
+
+html.light ::-webkit-scrollbar-thumb:hover {
+  background: rgba(71, 85, 105, 0.5);
+}

@@ -1,0 +1,14 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+
+# Temporary page renders made while inspecting private course PDFs.
+.mat211-page-*.png
+
+# Generated, version-pinned browser compiler assets (copied from npm packages before dev/build).
+public/vendor/coding-runtimes/

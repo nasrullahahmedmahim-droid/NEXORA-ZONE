@@ -1,0 +1,842 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import React, { lazy, Suspense, useState, useEffect } from 'react';
+import type { User } from '@supabase/supabase-js';
+import { UserProfile, Course, StudySession, DocumentItem, AcademicCourseSelection } from './types';
+import { DEFAULT_PROFILE, storageService } from './services/storage';
+import { supabase, syncAccountData, startAccountDataSync, flushAccountData, clearSignedInAccountData } from './services/supabase';
+
+// Layout & Branding
+import { Navbar } from './components/layout/Navbar';
+import { Footer } from './components/layout/Footer';
+import { OpeningIntro } from './components/branding/OpeningIntro';
+import { LoginWelcomeIntro } from './components/branding/LoginWelcomeIntro';
+import { NexoraLogo } from './components/branding/NexoraLogo';
+
+// Modals
+import { AuthModal } from './components/modals/AuthModal';
+import { CurriculumImportModal } from './components/modals/CurriculumImportModal';
+import { SettingsModal } from './components/modals/SettingsModal';
+import { driveBackupService } from './services/driveBackup';
+import { PdfReaderModal } from './components/study/PdfReaderModal';
+
+// Audio & Ambience
+import { WhiteMusicPlayer } from './components/audio/WhiteMusicPlayer';
+
+// Home Section Components
+import { LiveClockWidget } from './components/home/LiveClockWidget';
+import { StudyTimer } from './components/home/StudyTimer';
+import { CurriculumPlanner } from './components/home/CurriculumPlanner';
+import { TodayLearning } from './components/home/TodayLearning';
+import { ProgressOverview } from './components/home/ProgressOverview';
+import { EngagementTracker } from './components/home/EngagementTracker';
+import { StudyMode } from './components/home/StudyMode';
+
+// Student Workspace
+import { StudentWorkspace } from './components/workspace/StudentWorkspace';
+
+// Study AI Components
+import { AiTutor } from './components/study/AiTutor';
+import { NotesGenerator } from './components/study/NotesGenerator';
+import { FlashcardsDeck } from './components/study/FlashcardsDeck';
+import { McqPractice } from './components/study/McqPractice';
+import { DocumentWorkspace } from './components/study/DocumentWorkspace';
+import { StudyLibrary } from './components/study/StudyLibrary';
+
+// Integrations (Canva & ONLYOFFICE Document Editor)
+import { CanvaIntegration } from './components/integrations/CanvaIntegration';
+import { DocumentEditor } from './components/integrations/DocumentEditor';
+
+// Games Components
+import { GamesLanding } from './components/games/GamesLanding';
+import { ChessGame } from './components/games/ChessGame';
+import { QuizBattleGame } from './components/games/QuizBattleGame';
+import { MemoryMatchGame } from './components/games/MemoryMatchGame';
+import { TypingSpeedGame } from './components/games/TypingSpeedGame';
+
+// Messages, Profile & About
+import { RealMessagesView as MessagesView } from './components/messages/RealMessagesView';
+import { ProfileView } from './components/profile/ProfileView';
+import { AboutView } from './components/about/AboutView';
+
+// DIU Ecosystem: Question Bank, Routine & Student Dashboard
+import { QuestionBankView } from './components/qbank/QuestionBankView';
+import { RoutineView } from './components/routine/RoutineView';
+import { DiuStudentDashboard } from './components/dashboard/DiuStudentDashboard';
+import { AcademicOverview } from './components/academic/AcademicOverview';
+const CodingLabPage = lazy(() => import('./components/coding/CodingLab').then((module) => ({ default: module.CodingLab })));
+const ClassWizCalculator = lazy(() => import('./components/calculator/ClassWizCalculator').then((module) => ({ default: module.ClassWizCalculator })));
+
+// Icons
+import {
+  Sparkles,
+  Bot,
+  FileText,
+  Layers,
+  HelpCircle,
+  FolderOpen,
+  ArrowLeft,
+  BookOpen,
+  ChevronRight,
+  Clock,
+  Quote,
+  Flame,
+  Award,
+  Sliders,
+  Compass,
+  Presentation,
+  FileCode,
+  Layout
+} from 'lucide-react';
+
+export default function App() {
+  const [profile, setProfile] = useState<UserProfile>(() => ({
+    ...DEFAULT_PROFILE,
+    email: '',
+    id: 'guest',
+    studentId: '',
+    displayName: 'Guest Student'
+  }));
+  const [courses, setCourses] = useState<Course[]>(storageService.getCourses());
+  const [sessions, setSessions] = useState<StudySession[]>(storageService.getStudySessions());
+  const [flashcards, setFlashcards] = useState(storageService.getFlashcards());
+  const [academicCourses, setAcademicCourses] = useState<AcademicCourseSelection[]>(() => storageService.getAcademicProfile(profile.id)?.courses || []);
+
+  useEffect(() => {
+    const refreshAcademicCourses = () => setAcademicCourses(storageService.getAcademicProfile(profile.id)?.courses || []);
+    refreshAcademicCourses();
+    window.addEventListener('nexora:academic-profile-changed', refreshAcademicCourses);
+    return () => window.removeEventListener('nexora:academic-profile-changed', refreshAcademicCourses);
+  }, [profile.id]);
+
+  const [currentTab, setCurrentTab] = useState<string>(() => {
+    if (window.location.pathname === '/coding-lab') return 'coding-lab';
+    if (window.location.pathname === '/calculator') return 'calculator';
+    return 'home';
+  });
+  const [studySubTab, setStudySubTab] = useState<
+    'tutor' | 'document' | 'flashcards' | 'notes' | 'mcq' | 'library' | 'editor' | 'canva'
+  >('tutor');
+  const [activeGameId, setActiveGameId] = useState<string | null>(null);
+  const [qbankFocusId, setQbankFocusId] = useState<number | null>(null);
+
+  // PDF Viewer Modal
+  const [selectedPdfDoc, setSelectedPdfDoc] = useState<DocumentItem | null>(null);
+
+  // Intro & Modals
+  const [showIntro, setShowIntro] = useState<boolean>(!storageService.hasSeenIntro());
+  const [forceIntro, setForceIntro] = useState<boolean>(false);
+  const [showLoginWelcome, setShowLoginWelcome] = useState<boolean>(false);
+  const [isAuthModalOpen, setIsAuthModalOpen] = useState<boolean>(false);
+  const [isImportModalOpen, setIsImportModalOpen] = useState<boolean>(false);
+  const [isSettingsModalOpen, setIsSettingsModalOpen] = useState<boolean>(false);
+  const [accountSyncError, setAccountSyncError] = useState<string>('');
+  const [accountDataRevision, setAccountDataRevision] = useState(0);
+  const [driveReadyUserId, setDriveReadyUserId] = useState<string>('');
+
+  // Cozy Settings
+  const [timeZone, setTimeZone] = useState<string>(() => localStorage.getItem('nexora_tz') || 'Asia/Dhaka');
+  const [is24Hour, setIs24Hour] = useState<boolean>(() => localStorage.getItem('nexora_24h') === 'true');
+  const [ambientParticles, setAmbientParticles] = useState<boolean>(() => localStorage.getItem('nexora_particles') !== 'false');
+
+  // Theme
+  const [theme, setTheme] = useState<'dark' | 'light'>(() => storageService.getProfile().theme || 'dark');
+  const currentAcademicProfile = storageService.getAcademicProfile(profile.id);
+
+  useEffect(() => {
+    const refreshRestoredAccountData = () => {
+      const restoredProfile = storageService.getProfile();
+      setProfile(restoredProfile);
+      setTheme(restoredProfile.theme || 'dark');
+      setCourses(storageService.getCourses());
+      setSessions(storageService.getStudySessions());
+      setFlashcards(storageService.getFlashcards());
+      setAcademicCourses(storageService.getAcademicProfile(restoredProfile.id)?.courses || []);
+      setAccountDataRevision((revision) => revision + 1);
+    };
+    window.addEventListener('nexora:account-data-restored', refreshRestoredAccountData);
+    return () => window.removeEventListener('nexora:account-data-restored', refreshRestoredAccountData);
+  }, []);
+
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    if (url.searchParams.get('drive_connected') === '1') { sessionStorage.setItem('nexora_drive_connected', '1'); url.searchParams.delete('drive_connected'); setIsSettingsModalOpen(true); }
+    const driveError = url.searchParams.get('drive_error');
+    if (driveError) { sessionStorage.setItem('nexora_drive_error', driveError); url.searchParams.delete('drive_error'); }
+    if (driveError || window.location.search.includes('drive_connected')) window.history.replaceState({}, '', url.pathname + url.search + url.hash);
+  }, []);
+
+  useEffect(() => {
+    if (!driveReadyUserId) return;
+    let timer: number | undefined;
+    const onBackupNeeded = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => { void driveBackupService.status().then((status) => status.connected ? driveBackupService.backup() : undefined).catch((error) => console.warn('Google Drive backup could not be updated:', error)); }, 1800);
+    };
+    window.addEventListener('nexora:backup-needed', onBackupNeeded);
+    return () => { window.clearTimeout(timer); window.removeEventListener('nexora:backup-needed', onBackupNeeded); };
+  }, [driveReadyUserId]);
+
+  useEffect(() => {
+    if (!supabase) return;
+    let activeUserId = '';
+    let syncingUserId = '';
+    let stopSync = () => {};
+    let disposed = false;
+    let authResolved = false;
+    let activationVersion = 0;
+
+    const applyAuthUser = (user: User) => {
+      const saved = storageService.getProfile();
+      const base = saved.id === user.id || saved.id === 'guest' ? saved : { ...DEFAULT_PROFILE };
+      const email = user.email || '';
+      const googleName = String(user.user_metadata?.full_name || user.user_metadata?.name || '');
+      const registrationIdFromAuth = email.match(/\b\d{2}[0-3]-\d{2}-\d{3}\b/)?.[0]
+        || googleName.match(/\b\d{2}[0-3]-\d{2}-\d{3}\b/)?.[0];
+      const studentId = registrationIdFromAuth || base.studentId || '';
+      const updated: UserProfile = {
+        ...base,
+        id: user.id,
+        email,
+        displayName: googleName || email.split('@')[0] || 'Student',
+        avatarUrl: user.user_metadata?.avatar_url || base.avatarUrl,
+        studentId
+      };
+      storageService.saveProfile(updated);
+      setProfile(updated);
+    };
+
+    const activateAccount = async (user: User) => {
+      if (activeUserId === user.id) { applyAuthUser(user); setDriveReadyUserId(user.id); return; }
+      setDriveReadyUserId('');
+      if (syncingUserId === user.id) return;
+      const version = ++activationVersion;
+      stopSync();
+      syncingUserId = user.id;
+      try {
+        const localDataChanged = await syncAccountData(user.id);
+        if (disposed || version !== activationVersion) return;
+        applyAuthUser(user);
+        setAccountSyncError('');
+        if (localDataChanged) {
+          // Persist authenticated profile fields merged after restoring the remote
+          // snapshot. Rehydrate React state from the restore event instead of reloading.
+          await flushAccountData(user.id);
+          if (disposed || version !== activationVersion) return;
+        }
+        activeUserId = user.id;
+        setDriveReadyUserId(user.id);
+        stopSync = startAccountDataSync(user.id, (error) => {
+          console.error('Account progress sync failed:', error);
+          setAccountSyncError(`Progress sync failed: ${error instanceof Error ? error.message : 'check the Supabase account-sync table and row security policies.'}`);
+        });
+      } catch (error) {
+        if (disposed || version !== activationVersion) return;
+        applyAuthUser(user);
+        activeUserId = '';
+        setDriveReadyUserId('');
+        console.error('Could not load this account’s saved progress.', error);
+        setAccountSyncError(`Progress sync failed: ${error instanceof Error ? error.message : 'apply SUPABASE_ACCOUNT_SYNC.sql in the Supabase SQL Editor and verify its owner-only RLS policy.'}`);
+      } finally {
+        if (version === activationVersion) syncingUserId = '';
+      }
+    };
+
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
+      if (session?.user) {
+        authResolved = true;
+        // Put the authenticated identity in React immediately. Progress restore may take
+        // longer (or fail because the sync table is not installed), but login must stick.
+        applyAuthUser(session.user);
+        if (event === 'SIGNED_IN') setIsAuthModalOpen(false);
+        window.setTimeout(async () => {
+          if (disposed) return;
+          await activateAccount(session.user);
+          if (!disposed && event === 'SIGNED_IN' && activeUserId === session.user.id) setShowLoginWelcome(true);
+        }, 0);
+      } else {
+        // INITIAL_SESSION can briefly be null while Supabase consumes the OAuth callback.
+        // Do not overwrite the guest profile until initial session detection has settled.
+        if (event === 'INITIAL_SESSION') {
+          window.setTimeout(() => {
+            if (disposed || authResolved) return;
+            authResolved = true;
+            activationVersion++;
+            activeUserId = '';
+            syncingUserId = '';
+            stopSync();
+            clearSignedInAccountData();
+            setAccountSyncError('');
+            const signedOut: UserProfile = { ...DEFAULT_PROFILE, id: 'guest', email: '', displayName: 'Guest Student' };
+            storageService.saveProfile(signedOut);
+            setProfile(signedOut);
+          }, 1500);
+          return;
+        }
+        authResolved = true;
+        activationVersion++;
+        activeUserId = '';
+        syncingUserId = '';
+        stopSync();
+        clearSignedInAccountData();
+        setAccountSyncError('');
+        const signedOut: UserProfile = { ...DEFAULT_PROFILE, id: 'guest', email: '', displayName: 'Guest Student' };
+        storageService.saveProfile(signedOut);
+        setProfile(signedOut);
+      }
+    });
+
+    void (async () => {
+      // Some embedded browsers leave Supabase's implicit OAuth response in the URL
+      // without exchanging it. Consume the fragment directly, persist the session,
+      // and remove credentials from browser history before continuing startup.
+      const fragment = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+      const accessToken = fragment.get('access_token');
+      const refreshToken = fragment.get('refresh_token');
+      if (accessToken && refreshToken) {
+        const { data, error } = await supabase.auth.setSession({
+          access_token: accessToken,
+          refresh_token: refreshToken
+        });
+        if (error) {
+          window.history.replaceState({}, document.title, `${window.location.pathname}${window.location.search}`);
+          console.error('Could not establish the returned Google session.', error);
+          const message = /invalid api key/i.test(error.message)
+            ? 'Supabase rejected the configured publishable key. Replace VITE_SUPABASE_ANON_KEY with the publishable key from this same Supabase project (Settings → API Keys), then restart the dev server.'
+            : `Google sign-in could not be completed: ${error.message}`;
+          setAccountSyncError(message);
+        } else if (data.session?.user) {
+          window.history.replaceState({}, document.title, `${window.location.pathname}${window.location.search}`);
+          authResolved = true;
+          applyAuthUser(data.session.user);
+          setIsAuthModalOpen(false);
+          await activateAccount(data.session.user);
+        }
+      }
+
+      const { data, error } = await supabase.auth.getSession();
+      authResolved = true;
+      if (error) {
+        console.error('Could not restore the Supabase session.', error);
+        setAccountSyncError(`Google session could not be restored: ${error.message}`);
+      }
+      if (data.session?.user) {
+        applyAuthUser(data.session.user);
+        await activateAccount(data.session.user);
+      }
+    })();
+    return () => {
+      disposed = true;
+      stopSync();
+      subscription.unsubscribe();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (theme === 'dark') {
+      document.documentElement.classList.add('dark');
+      document.documentElement.classList.remove('light');
+    } else {
+      document.documentElement.classList.remove('dark');
+      document.documentElement.classList.add('light');
+    }
+  }, [theme]);
+
+  const toggleTheme = () => {
+    const nextTheme: 'dark' | 'light' = theme === 'dark' ? 'light' : 'dark';
+    setTheme(nextTheme);
+    const updatedProfile: UserProfile = { ...profile, theme: nextTheme };
+    setProfile(updatedProfile);
+    storageService.saveProfile(updatedProfile);
+  };
+
+  const handleUpdateCourses = (newCourses: Course[]) => {
+    setCourses(newCourses);
+    storageService.saveCourses(newCourses);
+
+    const completedCount = newCourses
+      .flatMap((c) => c.chapters.flatMap((ch) => ch.topics))
+      .filter((t) => t.completed).length;
+
+    const updatedProfile = {
+      ...profile,
+      stats: {
+        ...profile.stats,
+        completedTopics: completedCount
+      }
+    };
+    setProfile(updatedProfile);
+    storageService.saveProfile(updatedProfile);
+  };
+
+  const handleSessionComplete = (newSession: StudySession) => {
+    storageService.addStudySession(newSession);
+    setSessions(storageService.getStudySessions());
+    setProfile(storageService.getProfile());
+  };
+
+  const handleSignOut = async () => {
+    setDriveReadyUserId('');
+    if (supabase && profile.id !== 'guest') {
+      try {
+        await flushAccountData(profile.id);
+        const { error } = await supabase.auth.signOut();
+        if (error) throw error;
+      } catch (error) {
+        setAccountSyncError(`Could not safely sign out because progress did not sync: ${error instanceof Error ? error.message : 'try again when connected.'}`);
+        return;
+      }
+    }
+    const freshProfile: UserProfile = { ...DEFAULT_PROFILE, id: 'guest', displayName: 'Guest Student', email: '' };
+    setProfile(freshProfile);
+    storageService.saveProfile(freshProfile);
+    setIsAuthModalOpen(false);
+  };
+
+  const replayIntro = () => {
+    setForceIntro(true);
+    setShowIntro(true);
+  };
+
+  const handleChangeTimeZone = (tz: string) => {
+    setTimeZone(tz);
+    localStorage.setItem('nexora_tz', tz);
+  };
+
+  const handleToggle24Hour = () => {
+    const nextVal = !is24Hour;
+    setIs24Hour(nextVal);
+    localStorage.setItem('nexora_24h', String(nextVal));
+  };
+
+  const handleToggleAmbientParticles = () => {
+    const nextVal = !ambientParticles;
+    setAmbientParticles(nextVal);
+    localStorage.setItem('nexora_particles', String(nextVal));
+  };
+
+  const handleSelectTab = (tab: string) => {
+    setCurrentTab(tab);
+    setActiveGameId(null);
+    const nextPath = tab === 'coding-lab' ? '/coding-lab' : tab === 'calculator' ? '/calculator' : '/';
+    if (window.location.pathname !== nextPath) window.history.pushState({ tab }, '', nextPath);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  useEffect(() => {
+    const syncRoute = () => setCurrentTab(
+      window.location.pathname === '/coding-lab' ? 'coding-lab' :
+      window.location.pathname === '/calculator' ? 'calculator' : 'home'
+    );
+    window.addEventListener('popstate', syncRoute);
+    return () => window.removeEventListener('popstate', syncRoute);
+  }, []);
+
+  return (
+    <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans transition-colors duration-200 relative selection:bg-cyan-500 selection:text-slate-950">
+      
+      {/* Dynamic Background: Ambient Glow & Particles Layer */}
+      {ambientParticles && (
+        <div className="fixed inset-0 pointer-events-none z-0 overflow-hidden">
+          <div className="absolute -top-32 -left-32 w-96 h-96 rounded-full bg-cyan-600/10 blur-[130px] animate-pulse" />
+          <div className="absolute top-1/3 -right-32 w-[30rem] h-[30rem] rounded-full bg-indigo-600/10 blur-[160px] animate-pulse" style={{ animationDelay: '2s' }} />
+          <div className="absolute -bottom-32 left-1/3 w-[28rem] h-[28rem] rounded-full bg-purple-600/8 blur-[150px] animate-pulse" style={{ animationDelay: '4s' }} />
+        </div>
+      )}
+
+      {/* Animated Opening Experience Sequence (First visit) */}
+      {showIntro && (
+        <OpeningIntro
+          forceShow={forceIntro}
+          onComplete={() => {
+            setShowIntro(false);
+            setForceIntro(false);
+          }}
+        />
+      )}
+
+      {/* Login Welcome Intro */}
+      {showLoginWelcome && (
+        <LoginWelcomeIntro
+          displayName={profile.displayName}
+          onComplete={() => setShowLoginWelcome(false)}
+        />
+      )}
+
+      {/* Top Navigation */}
+      <Navbar
+        currentTab={currentTab}
+        onSelectTab={handleSelectTab}
+        profile={profile}
+        theme={theme}
+        onToggleTheme={toggleTheme}
+        onOpenAuthModal={() => setIsAuthModalOpen(true)}
+        onOpenSettings={() => setIsSettingsModalOpen(true)}
+      />
+
+      {accountSyncError && <div role="alert" className="relative z-20 mx-auto mt-3 flex w-[min(94%,80rem)] flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-950/50 px-4 py-3 text-xs text-amber-200">
+        <span>Account sync needs attention. {accountSyncError}</span>
+        <button type="button" onClick={() => setIsAuthModalOpen(true)} className="rounded-lg border border-amber-400/30 px-3 py-1.5 font-semibold text-amber-100 hover:bg-amber-900/40">View sign-in and sync details</button>
+      </div>}
+
+      {/* Main Content Viewport */}
+      <main key={accountDataRevision} className="relative z-10 flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 md:py-8 space-y-8">
+        <EngagementTracker module={currentTab} />
+        
+        {/* ==================== 1. HOME TAB ==================== */}
+        {currentTab === 'home' && (
+          <div className="space-y-8 animate-in fade-in duration-300">
+            
+            {/* Live Clock & Date Widget (Asia/Dhaka default with Circular Dial) */}
+            <LiveClockWidget
+              timeZone={timeZone}
+              is24Hour={is24Hour}
+              onOpenSettings={() => setIsSettingsModalOpen(true)}
+            />
+
+            {/* Cozy Study Zone Hero Section */}
+            <div className="relative rounded-3xl overflow-hidden border border-slate-800 bg-slate-900/90 p-6 sm:p-8 shadow-xl">
+              <div className="relative z-10 max-w-2xl space-y-3">
+                <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
+                  <span className="px-2.5 py-0.5 rounded-full bg-cyan-500/10 text-cyan-300 border border-cyan-500/30 font-semibold tracking-wider uppercase">
+                    COZY STUDY ZONE
+                  </span>
+                  <span className="text-slate-500">·</span>
+                  <span className="text-slate-400">DIU {currentAcademicProfile?.departmentName || profile.department || 'Academic'} Hub</span>
+                </div>
+
+                <h1 className="text-2xl sm:text-3xl md:text-4xl font-black tracking-tight text-white">
+                  Welcome to NEXORA, {profile.displayName}
+                </h1>
+
+                <p className="text-xs sm:text-sm text-slate-300 leading-relaxed max-w-xl">
+                  Knowledge Without Limits. Your study workspace for document analysis, AI generated notes, flashcards, practice exams, and academic progress.
+                </p>
+
+                {/* Quick Action Shortcuts Strip */}
+                <div className="pt-2 flex flex-wrap items-center gap-3">
+                  <button
+                    onClick={() => { setCurrentTab('study'); setStudySubTab('tutor'); }}
+                    className="px-4 py-2 bg-gradient-to-r from-cyan-500 to-sky-500 hover:from-cyan-400 hover:to-sky-400 text-slate-950 font-bold text-xs rounded-xl flex items-center gap-1.5 transition-transform active:scale-95 cursor-pointer shadow-md"
+                  >
+                    <Bot className="w-3.5 h-3.5" />
+                    <span>Launch AI Tutor</span>
+                  </button>
+
+                  <button
+                    onClick={() => setCurrentTab('workspace')}
+                    className="px-4 py-2 bg-slate-900 hover:bg-slate-800 border border-slate-800 text-cyan-300 text-xs font-semibold rounded-xl flex items-center gap-1.5 transition-colors cursor-pointer"
+                  >
+                    <FolderOpen className="w-3.5 h-3.5" />
+                    <span>My Student Workspace</span>
+                  </button>
+
+                  <button
+                    onClick={() => setCurrentTab('games')}
+                    className="px-3 py-2 bg-slate-950 hover:bg-slate-800 border border-slate-800 text-slate-200 text-xs font-semibold rounded-xl flex items-center gap-1.5 transition-colors cursor-pointer"
+                  >
+                    <span>Play Academic Games</span>
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+
+              {/* Background Digital Lab Image Accent */}
+              <div className="absolute right-0 top-0 bottom-0 w-2/5 hidden md:block opacity-25 pointer-events-none overflow-hidden">
+                <img
+                  src="/src/assets/images/hero_nexora_digital_lab_1793898200395.jpg"
+                  alt="Nexora Digital Lab"
+                  referrerPolicy="no-referrer"
+                  className="w-full h-full object-cover"
+                />
+                <div className="absolute inset-0 bg-gradient-to-r from-slate-900 via-transparent to-transparent" />
+              </div>
+            </div>
+
+            {/* Motivational Scholar Quote Card */}
+            <div className="p-4 sm:p-5 rounded-2xl bg-slate-900/70 border border-cyan-500/20 backdrop-blur-md flex items-center gap-4 shadow-sm">
+              <div className="w-10 h-10 rounded-xl bg-cyan-500/10 border border-cyan-500/30 flex items-center justify-center shrink-0 text-cyan-400">
+                <Quote className="w-5 h-5" />
+              </div>
+              <div className="space-y-0.5">
+                <p className="text-xs sm:text-sm text-slate-200 italic font-serif">
+                  "The future depends on what you do today."
+                </p>
+                <div className="text-[11px] font-mono text-cyan-400">
+                  — Mahatma Gandhi
+                </div>
+              </div>
+            </div>
+
+            {/* Split: Study Timer + Today's Learning */}
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
+              <div className="lg:col-span-5">
+                <StudyTimer
+                  onSessionComplete={handleSessionComplete}
+                  activeCourseCode={academicCourses[0]?.name || 'Independent'}
+                  activeCourseTitle={academicCourses[0]?.name || 'Independent Study'}
+                />
+              </div>
+
+              <div className="lg:col-span-7">
+                <TodayLearning
+                  sessions={sessions}
+                  flashcards={flashcards}
+                  courses={courses}
+                  onNavigateToStudy={(sub) => {
+                    setCurrentTab('study');
+                    if (sub) setStudySubTab(sub as any);
+                  }}
+                  onNavigateToGames={(gameId) => {
+                    setCurrentTab('games');
+                    if (gameId) setActiveGameId(gameId);
+                  }}
+                />
+              </div>
+            </div>
+
+            <StudyMode userId={profile.id} />
+
+            {/* Department-aware syllabus coverage tracker */}
+            <CurriculumPlanner userId={profile.id} />
+
+            {/* Progress Overview Analytics */}
+            <ProgressOverview profile={profile} sessions={sessions} />
+
+            {/* Personal Academic Tracker (real DIUQBank courses + paper progress) */}
+            <AcademicOverview
+              profile={profile}
+              onOpenQBank={() => {
+                setCurrentTab('qbank');
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+              }}
+            />
+
+            {/* Personalized DIU Student Dashboard (routine + question bank) */}
+            <DiuStudentDashboard
+              profile={profile}
+              is24Hour={is24Hour}
+              onNavigate={(tab) => {
+                setCurrentTab(tab);
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+              }}
+              onOpenQuestion={(id) => {
+                setQbankFocusId(id);
+                setCurrentTab('qbank');
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+              }}
+            />
+
+          </div>
+        )}
+
+        {/* ==================== 2. STUDENT WORKSPACE TAB ==================== */}
+        {currentTab === 'workspace' && (
+          <div className="animate-in fade-in duration-300">
+            <StudentWorkspace
+              profile={profile}
+              onNavigateTab={(tab, sub) => {
+                setCurrentTab(tab);
+                if (sub) setStudySubTab(sub as any);
+              }}
+              onOpenPdfReader={(doc) => setSelectedPdfDoc(doc)}
+            />
+          </div>
+        )}
+
+        {/* ==================== 3. STUDY AI TAB ==================== */}
+        {currentTab === 'study' && (
+          <div className="space-y-6 animate-in fade-in duration-300">
+            
+            {/* Sub-navigation bar for Study AI Tools & Integrations */}
+            <div className="flex items-center gap-2 overflow-x-auto pb-1 border-b border-slate-800/80 text-xs font-semibold scrollbar-none">
+              {[
+                { id: 'tutor', label: 'AI Study Assistant', icon: Bot },
+                { id: 'document', label: 'Docling & RAG Engine', icon: FolderOpen },
+                { id: 'flashcards', label: 'SM-2 Flashcards Studio', icon: Layers },
+                { id: 'notes', label: 'AI Notes & Cheat Sheets', icon: FileText },
+                { id: 'mcq', label: 'Exam Arena & Mistake Drill', icon: HelpCircle },
+                { id: 'library', label: 'Study Library', icon: BookOpen },
+                { id: 'editor', label: 'ONLYOFFICE & Document Suite', icon: FileCode },
+                { id: 'canva', label: 'Canva Design Studio', icon: Presentation }
+              ].map((tool) => {
+                const Icon = tool.icon;
+                const isActive = studySubTab === tool.id;
+                return (
+                  <button
+                    key={tool.id}
+                    onClick={() => setStudySubTab(tool.id as any)}
+                    className={`flex items-center gap-2 px-4 py-2.5 rounded-xl whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                      isActive
+                        ? 'bg-cyan-500/10 text-cyan-400 border border-cyan-500/30 font-bold'
+                        : 'text-slate-400 hover:text-white hover:bg-slate-900'
+                    }`}
+                  >
+                    <Icon className="w-4 h-4" />
+                    <span>{tool.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Active Study Tool View */}
+            {studySubTab === 'tutor' && <AiTutor />}
+            {studySubTab === 'document' && (
+              <DocumentWorkspace
+                onNavigateToFlashcards={() => setStudySubTab('flashcards')}
+                onNavigateToExam={() => setStudySubTab('mcq')}
+                onNavigateToNotes={() => setStudySubTab('notes')}
+              />
+            )}
+            {studySubTab === 'flashcards' && <FlashcardsDeck />}
+            {studySubTab === 'notes' && <NotesGenerator />}
+            {studySubTab === 'mcq' && <McqPractice />}
+            {studySubTab === 'library' && <StudyLibrary />}
+            {studySubTab === 'editor' && <DocumentEditor />}
+            {studySubTab === 'canva' && <CanvaIntegration />}
+
+          </div>
+        )}
+
+        {currentTab === 'coding-lab' && (
+          <div className="animate-in fade-in duration-300">
+            <Suspense fallback={<div className="rounded-2xl border border-slate-800 bg-slate-900 p-6 text-sm text-slate-400">Opening Coding Lab…</div>}>
+              <CodingLabPage userId={profile.id} displayName={profile.displayName} />
+            </Suspense>
+          </div>
+        )}
+
+        {currentTab === 'calculator' && (
+          <div className="animate-in fade-in duration-300">
+            <Suspense fallback={<div className="rounded-2xl border border-slate-800 bg-slate-900 p-6 text-sm text-slate-400">Opening Scientific Calculator…</div>}>
+              <ClassWizCalculator />
+            </Suspense>
+          </div>
+        )}
+
+        {/* ==================== 4. GAMES TAB ==================== */}
+        {currentTab === 'games' && (
+          <div className="animate-in fade-in duration-300">
+            {activeGameId ? (
+              <div className="space-y-4">
+                <button
+                  onClick={() => setActiveGameId(null)}
+                  className="flex items-center gap-1.5 text-xs text-cyan-400 hover:underline font-semibold cursor-pointer mb-2"
+                >
+                  <ArrowLeft className="w-4 h-4" />
+                  <span>Back to Games Arcade</span>
+                </button>
+
+                {activeGameId === 'chess' && <ChessGame currentUser={profile} />}
+                {activeGameId === 'quiz-battle' && <QuizBattleGame />}
+                {activeGameId === 'memory-match' && <MemoryMatchGame />}
+                {activeGameId === 'typing-speed' && <TypingSpeedGame />}
+              </div>
+            ) : (
+              <GamesLanding onSelectGame={(gameId) => setActiveGameId(gameId)} />
+            )}
+          </div>
+        )}
+
+        {/* ==================== 5. DIU QUESTION BANK TAB ==================== */}
+        {currentTab === 'qbank' && (
+          <QuestionBankView
+            profile={profile}
+            focusQuestionId={qbankFocusId}
+            onFocusConsumed={() => setQbankFocusId(null)}
+            onOpenStudyTool={(sub) => {
+              setCurrentTab('study');
+              setStudySubTab(sub);
+            }}
+          />
+        )}
+
+        {/* ==================== 6. DIU ROUTINE TAB ==================== */}
+        {currentTab === 'routine' && (
+          <RoutineView profile={profile} is24Hour={is24Hour} />
+        )}
+
+        {/* ==================== 7. MESSAGES TAB ==================== */}
+        {currentTab === 'messages' && (
+          <div className="animate-in fade-in duration-300">
+            <MessagesView currentUser={profile} />
+          </div>
+        )}
+
+        {/* ==================== 8. PROFILE TAB ==================== */}
+        {currentTab === 'profile' && (
+          <div className="animate-in fade-in duration-300">
+            <ProfileView
+              profile={profile}
+              courses={courses}
+              sessions={sessions}
+        onUpdateProfile={(updated) => setProfile(updated)}
+              onSignOut={handleSignOut}
+              theme={theme}
+              onToggleTheme={toggleTheme}
+            />
+          </div>
+        )}
+
+        {/* ==================== 9. ABOUT TAB ==================== */}
+        {currentTab === 'about' && (
+          <div className="animate-in fade-in duration-300">
+            <AboutView
+              onReplayIntro={replayIntro}
+              onPreviewWelcome={() => setShowLoginWelcome(true)}
+            />
+          </div>
+        )}
+
+      </main>
+
+      {/* Persistent White Music & Cozy Ambient Soundscape Player */}
+      <WhiteMusicPlayer />
+
+      {/* Mozilla PDF.js Reader Modal */}
+      <PdfReaderModal
+        document={selectedPdfDoc}
+        isOpen={Boolean(selectedPdfDoc)}
+        onClose={() => setSelectedPdfDoc(null)}
+      />
+
+      {/* Global Modals */}
+      <AuthModal
+        isOpen={isAuthModalOpen}
+        onClose={() => setIsAuthModalOpen(false)}
+        profile={profile}
+        onSignOut={handleSignOut}
+        syncError={accountSyncError}
+      />
+
+      <CurriculumImportModal
+        isOpen={isImportModalOpen}
+        onClose={() => setIsImportModalOpen(false)}
+        onImport={handleUpdateCourses}
+        existingCourses={courses}
+      />
+
+      <SettingsModal
+        isOpen={isSettingsModalOpen}
+        onClose={() => setIsSettingsModalOpen(false)}
+        timeZone={timeZone}
+        onChangeTimeZone={handleChangeTimeZone}
+        is24Hour={is24Hour}
+        onToggle24Hour={handleToggle24Hour}
+        theme={theme}
+        onToggleTheme={toggleTheme}
+        onPreviewWelcome={() => setShowLoginWelcome(true)}
+        ambientParticles={ambientParticles}
+        onToggleAmbientParticles={handleToggleAmbientParticles}
+        userId={driveReadyUserId || undefined}
+      />
+
+      {/* Footer */}
+      <Footer onSelectTab={handleSelectTab} />
+
+    </div>
+  );
+}

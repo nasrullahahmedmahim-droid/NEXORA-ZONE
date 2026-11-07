@@ -1,0 +1,8 @@
+{
+  "name": "NEXORA",
+  "description": "Personal learning, productivity, academic collaboration, and entertainment ecosystem for DIU CSE students. Knowledge Without Limits.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

@@ -1,0 +1,48 @@
+import { supabase } from './supabase';
+
+export interface FriendChessGame {
+  id: string;
+  host_id: string;
+  guest_id: string;
+  status: 'invited' | 'active' | 'declined' | 'finished';
+  fen: string;
+  pgn: string;
+  turn: 'w' | 'b';
+  winner_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+function client() {
+  if (!supabase) throw new Error('Sign in to play chess with friends.');
+  return supabase;
+}
+
+export const chessMultiplayer = {
+  async listMyGames(userId: string): Promise<FriendChessGame[]> {
+    const { data, error } = await client().from('nexora_chess_games').select('*')
+      .or(`host_id.eq.${userId},guest_id.eq.${userId}`).order('updated_at', { ascending: false }).limit(50);
+    if (error) throw error;
+    return (data || []) as FriendChessGame[];
+  },
+  async invite(friendId: string): Promise<FriendChessGame> {
+    const db = client();
+    const { data: auth, error: authError } = await db.auth.getUser();
+    if (authError || !auth.user) throw new Error('Sign in to challenge a friend.');
+    const { data, error } = await db.from('nexora_chess_games').insert({ host_id: auth.user.id, guest_id: friendId })
+      .select('*').single();
+    if (error) throw error;
+    return data as FriendChessGame;
+  },
+  async update(gameId: string, patch: Partial<Pick<FriendChessGame, 'status' | 'fen' | 'pgn' | 'turn' | 'winner_id'>>): Promise<void> {
+    const { error } = await client().from('nexora_chess_games').update({ ...patch, updated_at: new Date().toISOString() }).eq('id', gameId);
+    if (error) throw error;
+  },
+  subscribe(userId: string, onChange: () => void) {
+    const channel = client().channel(`nexora-chess-${userId}`)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'nexora_chess_games', filter: `host_id=eq.${userId}` }, onChange)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'nexora_chess_games', filter: `guest_id=eq.${userId}` }, onChange)
+      .subscribe();
+    return () => { void client().removeChannel(channel); };
+  }
+};

@@ -19,7 +19,15 @@ const inlineMarkdown = (text: string): React.ReactNode[] => {
 };
 
 export const StudyNoteRenderer: React.FC<{ content: string }> = ({ content }) => {
-  const lines = (content || '').replace(/\r/g, '').split('\n');
+  // Providers sometimes return Markdown with its punctuation escaped or HTML
+  // space entities. Normalize those common transport artifacts before parsing.
+  const normalized = (content || '')
+    .replace(/\\([\\`*{}\[\]()#+\-.!|>_~])/g, '$1')
+    .replace(/&#x20;|&#32;|&nbsp;/gi, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/\\r\\n|\\n/g, '\n')
+    .replace(/\\\r?\n/g, '\n');
+  const lines = normalized.replace(/\r/g, '').split('\n');
   const result: React.ReactNode[] = [];
   let i = 0;
   while (i < lines.length) {

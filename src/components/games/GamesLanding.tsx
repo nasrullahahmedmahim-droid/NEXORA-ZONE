@@ -1,5 +1,7 @@
 import React from 'react';
 import { Swords, Brain, Layers, Keyboard, ArrowRight } from 'lucide-react';
+import chessArenaImage from '../../assets/images/game_chess_tactics_1793898201097.jpg';
+import quizArenaImage from '../../assets/images/game_quiz_arena_1793898201667.jpg';
 
 interface GamesLandingProps {
   onSelectGame: (gameId: 'chess' | 'quiz-battle' | 'memory-match' | 'typing-speed') => void;
@@ -33,7 +35,7 @@ export const GamesLanding: React.FC<GamesLandingProps> = ({ onSelectGame }) => {
         >
           <div className="relative h-48 w-full overflow-hidden bg-slate-950">
             <img
-              src="/src/assets/images/game_chess_tactics_1793898201097.jpg"
+              src={chessArenaImage}
               alt="Chess Arena"
               referrerPolicy="no-referrer"
               className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
@@ -66,7 +68,7 @@ export const GamesLanding: React.FC<GamesLandingProps> = ({ onSelectGame }) => {
         >
           <div className="relative h-48 w-full overflow-hidden bg-slate-950">
             <img
-              src="/src/assets/images/game_quiz_arena_1793898201667.jpg"
+              src={quizArenaImage}
               alt="Quiz Battle Arena"
               referrerPolicy="no-referrer"
               className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"

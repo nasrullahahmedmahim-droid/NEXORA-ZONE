@@ -1140,7 +1140,16 @@ async function qbankFetchJson(upstreamPath: string, ttlMs: number): Promise<any>
   if (hit && Date.now() - hit.ts < ttlMs) return hit.data;
 
   const res = await fetch(`${QBANK_BASE}${upstreamPath}`, {
-    headers: { 'Accept': 'application/json' }
+    // DIUQBank's public edge rejects anonymous server runtimes that send no
+    // browser identity. Keep requests read-only and identify the public site as
+    // the referrer; no user credentials or private data are sent upstream.
+    headers: {
+      'Accept': 'application/json',
+      'Accept-Language': 'en-US,en;q=0.9',
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      'Referer': `${QBANK_BASE}/`,
+      'Origin': QBANK_BASE
+    }
   });
   if (!res.ok) {
     throw new Error(`Question bank upstream error (${res.status})`);

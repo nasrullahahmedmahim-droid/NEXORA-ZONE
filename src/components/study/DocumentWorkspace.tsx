@@ -7,6 +7,7 @@ import { MathText } from './MathText';
 import { learningIntelligence } from '../../services/learningIntelligence';
 import { getStudyAiContext } from '../../services/studyAiContext';
 import { MaterialSavePanel } from './MaterialSavePanel';
+import { StudyNoteRenderer } from './StudyNoteRenderer';
 import {
   UploadCloud,
   FileText,
@@ -469,8 +470,8 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
                 </div>
 
                 {/* Grounded Answer Body */}
-                <div className="text-xs sm:text-sm text-slate-200 leading-relaxed whitespace-pre-wrap font-sans">
-                  {ans.answer}
+                <div className="text-xs sm:text-sm text-slate-200 leading-relaxed font-sans">
+                  <StudyNoteRenderer content={ans.answer} />
                 </div>
                 <MaterialSavePanel key={ans.id} idempotencyKey={`document_${ans.id}`} title={`${ans.query.slice(0, 100)}${ans.query.length > 100 ? '…' : ''}`} subject={selectedDoc?.name || 'Uploaded material'} category="Documents" description={`Document study response for: ${ans.query}`} fileName={`document_answer_${ans.id}.md`} mimeType="text/markdown" content={`# ${ans.query}\n\n${ans.answer}\n\nSources: ${(ans.sources || []).map((source: any) => source.citation || `Page ${source.pageNumber}`).join('; ')}`} />
 

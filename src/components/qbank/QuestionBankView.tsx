@@ -478,9 +478,12 @@ export const QuestionBankView: React.FC<QuestionBankViewProps> = ({ profile, foc
       </div>
 
       {taxError && (
-        <div className="p-4 rounded-2xl bg-amber-500/10 border border-amber-500/30 text-amber-200 text-xs flex items-center gap-2">
+        <div role="alert" className="p-4 rounded-2xl bg-amber-500/10 border border-amber-500/30 text-amber-200 text-xs flex items-start gap-2">
           <AlertTriangle className="w-4 h-4 shrink-0" />
-          <span>Question bank is temporarily unreachable: {taxError}. Please try again shortly.</span>
+          <div>
+            <p>{taxError}</p>
+            <a href={QBANK_SOURCE.url} target="_blank" rel="noreferrer" className="mt-2 inline-block font-semibold text-cyan-300 underline underline-offset-2">Open DIUQBank directly</a>
+          </div>
         </div>
       )}
 

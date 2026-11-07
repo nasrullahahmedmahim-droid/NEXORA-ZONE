@@ -42,6 +42,9 @@ async function getJson<T>(url: string): Promise<T> {
   const res = await fetch(url);
   if (!res.ok) {
     const body = await res.json().catch(() => null);
+    if (res.status === 403) {
+      throw new Error('DIUQBank is refusing requests from NEXORA’s server (HTTP 403). Open DIUQBank directly while service access is unavailable.');
+    }
     throw new Error(body?.error || `Question bank request failed (${res.status})`);
   }
   return res.json() as Promise<T>;

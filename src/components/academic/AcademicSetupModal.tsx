@@ -1,7 +1,7 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { X, Search, Plus, Trash2, Loader2, GraduationCap, CheckCircle2 } from 'lucide-react';
-import { AcademicProfile, AcademicCourseSelection, QBankTaxonomy, QBankDepartment } from '../../types';
+import { X, Loader2, GraduationCap, AlertTriangle } from 'lucide-react';
+import { AcademicProfile, AcademicCourseSelection, QBankTaxonomy, QBankQuestionPage } from '../../types';
 import { qbankService } from '../../services/qbank';
 import { academicService } from '../../services/academic';
 
@@ -9,62 +9,98 @@ interface Props {
   userId?: string;
   current: AcademicProfile | null;
   onClose: () => void;
-  onSaved: (p: AcademicProfile) => void;
+  onSaved: (profile: AcademicProfile) => void;
 }
+
+const isTrackedExam = (name: string) => /^(midterm|mid|final|final exam)$/i.test(name.trim());
 
 export const AcademicSetupModal: React.FC<Props> = ({ userId, current, onClose, onSaved }) => {
   const [taxonomy, setTaxonomy] = useState<QBankTaxonomy | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
   const [deptId, setDeptId] = useState<number | ''>(current?.departmentId ?? '');
-  const [selected, setSelected] = useState<AcademicCourseSelection[]>(current?.courses ?? []);
-  const [search, setSearch] = useState('');
+  const [sessionId, setSessionId] = useState<number | ''>(current?.qbankSemesterId ?? '');
+  const [batch, setBatch] = useState(current?.batch || '');
+  const [section, setSection] = useState(current?.section || '');
+  const [academicSemester, setAcademicSemester] = useState(current?.academicSemester || current?.curriculumSemester || '');
+  const [academicSession, setAcademicSession] = useState(current?.academicSession || '');
+  const [records, setRecords] = useState<QBankQuestionPage['items']>([]);
+  const [catalogLoading, setCatalogLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
 
   useEffect(() => {
-    qbankService.getTaxonomy()
-      .then(setTaxonomy)
-      .catch((e) => setError(e?.message || 'Could not load DIUQBank catalogue'))
-      .finally(() => setLoading(false));
+    qbankService.getTaxonomy().then(setTaxonomy).catch((cause) => setError(cause?.message || 'Could not load the DIUQBank catalogue.'))
+      .finally(() => setCatalogLoading(false));
   }, []);
 
-  const dept: QBankDepartment | undefined = taxonomy?.departments.find((d) => d.id === deptId);
-  const deptCourses = useMemo(() => {
-    if (!taxonomy || !deptId) return [];
-    const q = search.trim().toLowerCase();
-    return taxonomy.courses
-      .filter((c) => c.departmentId === deptId)
-      .filter((c) => !q || c.name.toLowerCase().includes(q))
-      .sort((a, b) => a.name.localeCompare(b.name));
-  }, [taxonomy, deptId, search]);
+  useEffect(() => {
+    if (!deptId || !sessionId) { setRecords([]); return; }
+    let active = true;
+    setCatalogLoading(true);
+    setError('');
+    qbankService.getAllQuestions({ departmentId: Number(deptId), semesterId: Number(sessionId) })
+      .then((items) => { if (active) setRecords(items); })
+      .catch((cause) => { if (active) { setRecords([]); setError(cause?.message || 'Could not load papers for this DIUQBank session.'); } })
+      .finally(() => { if (active) setCatalogLoading(false); });
+    return () => { active = false; };
+  }, [deptId, sessionId]);
 
-  const isSelected = (courseId: number) => selected.some((c) => c.courseId === courseId);
+  const department = taxonomy?.departments.find((item) => item.id === deptId);
+  const sessions = taxonomy?.semesters || [];
+  const trackedRecords = records.filter((item) => isTrackedExam(item.examType?.name || ''));
+  const courseRows = useMemo(() => {
+    const map = new Map<number, { courseId: number; name: string; midterm: number; final: number; submissions: number }>();
+    for (const item of trackedRecords) {
+      const row = map.get(item.course.id) || { courseId: item.course.id, name: item.course.name, midterm: 0, final: 0, submissions: 0 };
+      if (/^mid/i.test(item.examType.name)) row.midterm += 1;
+      else if (/^final/i.test(item.examType.name)) row.final += 1;
+      row.submissions += item.submissionCounts?.published || 0;
+      map.set(item.course.id, row);
+    }
+    return [...map.values()].sort((a, b) => a.name.localeCompare(b.name));
+  }, [trackedRecords]);
 
-  const addCourse = (courseId: number, name: string) => {
-    if (isSelected(courseId) || !deptId) return;
-    setSelected((prev) => [
-      ...prev,
-      { courseId, name, departmentId: Number(deptId), addedAt: new Date().toISOString() }
-    ]);
-  };
-
-  const removeCourse = (courseId: number) => {
-    setSelected((prev) => prev.filter((c) => c.courseId !== courseId));
-  };
-
-  const save = () => {
-    if (!deptId || selected.length === 0) return;
+  const save = async () => {
+    if (saving) return;
+    if (!deptId || !sessionId || !taxonomy) {
+      setError('Choose a DIUQBank department and exam session before saving.');
+      return;
+    }
+    if (catalogLoading) {
+      setError('Wait for the selected session’s real paper records to finish loading.');
+      return;
+    }
+    if (error) return;
     setSaving(true);
-    const profile: AcademicProfile = {
-      departmentId: Number(deptId),
-      departmentName: dept?.name || '',
-      courses: selected,
-      curriculumSemester: current?.curriculumSemester,
-      updatedAt: new Date().toISOString()
-    };
-    academicService.saveProfile(profile, userId);
-    setSaving(false);
-    onSaved(profile);
+    setError('');
+    try {
+      const courses: AcademicCourseSelection[] = courseRows.map((row) => ({
+        courseId: row.courseId,
+        name: row.name,
+        departmentId: Number(deptId),
+        curriculumSemester: academicSemester || undefined,
+        addedAt: current?.courses.find((item) => item.courseId === row.courseId)?.addedAt || new Date().toISOString()
+      }));
+      const profile: AcademicProfile = {
+        departmentId: Number(deptId),
+        departmentName: department?.name || '',
+        courses,
+        batch: batch.trim(),
+        section: section.trim(),
+        academicSemester,
+        curriculumSemester: academicSemester,
+        academicSession: academicSession.trim(),
+        qbankSemesterId: Number(sessionId),
+        qbankSemesterName: sessions.find((item) => item.id === Number(sessionId))?.name || '',
+        updatedAt: new Date().toISOString()
+      };
+      if (userId && userId !== 'guest') await academicService.saveProfileToCloud(profile, userId);
+      academicService.saveProfile(profile, userId);
+      onSaved(profile);
+    } catch (cause: any) {
+      setError(cause?.message || 'Could not save the academic profile.');
+    } finally {
+      setSaving(false);
+    }
   };
 
   return createPortal(
@@ -72,129 +108,50 @@ export const AcademicSetupModal: React.FC<Props> = ({ userId, current, onClose, 
       <div className="w-full sm:max-w-2xl max-h-[92vh] rounded-t-3xl sm:rounded-3xl bg-slate-900 border border-slate-800 shadow-2xl flex flex-col overflow-hidden">
         <div className="p-4 sm:p-5 border-b border-slate-800 flex items-start justify-between gap-3">
           <div>
-            <div className="flex items-center gap-2 text-[10px] font-mono uppercase tracking-wider text-cyan-400">
-              <GraduationCap className="w-3.5 h-3.5" /> Academic Setup
-            </div>
-            <h3 className="text-base font-black text-white mt-1">Build your academic tracker</h3>
-            <p className="text-[11px] text-slate-400 mt-0.5">
-              Courses are real DIUQBank catalogue entries — paper counts come from actual exam records.
-            </p>
+            <div className="flex items-center gap-2 text-[10px] font-mono uppercase tracking-wider text-cyan-400"><GraduationCap className="w-3.5 h-3.5" /> Academic Setup</div>
+            <h3 className="text-base font-black text-white mt-1">Build your DIU paper tracker</h3>
+            <p className="text-[11px] text-slate-400 mt-0.5">Courses and exam slots are discovered from real DIUQBank records for the selected session.</p>
           </div>
-          <button onClick={onClose} className="p-2 rounded-xl text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer">
-            <X className="w-4 h-4" />
-          </button>
+          <button onClick={onClose} className="p-2 rounded-xl text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer"><X className="w-4 h-4" /></button>
         </div>
 
         <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4">
-          {loading ? (
-            <div className="py-14 flex flex-col items-center gap-3 text-slate-400">
-              <Loader2 className="w-6 h-6 animate-spin text-cyan-400" />
-              <span className="text-xs">Loading DIUQBank catalogue…</span>
-            </div>
-          ) : error ? (
-            <div className="p-4 rounded-xl bg-red-500/10 border border-red-500/30 text-red-300 text-xs">{error}</div>
-          ) : (
+          {!taxonomy && catalogLoading ? <div className="py-10 flex justify-center text-slate-400"><Loader2 className="w-5 h-5 animate-spin" /></div> : (
             <>
-              {/* Department */}
-              <div>
-                <label className="text-[10px] font-mono uppercase text-slate-500 block mb-1">Department</label>
-                <select
-                  value={deptId}
-                  onChange={(e) => { setDeptId(e.target.value ? Number(e.target.value) : ''); setSearch(''); }}
-                  className="w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-200 focus:outline-none focus:border-cyan-500/60"
-                >
-                  <option value="">Select your department…</option>
-                  {taxonomy?.departments.map((d) => (
-                    <option key={d.id} value={d.id}>
-                      {d.shortName} — {d.name}
-                    </option>
-                  ))}
-                </select>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <label className="text-[10px] font-mono uppercase text-slate-500">DIUQBank department
+                  <select value={deptId} onChange={(event) => { setDeptId(event.target.value ? Number(event.target.value) : ''); setSessionId(''); setRecords([]); }} className="mt-1 w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-200">
+                    <option value="">Select department…</option>{taxonomy?.departments.map((item) => <option key={item.id} value={item.id}>{item.shortName} — {item.name}</option>)}
+                  </select>
+                </label>
+                <label className="text-[10px] font-mono uppercase text-slate-500">DIUQBank exam session
+                  <select value={sessionId} onChange={(event) => setSessionId(event.target.value ? Number(event.target.value) : '')} disabled={!deptId} className="mt-1 w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-200 disabled:opacity-50">
+                    <option value="">Select session…</option>{sessions.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+                  </select>
+                </label>
+                <label className="text-[10px] font-mono uppercase text-slate-500">Batch (optional)<input value={batch} onChange={(event) => setBatch(event.target.value)} placeholder="e.g. 64" className="mt-1 w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-200" /></label>
+                <label className="text-[10px] font-mono uppercase text-slate-500">Section (optional)<input value={section} onChange={(event) => setSection(event.target.value)} placeholder="e.g. A" className="mt-1 w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-200" /></label>
               </div>
-
-              {deptId ? (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  {/* Course picker */}
-                  <div className="space-y-2">
-                    <label className="text-[10px] font-mono uppercase text-slate-500 block">Add courses ({deptCourses.length} in {dept?.shortName})</label>
-                    <div className="relative">
-                      <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-slate-500" />
-                      <input
-                        value={search}
-                        onChange={(e) => setSearch(e.target.value)}
-                        placeholder="Search course name…"
-                        className="w-full pl-8 pr-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-200 focus:outline-none focus:border-cyan-500/60"
-                      />
-                    </div>
-                    <div className="max-h-56 overflow-y-auto rounded-xl border border-slate-800 divide-y divide-slate-800/60">
-                      {deptCourses.slice(0, 150).map((c) => {
-                        const sel = isSelected(c.id);
-                        return (
-                          <button
-                            key={c.id}
-                            disabled={sel}
-                            onClick={() => addCourse(c.id, c.name)}
-                            className={`w-full flex items-center justify-between gap-2 px-3 py-2 text-left text-[11px] transition-colors ${
-                              sel ? 'text-slate-600 cursor-default' : 'text-slate-300 hover:bg-slate-800/60 cursor-pointer'
-                            }`}
-                          >
-                            <span className="truncate">{c.name}</span>
-                            {sel ? <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 shrink-0" /> : <Plus className="w-3.5 h-3.5 text-slate-500 shrink-0" />}
-                          </button>
-                        );
-                      })}
-                      {deptCourses.length === 0 && (
-                        <div className="p-4 text-center text-[11px] text-slate-500">No courses match.</div>
-                      )}
-                    </div>
-                  </div>
-
-                  {/* Selected list */}
-                  <div className="space-y-2">
-                    <label className="text-[10px] font-mono uppercase text-slate-500 block">My courses ({selected.length})</label>
-                    <div className="max-h-64 overflow-y-auto rounded-xl border border-slate-800 divide-y divide-slate-800/60">
-                      {selected.length === 0 && (
-                        <div className="p-4 text-center text-[11px] text-slate-500">No courses selected yet.</div>
-                      )}
-                      {selected.map((c) => (
-                        <div key={c.courseId} className="flex items-center justify-between gap-2 px-3 py-2">
-                          <span className="text-[11px] text-slate-200 truncate">{c.name}</span>
-                          <button onClick={() => removeCourse(c.courseId)} className="p-1 text-slate-600 hover:text-red-400 cursor-pointer shrink-0">
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      ))}
-                    </div>
-                    <p className="text-[10px] text-slate-500">
-                      Curriculum semester per course can be set later from the tracker card.
-                    </p>
-                  </div>
-                </div>
-              ) : (
-                <div className="p-6 rounded-xl border border-dashed border-slate-700 text-center text-xs text-slate-500">
-                  Select a department to load its real course catalogue.
-                </div>
-              )}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <label className="text-[10px] font-mono uppercase text-slate-500">Curriculum semester (optional; used only for your notes)
+                  <select value={academicSemester} onChange={(event) => setAcademicSemester(event.target.value)} className="mt-1 w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-200"><option value="">Not specified</option>{Array.from({ length: 15 }, (_, index) => <option key={index + 1} value={String(index + 1)}>Semester {index + 1}</option>)}</select>
+                </label>
+                <label className="text-[10px] font-mono uppercase text-slate-500">Current academic session (optional)<input value={academicSession} onChange={(event) => setAcademicSession(event.target.value)} placeholder="e.g. Fall 2026" className="mt-1 w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-200" /></label>
+              </div>
+              <div className="rounded-xl border border-slate-800 bg-slate-950/60 overflow-hidden">
+                <div className="px-3 py-2 border-b border-slate-800 text-xs font-semibold text-slate-300">Real Midterm and Final records {catalogLoading && <Loader2 className="inline w-3 h-3 animate-spin ml-1" />}</div>
+                {courseRows.length ? <div className="divide-y divide-slate-800/70 max-h-56 overflow-y-auto">{courseRows.map((course) => <div key={course.courseId} className="flex items-center gap-3 px-3 py-2.5 text-xs"><span className="flex-1 text-slate-200">{course.name}</span><span className="text-slate-400">Mid {course.midterm}</span><span className="text-slate-400">Final {course.final}</span><span className="text-slate-500">{course.submissions} PDFs</span></div>)}</div> : <p className="p-4 text-xs text-slate-500">{deptId && sessionId && !catalogLoading ? 'No Midterm or Final paper records found for this department and session.' : 'Select a department and DIUQBank session to discover the real records.'}</p>}
+              </div>
+              <p className="text-[10px] text-slate-500">DIUQBank publishes exam sessions and paper records, but no department/batch/section curriculum mapping. This tracker includes all real Midterm and Final records found for the selected department and exam session. The optional curriculum-semester note does not filter papers.</p>
+              {error && <p role="alert" className="text-xs text-rose-300 flex items-start gap-2"><AlertTriangle className="w-4 h-4 shrink-0" />{error}</p>}
             </>
           )}
         </div>
-
-        <div className="p-4 border-t border-slate-800 flex items-center justify-between gap-3">
-          <span className="text-[10px] text-slate-500">{selected.length} course{selected.length === 1 ? '' : 's'} selected</span>
-          <div className="flex gap-2">
-            <button onClick={onClose} className="px-4 py-2 rounded-xl bg-slate-900 border border-slate-800 text-xs text-slate-300 cursor-pointer">Cancel</button>
-            <button
-              onClick={save}
-              disabled={!deptId || selected.length === 0 || saving}
-              className="px-4 py-2 rounded-xl bg-cyan-500 text-slate-950 text-xs font-bold disabled:opacity-40 cursor-pointer flex items-center gap-1.5"
-            >
-              {saving && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-              Save academic plan
-            </button>
-          </div>
+        <div className="p-4 border-t border-slate-800 flex flex-wrap items-center justify-between gap-3">
+          <span className="text-[10px] text-slate-500">{courseRows.length} courses · {trackedRecords.length} unique exam records · {trackedRecords.reduce((sum, item) => sum + (item.submissionCounts?.published || 0), 0)} PDF attachments</span>
+          <div className="flex gap-2"><button onClick={onClose} disabled={saving} className="px-4 py-2 rounded-xl bg-slate-900 border border-slate-800 text-xs text-slate-300 disabled:opacity-40">Cancel</button><button onClick={() => void save()} disabled={!deptId || !sessionId || saving || catalogLoading || Boolean(error)} className="px-4 py-2 rounded-xl bg-cyan-500 text-slate-950 text-xs font-bold disabled:opacity-40 flex items-center gap-1.5">{saving && <Loader2 className="w-3.5 h-3.5 animate-spin" />}Save tracker</button></div>
         </div>
       </div>
-    </div>,
-    document.body
+    </div>, document.body
   );
 };

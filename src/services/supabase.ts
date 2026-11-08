@@ -137,7 +137,19 @@ export async function syncAccountData(userId: string): Promise<boolean> {
         else throw error;
       }
     }
-    changed = applyRemoteAccountData(payload);
+    // A newly signed-in browser restores this account's existing snapshot.
+    // Only preserve local state when reactivating the same already-owned browser.
+    if (owner === userId) {
+      const local = readLocalAccountData();
+      const merged = { ...payload, ...local };
+      const { error: saveError } = await supabase.from(SYNC_TABLE).upsert({
+        user_id: userId, payload: merged, updated_at: new Date().toISOString()
+      });
+      if (saveError) throw saveError;
+      changed = applyRemoteAccountData(merged);
+    } else {
+      changed = applyRemoteAccountData(payload);
+    }
   } else {
     const { error: saveError } = await supabase.from(SYNC_TABLE).upsert({
       user_id: userId,
@@ -191,7 +203,7 @@ export function startAccountDataSync(userId: string, onError?: (error: unknown) 
       const rawRemoteData = data?.payload && typeof data.payload === 'object' ? data.payload as Record<string, unknown> : {};
       const remotePayload = serializePayload(sanitizeAccountData(rawRemoteData));
       const hasUnsafeRemoteKeys = Object.keys(rawRemoteData).some((key) => DEVICE_ONLY_KEYS.has(key));
-      if (!data || currentPayload !== remotePayload || hasUnsafeRemoteKeys) {
+      if (!data || hasUnsafeRemoteKeys) {
         const { error: saveError } = await supabase!.from(SYNC_TABLE).upsert({
           user_id: userId, payload: JSON.parse(currentPayload), updated_at: new Date().toISOString()
         });

@@ -1152,7 +1152,10 @@ async function qbankFetchJson(upstreamPath: string, ttlMs: number): Promise<any>
     }
   });
   if (!res.ok) {
-    throw new Error(`Question bank upstream error (${res.status})`);
+    // Keep the upstream status visible to the frontend so production-only
+    // network blocks (for example a host-level 403) are distinguishable from
+    // missing catalogue data or a NEXORA deployment failure.
+    throw new Error(`DIUQBank upstream returned HTTP ${res.status}${res.status === 403 ? ' (the NEXORA server is not allowed by the upstream service)' : ''}`);
   }
   const data = await res.json();
   qbankJsonCache.set(cacheKey, { data, ts: Date.now() });
@@ -1169,7 +1172,7 @@ app.get('/api/qbank/health', async (req: Request, res: Response) => {
     const data = await qbankFetchJson('/api/v1/health', 30 * 1000);
     res.json({ ok: true, upstream: QBANK_BASE, data });
   } catch (err: any) {
-    res.status(502).json({ ok: false, error: err?.message || 'Question bank unreachable' });
+    res.status(502).json({ ok: false, upstream: QBANK_BASE, error: err?.message || 'Question bank unreachable' });
   }
 });
 
@@ -1178,7 +1181,7 @@ app.get('/api/qbank/taxonomy', async (req: Request, res: Response) => {
     const data = await qbankFetchJson('/api/v1/taxonomy', QBANK_TAXONOMY_TTL);
     res.json(data);
   } catch (err: any) {
-    res.status(502).json({ error: err?.message || 'Failed to load question bank taxonomy' });
+    res.status(502).json({ upstream: QBANK_BASE, error: err?.message || 'Failed to load question bank taxonomy' });
   }
 });
 
@@ -1194,7 +1197,7 @@ app.get('/api/qbank/questions', async (req: Request, res: Response) => {
     const data = await qbankFetchJson(`/api/v1/questions${qs ? `?${qs}` : ''}`, QBANK_CACHE_TTL);
     res.json(data);
   } catch (err: any) {
-    res.status(502).json({ error: err?.message || 'Failed to load questions' });
+    res.status(502).json({ upstream: QBANK_BASE, error: err?.message || 'Failed to load questions' });
   }
 });
 
@@ -1204,7 +1207,7 @@ app.get('/api/qbank/questions/:id', async (req: Request, res: Response) => {
     const data = await qbankFetchJson(`/api/v1/questions/${id}`, QBANK_CACHE_TTL);
     res.json(data);
   } catch (err: any) {
-    res.status(502).json({ error: err?.message || 'Failed to load question' });
+    res.status(502).json({ upstream: QBANK_BASE, error: err?.message || 'Failed to load question' });
   }
 });
 

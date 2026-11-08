@@ -33,6 +33,8 @@ export interface QBankFilters {
   pageSize?: number;
 }
 
+export type QBankQuestion = QBankQuestionPage['items'][number];
+
 let taxonomyCache: { data: QBankTaxonomy; ts: number } | null = null;
 const TAXONOMY_TTL = 10 * 60 * 1000;
 const detailCache = new Map<number, { data: QBankQuestionDetail; ts: number }>();
@@ -72,6 +74,21 @@ export const qbankService = {
     params.set('page', String(filters.page ?? 1));
     params.set('pageSize', String(filters.pageSize ?? 20));
     return getJson<QBankQuestionPage>(`/api/qbank/questions?${params.toString()}`);
+  },
+
+  /** Fetch every matching real catalog record, following the upstream total. */
+  async getAllQuestions(filters: Omit<QBankFilters, 'page' | 'pageSize'> = {}): Promise<QBankQuestion[]> {
+    const pageSize = 100;
+    const first = await this.getQuestions({ ...filters, page: 1, pageSize });
+    const items = [...first.items];
+    const pageCount = Math.ceil(first.total / Math.max(1, first.pageSize || pageSize));
+    for (let page = 2; page <= pageCount; page += 1) {
+      const result = await this.getQuestions({ ...filters, page, pageSize });
+      items.push(...result.items);
+    }
+    const unique = new Map<number, QBankQuestion>();
+    for (const item of items) unique.set(item.id, item);
+    return [...unique.values()];
   },
 
   async getQuestion(id: number): Promise<QBankQuestionDetail> {

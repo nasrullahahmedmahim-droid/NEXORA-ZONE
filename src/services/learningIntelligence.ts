@@ -199,15 +199,9 @@ export const learningIntelligence = {
   },
 
   syncQbankProgress(input: { questionPaperId: number; courseId: number; semesterId?: number; examTypeId?: number; solved: boolean; solvedAt?: string }): void {
-    void currentSignedInOwner().then((ownerId) => {
-      if (!ownerId || !supabase) return;
-      return supabase.from('student_qbank_progress').upsert({
-        user_id: ownerId, question_paper_id: input.questionPaperId, course_id: input.courseId,
-        semester_id: input.semesterId || null, exam_type_id: input.examTypeId || null,
-        solved: input.solved, solved_at: input.solved ? input.solvedAt || new Date().toISOString() : null,
-        updated_at: new Date().toISOString()
-      });
-    }).then((result) => { if (result?.error) console.warn('[NEXORA] QBank progress cloud sync deferred:', result.error.message); });
+    // The academicService owns durable QBank progress writes. This compatibility
+    // hook intentionally does not issue a second competing upsert.
+    void input;
   },
 
   getIntentionalStudySessions(): IntentionalStudySession[] {

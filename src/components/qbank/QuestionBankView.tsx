@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Search,
   Bookmark,
@@ -92,7 +93,8 @@ export const QuestionBankView: React.FC<QuestionBankViewProps> = ({ profile, foc
   const [bookmarks, setBookmarks] = useState<QBankBookmark[]>([]);
   const [recents, setRecents] = useState<QBankRecentItem[]>([]);
   const [solvedIds, setSolvedIds] = useState<Set<number>>(new Set());
-  const [progressTick, setProgressTick] = useState(0);
+  const [savingSolvedIds, setSavingSolvedIds] = useState<Set<number>>(new Set());
+  const [solveError, setSolveError] = useState<string | null>(null);
 
   // AI panel
   const [aiAction, setAiAction] = useState<AiAction>(null);
@@ -105,6 +107,22 @@ export const QuestionBankView: React.FC<QuestionBankViewProps> = ({ profile, foc
     setBookmarks(qbankService.getBookmarks(userId));
     setRecents(qbankService.getRecents(userId));
     setSolvedIds(new Set(academicService.getSolvedRecords(userId).filter((r) => r.solved).map((r) => r.questionId)));
+    let active = true;
+    const refreshSolved = () => {
+      void academicService.loadSolvedRecords(userId).then((records) => {
+        if (active) setSolvedIds(new Set(records.filter((record) => record.solved).map((record) => record.questionId)));
+      }).catch((error: any) => { if (active) setSolveError(error?.message || 'Could not load saved completion records.'); });
+    };
+    refreshSolved();
+    const stopRealtime = academicService.subscribeToProgress(userId, refreshSolved);
+    window.addEventListener('storage', refreshSolved);
+    window.addEventListener('nexora:academic-progress-changed', refreshSolved);
+    return () => {
+      active = false;
+      stopRealtime();
+      window.removeEventListener('storage', refreshSolved);
+      window.removeEventListener('nexora:academic-progress-changed', refreshSolved);
+    };
   }, [userId]);
 
   useEffect(() => {
@@ -195,9 +213,11 @@ export const QuestionBankView: React.FC<QuestionBankViewProps> = ({ profile, foc
     }
   };
 
-  const toggleSolved = (q: QBankQuestionPage['items'][number] | QBankQuestionDetail) => {
+  const toggleSolved = async (q: QBankQuestionPage['items'][number] | QBankQuestionDetail) => {
+    if (!/^(midterm|mid|final|final exam)$/i.test(q.examType?.name?.trim() || '')) return;
     const nowSolved = !solvedIds.has(q.id);
-    // optimistic update
+    setSolveError(null);
+    setSavingSolvedIds((prev) => new Set(prev).add(q.id));
     setSolvedIds((prev) => {
       const next = new Set(prev);
       if (nowSolved) next.add(q.id);
@@ -205,9 +225,8 @@ export const QuestionBankView: React.FC<QuestionBankViewProps> = ({ profile, foc
       return next;
     });
     try {
-      academicService.setSolved(q, nowSolved, userId);
-      setProgressTick((t) => t + 1);
-    } catch {
+      await academicService.setSolved(q, nowSolved, userId);
+    } catch (error: any) {
       // rollback
       setSolvedIds((prev) => {
         const next = new Set(prev);
@@ -215,6 +234,9 @@ export const QuestionBankView: React.FC<QuestionBankViewProps> = ({ profile, foc
         else next.add(q.id);
         return next;
       });
+      setSolveError(error?.message || 'The completion mark could not be saved. Try again.');
+    } finally {
+      setSavingSolvedIds((prev) => { const next = new Set(prev); next.delete(q.id); return next; });
     }
   };
 
@@ -406,10 +428,11 @@ export const QuestionBankView: React.FC<QuestionBankViewProps> = ({ profile, foc
             <input
               type="checkbox"
               checked={solvedIds.has(q.id)}
-              onChange={() => toggleSolved(q)}
+              onChange={() => void toggleSolved(q)}
+              disabled={savingSolvedIds.has(q.id) || !/^(midterm|mid|final|final exam)$/i.test(q.examType?.name?.trim() || '')}
               className="accent-emerald-500 w-3.5 h-3.5 cursor-pointer"
             />
-            <span className="text-[9px] font-mono text-slate-500">solved</span>
+            <span className="text-[9px] font-mono text-slate-500">{savingSolvedIds.has(q.id) ? 'saving…' : solvedIds.has(q.id) ? (userId && userId !== 'guest' ? 'saved · sync pending' : 'saved on device') : 'solved'}</span>
           </label>
           <button
             onClick={() => toggleBookmark(q)}
@@ -486,6 +509,8 @@ export const QuestionBankView: React.FC<QuestionBankViewProps> = ({ profile, foc
           </div>
         </div>
       )}
+
+      {solveError && <div role="alert" className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-200 text-xs">{solveError}</div>}
 
       {tab === 'browse' && (
         <>
@@ -714,8 +739,8 @@ export const QuestionBankView: React.FC<QuestionBankViewProps> = ({ profile, foc
 
       {/* Question detail modal */}
       {(detailLoading || detail) && (
-        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4 bg-slate-950/85 backdrop-blur-sm">
-          <div className="w-full sm:max-w-3xl max-h-[92vh] rounded-t-3xl sm:rounded-3xl bg-slate-900 border border-slate-800 shadow-2xl flex flex-col overflow-hidden">
+        createPortal(<div className="fixed inset-0 z-[100] flex items-end sm:items-center justify-center p-0 sm:p-4 bg-slate-950/85 backdrop-blur-sm">
+          <div className="w-full sm:max-w-3xl h-[94dvh] sm:h-auto sm:max-h-[92dvh] rounded-t-3xl sm:rounded-3xl bg-slate-900 border border-slate-800 shadow-2xl flex flex-col overflow-hidden">
             {/* Modal header */}
             <div className="p-4 sm:p-5 border-b border-slate-800 flex items-start justify-between gap-3">
               <div className="min-w-0">
@@ -974,7 +999,7 @@ export const QuestionBankView: React.FC<QuestionBankViewProps> = ({ profile, foc
               </>
             )}
           </div>
-        </div>
+        </div>, document.body)
       )}
     </div>
   );

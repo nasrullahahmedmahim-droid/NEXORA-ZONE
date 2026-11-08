@@ -235,6 +235,8 @@ export interface QBankCourse {
   name: string;
   departmentId: number;
   publishedCount?: number;
+  code?: string | null;
+  aliases?: string[];
 }
 
 export interface QBankSemester {
@@ -384,12 +386,22 @@ export interface AcademicProfile {
   departmentName: string;
   courses: AcademicCourseSelection[];
   curriculumSemester?: string;
+  /** User's own current DIU term (independent of a historical QBank session). */
+  academicSemester?: string;
+  batch?: string;
+  section?: string;
+  academicSession?: string;
+  /** Historical session selected directly from DIUQBank's semester catalogue. */
+  qbankSemesterId?: number | null;
+  qbankSemesterName?: string;
   updatedAt: string;
 }
 
 export interface SolvedPaperRecord {
   questionId: number;        // DIUQBank question (= one exam paper slot)
+  paperKey?: string;
   courseId: number;
+  departmentId?: number;
   courseName: string;
   departmentName: string;
   semesterId: number;
@@ -408,4 +420,40 @@ export interface CoursePaperProgress {
   solved: number;
   remaining: number;
   percent: number;     // 0-100, or -1 when no papers exist
+}
+
+export interface SemesterPaperProgress {
+  departmentId: number;
+  departmentName: string;
+  qbankSemesterId: number;
+  qbankSemesterName: string;
+  courses: Array<{
+    courseId: number;
+    courseName: string;
+    papers: Array<{
+      questionId: number;
+      paperKey: string;
+      semesterId: number;
+      semesterName: string;
+      examTypeId: number;
+      examTypeName: string;
+      submissionCount: number;
+      solved: boolean;
+      solvedAt?: string;
+    }>;
+    solved: number;
+    eligible: number;
+    remaining: number;
+    percent: number | null;
+    midterm: { solved: number; eligible: number; percent: number | null };
+    final: { solved: number; eligible: number; percent: number | null };
+  }>;
+  solved: number;
+  eligible: number;
+  remaining: number;
+  percent: number | null;
+  midterm: { solved: number; eligible: number; percent: number | null };
+  final: { solved: number; eligible: number; percent: number | null };
+  complete: boolean;
+  unresolvedCourseIds: number[];
 }

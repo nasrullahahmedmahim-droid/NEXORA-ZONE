@@ -815,8 +815,18 @@ app.post('/api/ai/mcqs', async (req: Request, res: Response) => {
   if (OR_KEY) {
     try {
       const allowedSourceReferences = Array.from(new Set(String(sourceText || '').match(/\[Source:[^\]\r\n]+\]/g) || []));
-      const generated = await generateOpenRouterText(`Create exactly ${count} ${difficulty} university exam questions for ${subject}, on ${topic || 'the supplied course material'}. Academic context: ${academicContextPrompt(req.body.academicContext)}. Select high-value examinable material: central definitions, key principles, formulas, important examples, distinctions, and concepts emphasized by headings or repeated explanations. Cover the supplied section faithfully. Every answer and explanation must be supported by the source; do not invent facts or fill gaps from general knowledge. For every question, include sourceReferences copied exactly from the allowed labels that support the correct answer and rationale. Allowed labels: ${allowedSourceReferences.join(' ; ') || 'No page labels supplied; use an empty array.'} Never invent a page, slide, or section. Return only a valid JSON array. Each item must have question, options (exactly four strings), correctOptionIndex (0-3), explanation, subject, topic, difficulty, type "single", and sourceReferences.\n\nSOURCE MATERIAL:\n${sourceText ? sourceText.slice(0, 60000) : topic || subject}`);
-      const parsed = parseOpenRouterJsonArray(generated, ['questions', 'mcqs', 'items']);
+      const prompt = `Create exactly ${count} ${difficulty} university exam questions for ${subject}, on ${topic || 'the supplied course material'}. Academic context: ${academicContextPrompt(req.body.academicContext)}. Select high-value examinable material: central definitions, key principles, formulas, important examples, distinctions, and concepts emphasized by headings or repeated explanations. Cover the supplied section faithfully. Every answer and explanation must be supported by the source; do not invent facts or fill gaps from general knowledge. For every question, include sourceReferences copied exactly from the allowed labels that support the correct answer and rationale. Allowed labels: ${allowedSourceReferences.join(' ; ') || 'No page labels supplied; use an empty array.'} Never invent a page, slide, or section. Return a JSON object with a "questions" array. Each item must have question, options (exactly four strings), correctOptionIndex (0-3), explanation, subject, topic, difficulty, type "single", and sourceReferences. Ensure every string is properly escaped and the JSON is syntactically valid.\n\nSOURCE MATERIAL:\n${sourceText ? sourceText.slice(0, 60000) : topic || subject}`;
+      const generated = await generateOpenRouterText(prompt, true);
+      let parsed: any[];
+      try {
+        parsed = parseOpenRouterJsonArray(generated, ['questions', 'mcqs', 'items']);
+      } catch {
+        // Models occasionally emit a truncated or malformed batch. Give one
+        // repair attempt, preserving the generated content and never inventing
+        // additional questions or facts.
+        const repaired = await generateOpenRouterText(`Repair the malformed JSON below. Return only a valid JSON object with a "questions" array. Preserve all question content and values exactly; only repair JSON syntax and escaping. Do not add or remove questions.\n\n${generated}`, true);
+        parsed = parseOpenRouterJsonArray(repaired, ['questions', 'mcqs', 'items']);
+      }
       if (!Array.isArray(parsed) || parsed.length === 0) throw new Error('The model returned no questions');
       const questions = parsed.filter((q: any) => q.question && Array.isArray(q.options) && q.options.length === 4 && Number.isInteger(q.correctOptionIndex) && q.correctOptionIndex >= 0 && q.correctOptionIndex < 4).map((q: any) => ({
         ...q,
@@ -1398,7 +1408,7 @@ function sendBufferedSse(res: Response, text: string, model: string) {
   res.end();
 }
 
-async function generateOpenRouterText(prompt: string): Promise<string> {
+async function generateOpenRouterText(prompt: string, jsonObject = false): Promise<string> {
   const failures: string[] = [];
   if (OR_KEY && providerIsAvailable('openrouter')) {
     const response = await fetch(`${OR_BASE}/chat/completions`, {
@@ -1417,7 +1427,8 @@ async function generateOpenRouterText(prompt: string): Promise<string> {
           { role: 'user', content: prompt }
         ],
         max_tokens: 8192,
-        temperature: 0.35
+        temperature: jsonObject ? 0.1 : 0.35,
+        ...(jsonObject ? { response_format: { type: 'json_object' } } : {})
       }),
       signal: AbortSignal.timeout(OR_REQUEST_TIMEOUT_MS)
     });

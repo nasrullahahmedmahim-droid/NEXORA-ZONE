@@ -1123,7 +1123,9 @@ app.post('/api/rooms/quiz/:code/score', (req: Request, res: Response) => {
 // responses are cached briefly so browsing stays fast and we don't
 // hammer the upstream service. No credentials are required or exposed.
 // ----------------------------------------------------
-const QBANK_BASE = (process.env.QBANK_API_URL || 'https://diuqbank.com').replace(/\/+$/, '');
+// The original DIUQBank hostname now redirects its public website to OurDIU.
+// Keep the API host configurable for deployments where the upstream changes.
+const QBANK_BASE = (process.env.QBANK_API_URL || 'https://ourdiu.com').replace(/\/+$/, '');
 const QBANK_PAPER_BASE = (process.env.QBANK_FILES_URL || 'https://files.ourdiu.com').replace(/\/+$/, '');
 
 interface QbankCacheEntry {
@@ -1140,9 +1142,8 @@ async function qbankFetchJson(upstreamPath: string, ttlMs: number): Promise<any>
   if (hit && Date.now() - hit.ts < ttlMs) return hit.data;
 
   const res = await fetch(`${QBANK_BASE}${upstreamPath}`, {
-    // DIUQBank's public edge rejects anonymous server runtimes that send no
-    // browser identity. Keep requests read-only and identify the public site as
-    // the referrer; no user credentials or private data are sent upstream.
+    // Identify the public upstream origin. Requests are read-only and include
+    // no user credentials or private data.
     headers: {
       'Accept': 'application/json',
       'Accept-Language': 'en-US,en;q=0.9',

@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { NexoraLogo } from '../branding/NexoraLogo';
 import { UserProfile } from '../../types';
-import { Menu, X, Sun, Moon, Sparkles, BookOpen, Gamepad2, MessageSquare, User, Info, CheckCircle2, Sliders, FolderOpen, GraduationCap, CalendarDays, Code2, Calculator } from 'lucide-react';
+import { Menu, X, Sun, Moon, Sparkles, BookOpen, Gamepad2, MessageSquare, User, Info, CheckCircle2, Sliders, FolderOpen, GraduationCap, CalendarDays, Code2, Calculator, Presentation } from 'lucide-react';
 
 interface NavbarProps {
   currentTab: string;
@@ -34,6 +34,7 @@ export const Navbar: React.FC<NavbarProps> = ({
     { id: 'calculator', label: 'Calculator', icon: Calculator },
     { id: 'games', label: 'Games', icon: Gamepad2 },
     { id: 'messages', label: 'Messages', icon: MessageSquare },
+    { id: 'meet', label: 'NEXORA MEET', icon: Presentation },
     { id: 'profile', label: 'Profile', icon: User },
     { id: 'about', label: 'About', icon: Info }
   ];

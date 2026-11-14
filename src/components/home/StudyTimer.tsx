@@ -29,6 +29,7 @@ export const StudyTimer: React.FC<StudyTimerProps> = ({
   const [pomodoroShortBreak, setPomodoroShortBreak] = useState<number>(5);
   const [pomodoroLongBreak, setPomodoroLongBreak] = useState<number>(15);
   const [completedSessionsCount, setCompletedSessionsCount] = useState<number>(0);
+  const completionHandledRef = useRef(false);
 
   useEffect(() => {
     localStorage.setItem('nexora_focus_timer_active', String(isRunning));
@@ -52,22 +53,32 @@ export const StudyTimer: React.FC<StudyTimerProps> = ({
 
   const targetSeconds = getTargetSeconds();
 
-  // Play synthesized notification tone via Web Audio API
+  // Play two short beeps over about two seconds through Web Audio.
   const playNotificationSound = () => {
     if (!soundEnabled) return;
     try {
       const audioCtx = new (window.AudioContext || (window as any).webkitAudioContext)();
-      const osc = audioCtx.createOscillator();
-      const gain = audioCtx.createGain();
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(587.33, audioCtx.currentTime); // D5
-      osc.frequency.setValueAtTime(880.0, audioCtx.currentTime + 0.15); // A5
-      gain.gain.setValueAtTime(0.3, audioCtx.currentTime);
-      gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.6);
-      osc.connect(gain);
-      gain.connect(audioCtx.destination);
-      osc.start();
-      osc.stop(audioCtx.currentTime + 0.6);
+      const notes = [
+        { frequency: 880, start: 0, duration: 0.42 },
+        { frequency: 880, start: 1.05, duration: 0.72 }
+      ];
+      const now = audioCtx.currentTime;
+      for (const note of notes) {
+        const oscillator = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        const start = now + note.start;
+        oscillator.type = 'sine';
+        oscillator.frequency.setValueAtTime(note.frequency, start);
+        gain.gain.setValueAtTime(0.0001, start);
+        gain.gain.exponentialRampToValueAtTime(0.16, start + 0.025);
+        gain.gain.setValueAtTime(0.16, start + note.duration * 0.55);
+        gain.gain.exponentialRampToValueAtTime(0.0001, start + note.duration);
+        oscillator.connect(gain);
+        gain.connect(audioCtx.destination);
+        oscillator.start(start);
+        oscillator.stop(start + note.duration);
+      }
+      window.setTimeout(() => { void audioCtx.close(); }, 2100);
     } catch (e) {
       console.warn('Audio playback not supported', e);
     }
@@ -84,7 +95,8 @@ export const StudyTimer: React.FC<StudyTimerProps> = ({
         const deltaSeconds = (now - lastTickTimeRef.current) / 1000;
         setElapsedSeconds((prev) => {
           const next = prev + deltaSeconds;
-          if (mode !== 'stopwatch' && next >= targetSeconds) {
+          if (mode !== 'stopwatch' && next >= targetSeconds && !completionHandledRef.current) {
+            completionHandledRef.current = true;
             handleComplete();
             return targetSeconds;
           }
@@ -106,6 +118,8 @@ export const StudyTimer: React.FC<StudyTimerProps> = ({
   }, [isRunning, mode, targetSeconds]);
 
   const handleStart = () => {
+    if (mode !== 'stopwatch' && elapsedSeconds >= targetSeconds) setElapsedSeconds(0);
+    completionHandledRef.current = false;
     setIsRunning(true);
   };
 
@@ -115,6 +129,7 @@ export const StudyTimer: React.FC<StudyTimerProps> = ({
 
   const handleReset = () => {
     setIsRunning(false);
+    completionHandledRef.current = false;
     setElapsedSeconds(0);
   };
 

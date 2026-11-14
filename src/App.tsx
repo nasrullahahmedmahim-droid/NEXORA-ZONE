@@ -69,6 +69,7 @@ import { DiuStudentDashboard } from './components/dashboard/DiuStudentDashboard'
 import { AcademicOverview } from './components/academic/AcademicOverview';
 const CodingLabPage = lazy(() => import('./components/coding/CodingLab').then((module) => ({ default: module.CodingLab })));
 const ClassWizCalculator = lazy(() => import('./components/calculator/ClassWizCalculator').then((module) => ({ default: module.ClassWizCalculator })));
+const MeetWorkspace = lazy(() => import('./components/meet/MeetWorkspace').then((module) => ({ default: module.MeetWorkspace })));
 
 // Icons
 import {
@@ -187,6 +188,7 @@ export default function App() {
     let stopSync = () => {};
     let disposed = false;
     let authResolved = false;
+    let initialSessionTimer: number | undefined;
     let activationVersion = 0;
 
     const applyAuthUser = (user: User) => {
@@ -248,6 +250,7 @@ export default function App() {
     const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
       if (session?.user) {
         authResolved = true;
+        window.clearTimeout(initialSessionTimer);
         // Put the authenticated identity in React immediately. Progress restore may take
         // longer (or fail because the sync table is not installed), but login must stick.
         applyAuthUser(session.user);
@@ -261,8 +264,20 @@ export default function App() {
         // INITIAL_SESSION can briefly be null while Supabase consumes the OAuth callback.
         // Do not overwrite the guest profile until initial session detection has settled.
         if (event === 'INITIAL_SESSION') {
-          window.setTimeout(() => {
+          window.clearTimeout(initialSessionTimer);
+          initialSessionTimer = window.setTimeout(async () => {
             if (disposed || authResolved) return;
+            // Confirm the persisted session with the shared client before treating
+            // the initial null notification as a genuine signed-out state.
+            const { data, error } = await supabase!.auth.getSession();
+            if (disposed || authResolved) return;
+            if (data.session?.user) {
+              authResolved = true;
+              applyAuthUser(data.session.user);
+              await activateAccount(data.session.user);
+              return;
+            }
+            if (error) console.error('Could not confirm the initial Supabase session.', error);
             authResolved = true;
             activationVersion++;
             activeUserId = '';
@@ -330,6 +345,7 @@ export default function App() {
     })();
     return () => {
       disposed = true;
+      window.clearTimeout(initialSessionTimer);
       stopSync();
       subscription.unsubscribe();
     };
@@ -764,6 +780,12 @@ export default function App() {
           <div className="animate-in fade-in duration-300">
             <MessagesView currentUser={profile} />
           </div>
+        )}
+
+        {currentTab === 'meet' && (
+          <Suspense fallback={<div className="rounded-2xl border border-slate-800 bg-slate-900 p-6 text-sm text-slate-400">Opening NEXORA Meet…</div>}>
+            <MeetWorkspace profile={profile} theme={theme} onSignIn={() => setIsAuthModalOpen(true)} />
+          </Suspense>
         )}
 
         {/* ==================== 8. PROFILE TAB ==================== */}

@@ -16,6 +16,7 @@
     "test:document-intelligence": "tsx --test tests/document-intelligence.test.ts"
   },
   "dependencies": {
+    "@excalidraw/excalidraw": "0.18.1",
     "@google/genai": "^3.0.0",
     "@supabase/supabase-js": "^2.119.0",
     "@tailwindcss/vite": "^4.3.3",

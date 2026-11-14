@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { NexoraLogo } from '../branding/NexoraLogo';
 import { UserProfile } from '../../types';
 import { Menu, X, Sun, Moon, Sparkles, BookOpen, Gamepad2, MessageSquare, User, Info, CheckCircle2, Sliders, FolderOpen, GraduationCap, CalendarDays, Code2, Calculator, Presentation } from 'lucide-react';
+import { appPathForTab } from '../../services/appRouting';
 
 interface NavbarProps {
   currentTab: string;
@@ -48,21 +49,23 @@ export const Navbar: React.FC<NavbarProps> = ({
       <div className="max-w-7xl mx-auto flex items-center justify-between gap-8 px-4 sm:px-6 py-3.5">
         
         {/* Zone 1: Single text element Brand Wordmark */}
-        <button
-          onClick={() => { onSelectTab('home'); setMobileMenuOpen(false); }}
+        <a
+          href="/"
+          onClick={(event) => { if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return; event.preventDefault(); onSelectTab('home'); setMobileMenuOpen(false); }}
           className="flex items-center gap-2 text-left cursor-pointer shrink-0"
         >
           <NexoraLogo size="sm" showWordmark={true} />
-        </button>
+        </a>
 
         {/* Zone 2: 5–6 concise single-line text navigation links */}
         <nav className="hidden lg:flex items-center gap-5 xl:gap-7 text-sm font-medium text-slate-300 overflow-x-auto">
           {navLinks.map((link) => {
             const isActive = currentTab === link.id;
             return (
-              <button
+              <a
                 key={link.id}
-                onClick={() => onSelectTab(link.id)}
+                href={appPathForTab(link.id, window.location.pathname)}
+                onClick={(event) => { if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return; event.preventDefault(); onSelectTab(link.id); }}
                 className={`transition-colors whitespace-nowrap shrink-0 py-1 border-b-2 font-medium cursor-pointer ${
                   isActive
                     ? 'text-cyan-400 border-cyan-400'
@@ -70,7 +73,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                 }`}
               >
                 {link.label}
-              </button>
+              </a>
             );
           })}
         </nav>
@@ -167,9 +170,12 @@ export const Navbar: React.FC<NavbarProps> = ({
             const Icon = link.icon;
             const isActive = currentTab === link.id;
             return (
-              <button
+              <a
                 key={link.id}
-                onClick={() => {
+                href={appPathForTab(link.id, window.location.pathname)}
+                onClick={(event) => {
+                  if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+                  event.preventDefault();
                   onSelectTab(link.id);
                   setMobileMenuOpen(false);
                 }}
@@ -181,7 +187,7 @@ export const Navbar: React.FC<NavbarProps> = ({
               >
                 <Icon className="w-4 h-4" />
                 <span>{link.label}</span>
-              </button>
+              </a>
             );
           })}
         </div>

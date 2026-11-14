@@ -8,6 +8,7 @@ import type { User } from '@supabase/supabase-js';
 import { UserProfile, Course, StudySession, DocumentItem, AcademicCourseSelection } from './types';
 import { DEFAULT_PROFILE, storageService } from './services/storage';
 import { supabase, syncAccountData, startAccountDataSync, flushAccountData, clearSignedInAccountData } from './services/supabase';
+import { appPathForTab, resolveAppRoute } from './services/appRouting';
 
 // Layout & Branding
 import { Navbar } from './components/layout/Navbar';
@@ -116,17 +117,22 @@ export default function App() {
   }, [profile.id]);
 
   const [currentTab, setCurrentTab] = useState<string>(() => {
-    if (window.location.pathname === '/coding-lab') return 'coding-lab';
-    if (window.location.pathname === '/calculator') return 'calculator';
-    const params = new URLSearchParams(window.location.search);
-    if (params.has('classroom')) return 'classroom';
-    if (params.has('smartBoard') || params.has('meetBoard')) return 'meet';
-    return 'home';
+    return resolveAppRoute(window.location.pathname, window.location.search).tab;
   });
   const [studySubTab, setStudySubTab] = useState<
     'tutor' | 'document' | 'flashcards' | 'notes' | 'mcq' | 'library' | 'editor' | 'canva'
-  >('tutor');
-  const [activeGameId, setActiveGameId] = useState<string | null>(null);
+  >(() => {
+    const tool = new URLSearchParams(window.location.search).get('tool');
+    return ['tutor', 'document', 'flashcards', 'notes', 'mcq', 'library', 'editor', 'canva'].includes(tool || '') ? tool as any : 'tutor';
+  });
+  const [activeGameId, setActiveGameId] = useState<string | null>(() => {
+    const game = new URLSearchParams(window.location.search).get('game');
+    return ['chess', 'quiz-battle', 'memory-match', 'typing-speed'].includes(game || '') ? game : null;
+  });
+  const [keepClassroomMounted, setKeepClassroomMounted] = useState(() => {
+    try { return resolveAppRoute(window.location.pathname, window.location.search).tab === 'classroom' || Boolean(sessionStorage.getItem('nexora_active_classroom')); }
+    catch { return resolveAppRoute(window.location.pathname, window.location.search).tab === 'classroom'; }
+  });
   const [qbankFocusId, setQbankFocusId] = useState<number | null>(null);
 
   // PDF Viewer Modal
@@ -140,7 +146,6 @@ export default function App() {
   const [isImportModalOpen, setIsImportModalOpen] = useState<boolean>(false);
   const [isSettingsModalOpen, setIsSettingsModalOpen] = useState<boolean>(false);
   const [accountSyncError, setAccountSyncError] = useState<string>('');
-  const [accountDataRevision, setAccountDataRevision] = useState(0);
   const [driveReadyUserId, setDriveReadyUserId] = useState<string>('');
 
   // Cozy Settings
@@ -161,7 +166,6 @@ export default function App() {
       setSessions(storageService.getStudySessions());
       setFlashcards(storageService.getFlashcards());
       setAcademicCourses(storageService.getAcademicProfile(restoredProfile.id)?.courses || []);
-      setAccountDataRevision((revision) => revision + 1);
     };
     window.addEventListener('nexora:account-data-restored', refreshRestoredAccountData);
     return () => window.removeEventListener('nexora:account-data-restored', refreshRestoredAccountData);
@@ -457,19 +461,41 @@ export default function App() {
   const handleSelectTab = (tab: string) => {
     setCurrentTab(tab);
     setActiveGameId(null);
-    const nextPath = tab === 'coding-lab' ? '/coding-lab' : tab === 'calculator' ? '/calculator' : '/';
+    if (tab === 'classroom') setKeepClassroomMounted(true);
+    const nextPath = appPathForTab(tab, window.location.pathname);
     if (window.location.pathname !== nextPath) window.history.pushState({ tab }, '', nextPath);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
   useEffect(() => {
+    if (currentTab === 'classroom') setKeepClassroomMounted(true);
+    const nextPath = appPathForTab(currentTab, window.location.pathname);
+    if (window.location.pathname !== nextPath) window.history.pushState({ tab: currentTab }, '', nextPath);
+  }, [currentTab]);
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (currentTab === 'study') {
+      if (studySubTab === 'tutor') params.delete('tool'); else params.set('tool', studySubTab);
+    } else if (currentTab !== 'meet') params.delete('tool');
+    if (currentTab === 'games' && activeGameId) params.set('game', activeGameId);
+    else if (currentTab !== 'games') params.delete('game');
+    const query = params.toString();
+    const nextUrl = `${window.location.pathname}${query ? `?${query}` : ''}${window.location.hash}`;
+    if (`${window.location.pathname}${window.location.search}${window.location.hash}` !== nextUrl) window.history.replaceState(window.history.state, '', nextUrl);
+  }, [currentTab, studySubTab, activeGameId]);
+
+  useEffect(() => {
     const syncRoute = () => {
       const params = new URLSearchParams(window.location.search);
-      setCurrentTab(
-        window.location.pathname === '/coding-lab' ? 'coding-lab' :
-        window.location.pathname === '/calculator' ? 'calculator' :
-        params.has('smartBoard') || params.has('meetBoard') ? 'meet' : 'home'
-      );
+      const route = resolveAppRoute(window.location.pathname, window.location.search);
+      setCurrentTab(route.tab);
+      if (route.tab === 'study') {
+        const tool = params.get('tool');
+        if (tool && ['tutor', 'document', 'flashcards', 'notes', 'mcq', 'library', 'editor', 'canva'].includes(tool)) setStudySubTab(tool as any);
+      }
+      if (route.tab === 'games') setActiveGameId(params.get('game'));
+      if (route.tab === 'classroom') setKeepClassroomMounted(true);
     };
     window.addEventListener('popstate', syncRoute);
     return () => window.removeEventListener('popstate', syncRoute);
@@ -523,7 +549,7 @@ export default function App() {
       </div>}
 
       {/* Main Content Viewport */}
-      <main key={accountDataRevision} className="relative z-10 flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 md:py-8 space-y-8">
+      <main className="relative z-10 flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 md:py-8 space-y-8">
         <EngagementTracker module={currentTab} />
         
         {/* ==================== 1. HOME TAB ==================== */}
@@ -812,13 +838,7 @@ export default function App() {
           </Suspense>
         )}
 
-        {currentTab === 'classroom' && (
-          <ClassroomErrorBoundary>
-            <Suspense fallback={<div className="mx-auto min-h-[50vh] max-w-5xl rounded-3xl border border-slate-800 bg-slate-900 p-8 text-sm text-slate-300">Opening NEXORA Live Classroom…</div>}>
-              <LiveClassroom profile={profile} theme={theme} onSignIn={() => setIsAuthModalOpen(true)} />
-            </Suspense>
-          </ClassroomErrorBoundary>
-        )}
+        {keepClassroomMounted && <div hidden={currentTab !== 'classroom'}><ClassroomErrorBoundary><Suspense fallback={<div className="mx-auto min-h-[50vh] max-w-5xl rounded-3xl border border-slate-800 bg-slate-900 p-8 text-sm text-slate-300">Opening NEXORA Live Classroom…</div>}><LiveClassroom profile={profile} theme={theme} onSignIn={() => setIsAuthModalOpen(true)} /></Suspense></ClassroomErrorBoundary></div>}
 
         {/* ==================== 8. PROFILE TAB ==================== */}
         {currentTab === 'profile' && (

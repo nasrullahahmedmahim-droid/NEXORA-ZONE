@@ -125,7 +125,12 @@ function VideoTile({ participant, local, active, compact = false, source = 'prim
 export const LiveClassroom: React.FC<Props> = ({ profile, theme, onSignIn }) => {
   const signedIn = profile.id !== 'guest' && Boolean(profile.email?.includes('@'));
   const [title, setTitle] = useState('NEXORA Live Classroom');
-  const [code, setCode] = useState(() => new URLSearchParams(window.location.search).get('classroom') || '');
+  const [recoveryCode] = useState(() => {
+    const pathCode = window.location.pathname.match(/^\/classroom\/([A-HJ-NP-Z2-9]{8})$/i)?.[1];
+    return (pathCode || new URLSearchParams(window.location.search).get('classroom') || sessionStorage.getItem('nexora_active_classroom') || '').toUpperCase();
+  });
+  const [code, setCode] = useState(recoveryCode);
+  const recoveryAttempted = useRef(false);
   const [active, setActive] = useState<ActiveRoom | null>(null);
   const [details, setDetails] = useState<ClassroomDetails | null>(null);
   const [busy, setBusy] = useState(false);
@@ -157,6 +162,15 @@ export const LiveClassroom: React.FC<Props> = ({ profile, theme, onSignIn }) => 
   const codeQueueRef = useRef<Promise<void>>(Promise.resolve());
   const presentationRequestRef = useRef(Promise.resolve());
   const [codeConflict, setCodeConflict] = useState(false);
+
+  const mediaPreferenceKey = (classroomId: string) => `nexora_classroom_media:${classroomId}:${profile.id}`;
+  const saveMediaPreference = (classroomId: string, media: 'camera' | 'microphone', enabled: boolean) => {
+    try {
+      const key = mediaPreferenceKey(classroomId);
+      const saved = JSON.parse(sessionStorage.getItem(key) || '{}');
+      sessionStorage.setItem(key, JSON.stringify({ ...saved, [media]: enabled }));
+    } catch { /* Media can still be used when temporary storage is unavailable. */ }
+  };
 
   const applyPresentationAnnotations = (presentation: ClassroomDetails['presentation']) => {
     presentationRef.current = presentation;
@@ -206,7 +220,7 @@ export const LiveClassroom: React.FC<Props> = ({ profile, theme, onSignIn }) => 
   useEffect(() => {
     if (!active) return;
     let alive = true;
-    const load = async () => { try { const next = await classroomService.details(active.classroom.id); if (alive) { setActive((current) => current && current.membership.role !== next.membership.role ? { ...current, membership: next.membership } : current); setDetails(next); setHandRaised(Boolean(next.membership.hand_raised)); applyPresentationAnnotations(next.presentation); } } catch (cause) { if (alive) setError(apiMessage(cause)); } };
+    const load = async () => { try { const next = await classroomService.details(active.classroom.id); if (alive && next.classroom.status === 'ended') { sessionStorage.removeItem('nexora_active_classroom'); sessionStorage.removeItem(mediaPreferenceKey(active.classroom.id)); setError('The host ended this classroom. You can no longer rejoin it.'); setActive(null); setDetails(null); if (window.location.pathname.startsWith('/classroom')) window.history.replaceState(window.history.state, '', '/classroom'); return; } if (alive) { setActive((current) => current && current.membership.role !== next.membership.role ? { ...current, membership: next.membership } : current); setDetails(next); setHandRaised(Boolean(next.membership.hand_raised)); applyPresentationAnnotations(next.presentation); } } catch (cause) { if (alive) setError(apiMessage(cause)); } };
     void load();
     const timer = window.setInterval(() => { void load(); }, 4500);
     return () => { alive = false; window.clearInterval(timer); };
@@ -275,6 +289,20 @@ export const LiveClassroom: React.FC<Props> = ({ profile, theme, onSignIn }) => 
         await current.connect(credentials.url, credentials.token, { autoSubscribe: false });
         if (cancelled) { current.disconnect(); return; }
         setRoom(current); setConnection('connected');
+        try {
+          const preferences = JSON.parse(sessionStorage.getItem(mediaPreferenceKey(active.classroom.id)) || '{}');
+          if (preferences.camera || preferences.microphone) {
+            const results = await Promise.allSettled([
+              preferences.camera ? current.localParticipant.setCameraEnabled(true) : Promise.resolve(),
+              preferences.microphone ? current.localParticipant.setMicrophoneEnabled(true) : Promise.resolve()
+            ]);
+            setCameraOn(preferences.camera && results[0].status === 'fulfilled');
+            setMicOn(preferences.microphone && results[1].status === 'fulfilled');
+            if (results.some((result, index) => result.status === 'rejected' && (index === 0 ? preferences.camera : preferences.microphone))) {
+              setMediaMessage('You rejoined the classroom. Allow camera or microphone access again to restore the devices you were using.');
+            }
+          }
+        } catch { /* Do not block the meeting if prior device preferences cannot be read. */ }
       } catch (cause) {
         if (!cancelled) {
           setConnection('disconnected');
@@ -287,7 +315,13 @@ export const LiveClassroom: React.FC<Props> = ({ profile, theme, onSignIn }) => 
     return () => { cancelled = true; current?.disconnect(); setRoom((existing) => existing === current ? null : existing); };
   }, [active?.classroom.id, profile.displayName, restorePreviousPresentation]);
 
-  const enterRoom = async (joined: ActiveRoom) => { setActive(joined); setDetails(null); setError(''); };
+  const enterRoom = async (joined: ActiveRoom, updateLocation = true) => {
+    setActive(joined); setDetails(null); setError('');
+    sessionStorage.setItem('nexora_active_classroom', joined.classroom.meeting_code);
+    setCode(joined.classroom.meeting_code);
+    const roomPath = `/classroom/${joined.classroom.meeting_code}`;
+    if (updateLocation && window.location.pathname !== roomPath) window.history.pushState({ tab: 'classroom' }, '', roomPath);
+  };
   const createRoom = async () => {
     setBusy(true); setError('');
     try { const result = await classroomService.create(title); setCode(result.classroom.meeting_code); await enterRoom(result); }
@@ -300,6 +334,21 @@ export const LiveClassroom: React.FC<Props> = ({ profile, theme, onSignIn }) => 
     catch (cause) { setError(apiMessage(cause)); }
     finally { setBusy(false); }
   };
+  useEffect(() => {
+    if (!signedIn || !recoveryCode || recoveryAttempted.current || active) return;
+    recoveryAttempted.current = true;
+    let cancelled = false;
+    setBusy(true); setError('');
+    void classroomService.join(recoveryCode).then((result) => {
+      if (!cancelled) return enterRoom(result, false);
+    }).catch((cause) => {
+      if (cancelled) return;
+      sessionStorage.removeItem('nexora_active_classroom');
+      setError(`This meeting could not be restored. ${apiMessage(cause)}`);
+      if (/^\/classroom\/[A-HJ-NP-Z2-9]{8}$/i.test(window.location.pathname)) window.history.replaceState(window.history.state, '', '/classroom');
+    }).finally(() => { if (!cancelled) setBusy(false); });
+    return () => { cancelled = true; };
+  }, [signedIn, recoveryCode]);
   const closeRoom = async (endForEveryone = false) => {
     if (!active) return;
     setBusy(true); setError('');
@@ -307,19 +356,20 @@ export const LiveClassroom: React.FC<Props> = ({ profile, theme, onSignIn }) => 
       if (endForEveryone && active.membership.role === 'host') await classroomService.end(active.classroom.id);
       else await classroomService.leave(active.classroom.id);
       room?.disconnect(); setRoom(null); setActive(null); setDetails(null); setCameraOn(false); setMicOn(false); setScreenOn(false);
-      const url = new URL(window.location.href); url.searchParams.delete('classroom'); url.searchParams.delete('meetBoard'); url.searchParams.delete('meetShare');
-      window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
+      sessionStorage.removeItem('nexora_active_classroom');
+      sessionStorage.removeItem(mediaPreferenceKey(active.classroom.id));
+      window.history.replaceState({}, '', '/classroom');
     } catch (cause) { setError(apiMessage(cause)); }
     finally { setBusy(false); }
   };
   const toggleCamera = async () => {
     if (!room) return;
-    try { await room.localParticipant.setCameraEnabled(!cameraOn); setCameraOn(!cameraOn); }
+    try { await room.localParticipant.setCameraEnabled(!cameraOn); setCameraOn(!cameraOn); if (active) saveMediaPreference(active.classroom.id, 'camera', !cameraOn); }
     catch (cause) { setError(`Camera could not start. Check browser permission and device. ${apiMessage(cause)}`); }
   };
   const toggleMic = async () => {
     if (!room) return;
-    try { await room.localParticipant.setMicrophoneEnabled(!micOn); setMicOn(!micOn); }
+    try { await room.localParticipant.setMicrophoneEnabled(!micOn); setMicOn(!micOn); if (active) saveMediaPreference(active.classroom.id, 'microphone', !micOn); }
     catch (cause) { setError(`Microphone could not start. Check browser permission and device. ${apiMessage(cause)}`); }
   };
   const setPresentationMode = async (mode: 'meeting' | 'smartboard' | 'code' | 'screen', boardId?: string, shareToken?: string) => {
@@ -450,8 +500,7 @@ export const LiveClassroom: React.FC<Props> = ({ profile, theme, onSignIn }) => 
   };
   const copyInvite = async () => {
     if (!active) return;
-    const url = new URL(window.location.href); url.searchParams.set('classroom', active.classroom.meeting_code);
-    url.searchParams.delete('meetBoard'); url.searchParams.delete('meetShare'); url.searchParams.delete('smartBoard');
+    const url = new URL(`/classroom/${active.classroom.meeting_code}`, window.location.origin);
     try { await navigator.clipboard.writeText(url.toString()); }
     catch { setError('The invitation link is ready in the address bar but clipboard access was blocked.'); }
   };

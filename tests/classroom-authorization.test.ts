@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { canEditClassroomBoard, canEndClassroom, canManageClassroom, canPublishScreen, isActiveMember, isMeetingCode } from '../src/server/classroomAuthorization';
 import { canEditPresentedBoard } from '../src/services/classroom';
+import { appPathForTab, resolveAppRoute } from '../src/services/appRouting';
 import { containedMediaRect, isValidAnnotationSnapshot, normalizedMediaPoint, shouldApplyAnnotationSnapshot } from '../src/services/screenAnnotationGeometry';
 
 const host = { userId: 'teacher-1', role: 'host' as const, leftAt: null, canShareScreen: false, canEditBoard: false };
@@ -37,6 +38,15 @@ test('presented Smart Board modes enforce host, viewer, and granted collaborator
   assert.equal(canEditPresentedBoard('collaborative', 'teacher', false), true);
   assert.equal(canEditPresentedBoard('collaborative', 'student', true), true);
   assert.equal(canEditPresentedBoard('collaborative', 'student', false), false);
+});
+
+test('major pages resolve to independent routes and classroom links preserve meeting codes', () => {
+  assert.deepEqual(resolveAppRoute('/study-ai'), { tab: 'study' });
+  assert.deepEqual(resolveAppRoute('/smartboard'), { tab: 'meet' });
+  assert.deepEqual(resolveAppRoute('/messages'), { tab: 'messages' });
+  assert.deepEqual(resolveAppRoute('/classroom/ABCD2345'), { tab: 'classroom', meetingId: 'ABCD2345' });
+  assert.equal(appPathForTab('classroom', '/classroom/ABCD2345'), '/classroom/ABCD2345');
+  assert.equal(appPathForTab('profile'), '/profile');
 });
 
 test('room membership and invite-code validation reject inactive users and malformed codes', () => {

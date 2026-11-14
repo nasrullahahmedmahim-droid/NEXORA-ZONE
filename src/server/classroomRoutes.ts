@@ -110,7 +110,7 @@ router.post('/', async (req: AuthenticatedRequest, res: Response) => {
       await db.from('nexora_classrooms').delete().eq('id', room.id);
       throw new Error(presentationError.message);
     }
-    return res.status(201).json({ classroom: room, membership: { role: 'host' }, invitePath: `/?classroom=${encodeURIComponent(room.meeting_code)}` });
+    return res.status(201).json({ classroom: room, membership: { role: 'host' }, invitePath: `/classroom/${encodeURIComponent(room.meeting_code)}` });
   } catch (error: any) { return res.status(500).json({ error: databaseErrorMessage(error, 'Could not create the classroom.') }); }
 });
 

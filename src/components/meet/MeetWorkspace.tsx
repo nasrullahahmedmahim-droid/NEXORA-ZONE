@@ -12,6 +12,7 @@ import { smartBoardLocal, type LocalCloudDraft, type LocalSmartBoard } from '../
 type Props = { profile: UserProfile; theme: 'dark' | 'light'; onSignIn: () => void };
 type SaveState = 'saved' | 'saving' | 'unsaved' | 'error';
 type NetworkState = 'connecting' | 'connected' | 'reconnecting' | 'disconnected' | 'error';
+type BoardInsertDialog = { kind: 'equation' | 'code' | 'table' | 'rename'; title?: string };
 const LOCAL_EXCALIDRAW_UI_OPTIONS = { tools: { image: true } };
 const CLOUD_EXCALIDRAW_UI_OPTIONS = { tools: { image: false } };
 const StableExcalidraw = React.memo(Excalidraw);
@@ -78,9 +79,12 @@ export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn }) => 
   const [query, setQuery] = useState('');
   const [shareMode, setShareMode] = useState<'view' | 'edit'>('edit');
   const [shareUrl, setShareUrl] = useState('');
+  const [insertDialog, setInsertDialog] = useState<BoardInsertDialog | null>(null);
+  const [dialogValue, setDialogValue] = useState('');
+  const [tableSize, setTableSize] = useState({ rows: '3', columns: '3' });
   const apiRef = useRef<ExcalidrawImperativeAPI | null>(null);
-  const sceneChangeHandlerRef = useRef<(next: readonly ExcalidrawElement[], appState: any) => void>(() => {});
-  const stableSceneChange = useCallback((next: readonly ExcalidrawElement[], appState: any) => sceneChangeHandlerRef.current(next, appState), []);
+  const sceneChangeHandlerRef = useRef<(next: readonly ExcalidrawElement[], appState: any, files?: Record<string, unknown>) => void>(() => {});
+  const stableSceneChange = useCallback((next: readonly ExcalidrawElement[], appState: any, files?: Record<string, unknown>) => sceneChangeHandlerRef.current(next, appState, files), []);
   const bindExcalidrawApi = useCallback((api: ExcalidrawImperativeAPI) => { apiRef.current = api; }, []);
   const elementsRef = useRef<ExcalidrawElement[]>([]);
   const previousRef = useRef<Map<string, ExcalidrawElement>>(new Map());
@@ -148,12 +152,15 @@ export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn }) => 
     if (!isSignedIn) onSignIn();
   };
 
-  const renameLocalBoard = async (board: LocalSmartBoard) => {
-    const title = window.prompt('Board title', board.title);
-    if (!title?.trim()) return;
+  const renameLocalBoard = async (board: LocalSmartBoard, title = dialogValue) => {
+    if (!title.trim()) return;
     const updated = await smartBoardLocal.rename(board.id, title);
     setLocalBoards((current) => [updated, ...current.filter((item) => item.id !== updated.id)]);
-    if (localSelected?.id === updated.id) setLocalSelected(updated);
+    if (localSelected?.id === updated.id) {
+      setLocalSelected(updated);
+      await smartBoardLocal.save({ ...updated, elements: elementsRef.current, appState: canvasStateRef.current, files: apiRef.current?.getFiles() || updated.files });
+    }
+    setInsertDialog(null);
   };
 
   const duplicateLocalBoard = async (board: LocalSmartBoard) => {
@@ -289,7 +296,7 @@ export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn }) => 
     void (async () => {
       const local = await smartBoardLocal.get(id);
       if (!local) throw new Error('The local board could not be recovered.');
-      const cloud = await whiteboardService.createBoard(profile.id, local.title);
+      const cloud = await whiteboardService.createBoard(local.title);
       const scene = local.elements || [];
       for (let index = 0; index < scene.length; index += 100) await whiteboardService.saveElements(cloud.id, scene.slice(index, index + 100));
       await whiteboardService.saveCanvasState(cloud.id, local.appState || {});
@@ -344,15 +351,20 @@ export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn }) => 
     }, 300);
   }, []);
 
-  const onSceneChange = useCallback((next: readonly ExcalidrawElement[], appState: any) => {
+  const onSceneChange = useCallback((next: readonly ExcalidrawElement[], appState: any, changedFiles?: Record<string, unknown>) => {
     const scene = [...next];
-    if (applyingRemoteRef.current) { elementsRef.current = scene; previousRef.current = new Map(scene.map((item) => [item.id, item])); return; }
+    if (applyingRemoteRef.current) {
+      elementsRef.current = scene;
+      previousRef.current = new Map(scene.map((item) => [item.id, item]));
+      return;
+    }
+    const isLocalBoard = Boolean(localSelected);
     const nextCanvasState = {
       ...(typeof appState.viewBackgroundColor === 'string' ? { viewBackgroundColor: appState.viewBackgroundColor } : {}),
       ...(typeof appState.gridSize === 'number' || appState.gridSize === null ? { gridSize: appState.gridSize } : {})
     };
     const canvasChanged = JSON.stringify(nextCanvasState) !== JSON.stringify(canvasStateRef.current);
-    if (canvasChanged && selected && canEdit) {
+    if (!isLocalBoard && canvasChanged && selected && canEdit) {
       canvasStateRef.current = nextCanvasState;
       void channelRef.current?.sendCanvasState(nextCanvasState);
       window.clearTimeout(canvasTimerRef.current);
@@ -365,14 +377,16 @@ export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn }) => 
     }
     const previous = previousRef.current;
     const changed = scene.filter((element) => JSON.stringify(element) !== JSON.stringify(previous.get(element.id)));
-    elementsRef.current = scene; previousRef.current = new Map(scene.map((item) => [item.id, item])); setElements(scene);
-    if (localSelected) {
+    elementsRef.current = scene;
+    previousRef.current = new Map(scene.map((item) => [item.id, item]));
+    setElements(scene);
+    if (isLocalBoard && localSelected) {
       const appSnapshot = {
         viewBackgroundColor: typeof appState.viewBackgroundColor === 'string' ? appState.viewBackgroundColor : '#ffffff',
         gridSize: typeof appState.gridSize === 'number' || appState.gridSize === null ? appState.gridSize : null
       };
       canvasStateRef.current = appSnapshot;
-      const files = apiRef.current?.getFiles() || {};
+      const files = changedFiles || apiRef.current?.getFiles() || {};
       persistLocal({ ...localSelected, elements: scene, appState: appSnapshot, files });
       return;
     }
@@ -380,7 +394,7 @@ export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn }) => 
       const draft: LocalCloudDraft = {
         id: selected.id, cloudId: selected.id, title: selected.title, created_at: selected.created_at,
         updated_at: new Date().toISOString(), elements: scene,
-        appState: nextCanvasState, files: apiRef.current?.getFiles() || {}
+        appState: nextCanvasState, files: changedFiles || apiRef.current?.getFiles() || {}
       };
       setCloudDraft(draft); void smartBoardLocal.saveCloudDraft(draft).catch(() => setError('Could not save a local offline draft.'));
       if (changed.length) persist(selected.id, changed);
@@ -406,7 +420,13 @@ export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn }) => 
     if (!isSignedIn) onSignIn();
   };
 
-  const insertBoardObject = (kind: 'equation' | 'code' | 'table') => {
+  const beginInsert = (kind: 'equation' | 'code' | 'table') => {
+    setDialogValue(kind === 'equation' ? 'E = mc^2' : kind === 'code' ? 'function hello() {\n  return "NEXORA";\n}' : '');
+    setTableSize({ rows: '3', columns: '3' });
+    setInsertDialog({ kind });
+  };
+
+  const insertBoardObject = (kind: 'equation' | 'code' | 'table', value = dialogValue) => {
     const api = apiRef.current;
     if (!api) return;
     const appState = api.getAppState() as any;
@@ -415,16 +435,14 @@ export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn }) => 
     const y = -Number(appState.scrollY || 0) + window.innerHeight / (2 * zoom);
     let skeletons: any[] = [];
     if (kind === 'equation') {
-      const input = window.prompt('Enter an equation (supports common LaTeX commands):', 'E = mc^2');
-      if (!input?.trim()) return;
-      skeletons = [{ type: 'text', x, y, text: readableEquation(input), fontSize: 26, fontFamily: 1, strokeColor: '#0f172a' }];
+      if (!value.trim()) return;
+      skeletons = [{ type: 'text', x, y, text: readableEquation(value), fontSize: 26, fontFamily: 1, strokeColor: '#0f172a' }];
     } else if (kind === 'code') {
-      const source = window.prompt('Paste a code snippet:', 'function hello() {\n  return "NEXORA";\n}');
-      if (!source?.trim()) return;
-      skeletons = [{ type: 'text', x, y, text: source, fontSize: 18, fontFamily: 3, strokeColor: '#0f172a' }];
+      if (!value.trim()) return;
+      skeletons = [{ type: 'text', x, y, text: value, fontSize: 18, fontFamily: 3, strokeColor: '#0f172a' }];
     } else {
-      const rows = Math.max(1, Math.min(12, Number(window.prompt('Number of rows (1–12):', '3')) || 3));
-      const columns = Math.max(1, Math.min(10, Number(window.prompt('Number of columns (1–10):', '3')) || 3));
+      const rows = Math.max(1, Math.min(12, Number(tableSize.rows) || 3));
+      const columns = Math.max(1, Math.min(10, Number(tableSize.columns) || 3));
       const cellWidth = 150; const cellHeight = 54;
       for (let row = 0; row < rows; row++) for (let column = 0; column < columns; column++) {
         const cellX = x + column * cellWidth; const cellY = y + row * cellHeight;
@@ -434,12 +452,12 @@ export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn }) => 
     }
     const created = convertToExcalidrawElements(skeletons as any);
     api.updateScene({ elements: [...api.getSceneElements(), ...created] });
+    setInsertDialog(null);
   };
 
-  const rename = async (board: WhiteboardRecord) => {
-    const title = window.prompt('Board title', board.title);
+  const rename = async (board: WhiteboardRecord, title = dialogValue) => {
     if (!title?.trim()) return;
-    try { await whiteboardService.renameBoard(board.id, title); setBoards((current) => current.map((item) => item.id === board.id ? { ...item, title: title.trim().slice(0, 120) } : item)); if (selected?.id === board.id) setSelected({ ...board, title: title.trim().slice(0, 120) }); }
+    try { await whiteboardService.renameBoard(board.id, title); setBoards((current) => current.map((item) => item.id === board.id ? { ...item, title: title.trim().slice(0, 120) } : item)); if (selected?.id === board.id) setSelected({ ...board, title: title.trim().slice(0, 120) }); setInsertDialog(null); }
     catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not rename this board.'); }
   };
 
@@ -451,7 +469,7 @@ export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn }) => 
 
   const duplicate = async (board: WhiteboardRecord) => {
     setBusy(true);
-    try { const copy = await whiteboardService.duplicateBoard(board, profile.id); await refreshBoards(); await openBoard(copy); }
+    try { const copy = await whiteboardService.duplicateBoard(board); await refreshBoards(); await openBoard(copy); }
     catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not duplicate this board.'); }
     finally { setBusy(false); }
   };
@@ -527,17 +545,21 @@ export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn }) => 
   const recent = filtered.filter((board) => recentIds.includes(board.id));
   const saveLabel = saveState === 'saving' ? 'Saving…' : saveState === 'saved' ? (savedAt ? `Saved ${new Date(savedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : 'All changes saved') : saveState === 'error' ? 'Save failed' : 'Unsaved changes';
 
+  const actionDialog = insertDialog && <div className="fixed inset-0 z-50 grid place-items-center bg-black/70 p-4" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setInsertDialog(null); }}><form role="dialog" aria-modal="true" aria-labelledby="board-dialog-title" className="w-full max-w-lg rounded-2xl border border-slate-700 bg-slate-950 p-5 shadow-2xl" onSubmit={(event) => { event.preventDefault(); if (insertDialog.kind === 'rename') { if (localSelected) void renameLocalBoard(localSelected); else if (selected) void rename(selected); } else insertBoardObject(insertDialog.kind); }}><div className="flex items-center justify-between"><h2 id="board-dialog-title" className="text-base font-bold text-white">{insertDialog.kind === 'rename' ? 'Rename board' : insertDialog.kind === 'equation' ? 'Insert equation' : insertDialog.kind === 'code' ? 'Insert code' : 'Insert table'}</h2><button type="button" aria-label="Close" onClick={() => setInsertDialog(null)} className="rounded-lg p-2 text-slate-400 hover:bg-slate-800"><X size={16} /></button></div>{insertDialog.kind === 'table' ? <div className="mt-4 grid grid-cols-2 gap-3"><label className="text-xs text-slate-300">Rows (1–12)<input type="number" min="1" max="12" value={tableSize.rows} onChange={(event) => setTableSize((size) => ({ ...size, rows: event.target.value }))} className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-white" /></label><label className="text-xs text-slate-300">Columns (1–10)<input type="number" min="1" max="10" value={tableSize.columns} onChange={(event) => setTableSize((size) => ({ ...size, columns: event.target.value }))} className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-white" /></label></div> : <label className="mt-4 block text-xs text-slate-300">{insertDialog.kind === 'rename' ? 'Board title' : insertDialog.kind === 'equation' ? 'Equation (common LaTeX commands supported)' : 'Code snippet'}<textarea autoFocus rows={insertDialog.kind === 'code' ? 7 : 2} maxLength={insertDialog.kind === 'rename' ? 120 : 4000} value={dialogValue} onChange={(event) => setDialogValue(event.target.value)} className="mt-1 w-full resize-y rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-white outline-none focus:border-cyan-500" /></label>}<div className="mt-5 flex justify-end gap-2"><button type="button" onClick={() => setInsertDialog(null)} className="rounded-lg border border-slate-700 px-4 py-2 text-xs text-slate-300">Cancel</button><button type="submit" className="rounded-lg bg-cyan-300 px-4 py-2 text-xs font-bold text-slate-950">{insertDialog.kind === 'rename' ? 'Save name' : 'Insert'}</button></div></form></div>;
+
   if (localSelected && elements) return <section className="flex min-h-[calc(100dvh-11rem)] flex-col overflow-hidden rounded-2xl border border-slate-800 bg-slate-900 shadow-2xl">
+    {actionDialog}
     <header className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 px-3 py-3 sm:px-5">
       <div className="flex min-w-0 items-center gap-3"><button title="Back to boards" aria-label="Back to boards" onClick={closeBoard} className="rounded-lg p-2 text-slate-400 hover:bg-slate-800 hover:text-white"><ArrowLeft size={18} /></button><div className="min-w-0"><h1 className="max-w-[45vw] truncate text-sm font-bold text-white sm:text-base">{localSelected.title}</h1><div className="mt-1 text-[11px] text-emerald-300">Saved on this device · works offline</div></div></div>
-      <div className="flex flex-wrap items-center gap-1.5"><button onClick={() => insertBoardObject('equation')} className="rounded-lg border border-slate-700 px-2.5 py-2 text-xs text-slate-200 hover:bg-slate-800">ƒx Equation</button><button onClick={() => insertBoardObject('code')} className="inline-flex items-center gap-1 rounded-lg border border-slate-700 px-2.5 py-2 text-xs text-slate-200 hover:bg-slate-800"><Code2 size={13} />Code</button><button onClick={() => insertBoardObject('table')} className="inline-flex items-center gap-1 rounded-lg border border-slate-700 px-2.5 py-2 text-xs text-slate-200 hover:bg-slate-800"><Table2 size={13} />Table</button><button onClick={() => void renameLocalBoard(localSelected)} className="rounded-lg border border-slate-700 px-3 py-2 text-xs text-slate-200 hover:bg-slate-800">Rename</button><button onClick={() => void duplicateLocalBoard(localSelected)} className="rounded-lg border border-slate-700 px-3 py-2 text-xs text-slate-200 hover:bg-slate-800">Duplicate</button><button onClick={() => collaborateLocalBoard()} className="inline-flex items-center gap-1.5 rounded-lg bg-cyan-300 px-3 py-2 text-xs font-bold text-slate-950 hover:bg-cyan-200"><Share2 size={14} />Collaborate / Invite Others</button><ExportMenu onExport={exportScene} /></div>
+      <div className="flex flex-wrap items-center gap-1.5"><button onClick={() => beginInsert('equation')} className="rounded-lg border border-slate-700 px-2.5 py-2 text-xs text-slate-200 hover:bg-slate-800">ƒx Equation</button><button onClick={() => beginInsert('code')} className="inline-flex items-center gap-1 rounded-lg border border-slate-700 px-2.5 py-2 text-xs text-slate-200 hover:bg-slate-800"><Code2 size={13} />Code</button><button onClick={() => beginInsert('table')} className="inline-flex items-center gap-1 rounded-lg border border-slate-700 px-2.5 py-2 text-xs text-slate-200 hover:bg-slate-800"><Table2 size={13} />Table</button><button onClick={() => { setDialogValue(localSelected.title); setInsertDialog({ kind: 'rename', title: localSelected.title }); }} className="rounded-lg border border-slate-700 px-3 py-2 text-xs text-slate-200 hover:bg-slate-800">Rename</button><button onClick={() => void duplicateLocalBoard(localSelected)} className="rounded-lg border border-slate-700 px-3 py-2 text-xs text-slate-200 hover:bg-slate-800">Duplicate</button><button onClick={() => collaborateLocalBoard()} className="inline-flex items-center gap-1.5 rounded-lg bg-cyan-300 px-3 py-2 text-xs font-bold text-slate-950 hover:bg-cyan-200"><Share2 size={14} />Collaborate / Invite Others</button><ExportMenu onExport={exportScene} /></div>
     </header>
     {error && <div role="alert" className="mx-3 mt-3 flex items-start justify-between gap-2 rounded-xl border border-amber-700/50 bg-amber-950/40 px-3 py-2 text-xs text-amber-200"><span>{error}</span><button onClick={() => setError('')} aria-label="Dismiss error"><X size={14} /></button></div>}
-    <div className="min-h-[560px] flex-1 bg-white"><StableExcalidraw key={localSelected.id} theme={theme} UIOptions={LOCAL_EXCALIDRAW_UI_OPTIONS} initialData={localInitialData} excalidrawAPI={bindExcalidrawApi} onChange={stableSceneChange} /></div>
+    <div className="min-h-[560px] flex-1 bg-white [&_.excalidraw]:h-full [&_.excalidraw]:min-h-[560px] [&_.excalidraw__canvas]:touch-none"><StableExcalidraw key={localSelected.id} theme={theme} UIOptions={LOCAL_EXCALIDRAW_UI_OPTIONS} initialData={localInitialData} excalidrawAPI={bindExcalidrawApi} onChange={stableSceneChange} /></div>
     <footer className="flex justify-between border-t border-slate-800 px-4 py-2 text-[10px] text-slate-500"><span>Your work is stored in this browser. Collaboration is optional.</span><span>{saveLabel}</span></footer>
   </section>;
 
   if (selected && elements) return <section className="flex min-h-[calc(100dvh-11rem)] flex-col overflow-hidden rounded-2xl border border-slate-800 bg-slate-900 shadow-2xl">
+    {actionDialog}
     <header className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 px-3 py-3 sm:px-5">
       <div className="flex min-w-0 items-center gap-3">
         <button title="Back to board library" aria-label="Back to board library" onClick={closeBoard} className="rounded-lg p-2 text-slate-400 hover:bg-slate-800 hover:text-white"><ArrowLeft size={18} /></button>
@@ -549,13 +571,13 @@ export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn }) => 
         <div className="hidden items-center -space-x-2 sm:flex" aria-label={`${presence.length} participants online`}>{presence.slice(0, 4).map((user) => <div key={user.userId} title={`${user.displayName}${user.canEdit ? '' : ' (viewer)'}`} className="grid h-7 w-7 place-items-center overflow-hidden rounded-full border-2 border-slate-900 bg-cyan-900 text-[10px] font-bold text-cyan-100">{user.avatarUrl ? <img src={user.avatarUrl} alt="" className="h-full w-full object-cover" /> : user.displayName.slice(0, 1).toUpperCase()}</div>)}<span className="ml-3 flex items-center gap-1 text-[10px] text-slate-400"><Users size={12} />{presence.length}</span></div>
         {boardOwner && <><select aria-label="Link permission" value={shareMode} onChange={(event) => setShareMode(event.target.value as 'view' | 'edit')} className="rounded-lg border border-slate-700 bg-slate-950 px-2 py-2 text-[11px] text-slate-300"><option value="edit">Link: can edit</option><option value="view">Link: view only</option></select><button onClick={() => void makeShareLink()} title="Create and copy a sign-in protected share link" className="inline-flex items-center gap-1.5 rounded-lg bg-cyan-400 px-3 py-2 text-xs font-bold text-slate-950 hover:bg-cyan-300"><Share2 size={14} />Share</button>{selected.share_enabled && <button onClick={() => void disableSharing()} title="Revoke this link and link-granted access" className="rounded-lg border border-rose-900/70 px-2.5 py-2 text-[11px] text-rose-300 hover:bg-rose-950/40">Revoke</button>}</>}
         {saveState === 'error' && <button onClick={() => void retrySave()} className="rounded-lg border border-amber-700/60 px-2.5 py-2 text-[11px] text-amber-200 hover:bg-amber-950/40">Retry save</button>}
-        {canEdit && <><button onClick={() => insertBoardObject('equation')} className="rounded-lg border border-slate-700 px-2.5 py-2 text-xs text-slate-200 hover:bg-slate-800">ƒx Equation</button><button onClick={() => insertBoardObject('code')} className="inline-flex items-center gap-1 rounded-lg border border-slate-700 px-2.5 py-2 text-xs text-slate-200 hover:bg-slate-800"><Code2 size={13} />Code</button><button onClick={() => insertBoardObject('table')} className="inline-flex items-center gap-1 rounded-lg border border-slate-700 px-2.5 py-2 text-xs text-slate-200 hover:bg-slate-800"><Table2 size={13} />Table</button></>}
+        {canEdit && <><button onClick={() => beginInsert('equation')} className="rounded-lg border border-slate-700 px-2.5 py-2 text-xs text-slate-200 hover:bg-slate-800">ƒx Equation</button><button onClick={() => beginInsert('code')} className="inline-flex items-center gap-1 rounded-lg border border-slate-700 px-2.5 py-2 text-xs text-slate-200 hover:bg-slate-800"><Code2 size={13} />Code</button><button onClick={() => beginInsert('table')} className="inline-flex items-center gap-1 rounded-lg border border-slate-700 px-2.5 py-2 text-xs text-slate-200 hover:bg-slate-800"><Table2 size={13} />Table</button></>}
         <ExportMenu onExport={exportScene} />
       </div>
     </header>
     {error && <div role="alert" className="mx-3 mt-3 flex items-start justify-between gap-2 rounded-xl border border-amber-700/50 bg-amber-950/40 px-3 py-2 text-xs text-amber-200"><span>{error}</span><button onClick={() => setError('')} aria-label="Dismiss error"><X size={14} /></button></div>}
     {shareUrl && <div className="mx-3 mt-3 flex items-center gap-2 rounded-xl border border-cyan-900/50 bg-cyan-950/30 px-3 py-2 text-xs text-cyan-100"><Check size={14} /><span className="min-w-0 flex-1 truncate">Sign-in protected link copied: {shareUrl}</span><button onClick={() => void navigator.clipboard.writeText(shareUrl)} aria-label="Copy share link" className="rounded p-1 hover:bg-slate-800"><Clipboard size={14} /></button></div>}
-    <div className="relative min-h-[560px] flex-1 bg-white" onPointerMove={(event) => {
+    <div className="relative min-h-[560px] flex-1 bg-white [&_.excalidraw]:h-full [&_.excalidraw]:min-h-[560px] [&_.excalidraw__canvas]:touch-none" onPointerMove={(event) => {
       if (!channelRef.current) return;
       const box = event.currentTarget.getBoundingClientRect();
       cursorQueuedRef.current = { x: (event.clientX - box.left) / box.width, y: (event.clientY - box.top) / box.height };
@@ -567,19 +589,20 @@ export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn }) => 
       <StableExcalidraw key={selected.id} theme={theme} viewModeEnabled={!canEdit} UIOptions={CLOUD_EXCALIDRAW_UI_OPTIONS} initialData={cloudInitialData} excalidrawAPI={bindExcalidrawApi} onChange={stableSceneChange} />
       {Object.values(cursors).filter((cursor) => cursor.cursor).map((cursor) => <span key={cursor.userId} className="pointer-events-none absolute z-10 rounded bg-cyan-800/90 px-2 py-1 text-[10px] text-white shadow" style={{ left: `${(cursor.cursor?.x || 0) * 100}%`, top: `${(cursor.cursor?.y || 0) * 100}%` }}>{cursor.displayName}</span>)}
     </div>
-    <footer className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800 px-4 py-2 text-[10px] text-slate-500"><span>{canEdit ? 'Editable scene · changes autosave to your NEXORA account' : 'View only · ask the board owner for edit access'} · Images disabled until storage quota and access are reviewed</span><span>Tables: not available in Excalidraw</span></footer>
+    <footer className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800 px-4 py-2 text-[10px] text-slate-500"><span>{canEdit ? 'Editable scene · changes autosave to your NEXORA account' : 'View only · ask the board owner for edit access'} · Images disabled until storage quota and access are reviewed</span><span>Equations, code snippets, and editable table shapes can be inserted from the toolbar.</span></footer>
   </section>;
 
   return <section className="space-y-6">
+    {actionDialog}
     <div className="relative overflow-hidden rounded-3xl border border-cyan-900/40 bg-gradient-to-br from-slate-900 via-slate-950 to-cyan-950/60 px-6 py-7 shadow-xl sm:px-9 sm:py-9">
       <div className="absolute -right-10 -top-16 h-64 w-64 rounded-full bg-cyan-400/10 blur-3xl" />
-      <div className="relative flex flex-wrap items-end justify-between gap-5"><div><div className="flex items-center gap-2 text-cyan-300"><Pencil size={15} /><span className="text-xs font-bold uppercase tracking-[0.24em]">NEXORA SMART BOARD</span></div><h1 className="mt-3 text-3xl font-black tracking-tight text-white sm:text-4xl">A classroom board, ready when you are.</h1><p className="mt-2 max-w-xl text-sm leading-6 text-slate-300">Start instantly. Your boards save on this device; sign-in is only needed to collaborate.</p></div><button disabled={busy} onClick={() => void createLocalBoard()} className="inline-flex items-center gap-2 rounded-xl bg-cyan-300 px-5 py-3 text-sm font-extrabold text-slate-950 shadow-lg shadow-cyan-950/30 hover:bg-cyan-200 disabled:opacity-60"><Plus size={17} />Open Smart Board</button></div>
+    <div className="relative flex flex-wrap items-end justify-between gap-5"><div><div className="flex items-center gap-2 text-cyan-300"><Pencil size={15} /><span className="text-xs font-bold uppercase tracking-[0.24em]">NEXORA SMART BOARD</span></div><h1 className="mt-3 text-3xl font-black tracking-tight text-white sm:text-4xl">A classroom board, ready when you are.</h1><p className="mt-2 max-w-xl text-sm leading-6 text-slate-300">Open Smart Board as Guest for a fully local board without Google sign-in. Guest boards stay in this browser; sign-in is only needed to collaborate.</p></div><button disabled={busy} onClick={() => void createLocalBoard()} className="inline-flex items-center gap-2 rounded-xl bg-cyan-300 px-5 py-3 text-sm font-extrabold text-slate-950 shadow-lg shadow-cyan-950/30 hover:bg-cyan-200 disabled:opacity-60"><Plus size={17} />Open Smart Board as Guest</button></div>
       <div className="relative mt-6 flex flex-wrap gap-2 text-[11px] text-slate-300"><span className="rounded-full border border-slate-700 bg-slate-950/50 px-3 py-1.5">No account needed</span><span className="rounded-full border border-slate-700 bg-slate-950/50 px-3 py-1.5">Local autosave · offline ready</span><span className="rounded-full border border-slate-700 bg-slate-950/50 px-3 py-1.5">Excalidraw tools and export</span></div>
     </div>
     {error && <div role="alert" className="flex items-start justify-between gap-3 rounded-xl border border-amber-700/50 bg-amber-950/40 px-4 py-3 text-xs leading-5 text-amber-200"><span>{error}</span><button onClick={() => setError('')} aria-label="Dismiss error"><X size={14} /></button></div>}
     <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center"><div><h2 className="text-lg font-bold text-white">On this device</h2><p className="mt-1 text-xs text-slate-400">Local boards never write to Supabase.</p></div><div className="flex gap-2"><label className="flex w-full items-center gap-2 rounded-xl border border-slate-800 bg-slate-900 px-3 py-2.5 sm:w-64"><Search size={15} className="text-slate-500" /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search boards" className="w-full bg-transparent text-xs text-white outline-none placeholder:text-slate-500" /></label><button onClick={openCloudBoards} className="whitespace-nowrap rounded-xl border border-cyan-800 px-3 py-2 text-xs font-semibold text-cyan-200 hover:bg-cyan-950/40">{isSignedIn ? 'My cloud boards' : 'Collaborate / Invite Others'}</button></div></div>
-    {!localFiltered.length ? <div className="rounded-2xl border border-dashed border-slate-700 bg-slate-900/50 p-9 text-center"><div className="mx-auto grid h-12 w-12 place-items-center rounded-2xl bg-slate-800 text-cyan-300"><Pencil size={22} /></div><h3 className="mt-4 font-bold text-white">No local boards yet</h3><p className="mt-2 text-xs text-slate-400">Open Smart Board to start drawing. Your work saves in this browser.</p><button onClick={() => void createLocalBoard()} className="mt-5 rounded-lg bg-cyan-300 px-4 py-2.5 text-xs font-bold text-slate-950">Open Smart Board</button></div> : <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">{localFiltered.map((board) => <article key={board.id} className="group rounded-2xl border border-slate-800 bg-slate-900/75 p-4"><button onClick={() => void openLocalBoard(board.id)} className="block w-full text-left"><div className="mb-3 grid h-10 w-10 place-items-center rounded-xl bg-cyan-400/10 text-cyan-300"><Pencil size={19} /></div><h3 className="truncate text-sm font-bold text-white">{board.title}</h3><p className="mt-1 text-[11px] text-slate-500">Saved locally · {new Date(board.updated_at).toLocaleDateString()}</p></button><div className="mt-4 flex gap-1 border-t border-slate-800 pt-3"><button onClick={() => void openLocalBoard(board.id)} className="flex-1 rounded-lg bg-slate-800 px-3 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-700">Open board</button><button title="Duplicate" onClick={() => void duplicateLocalBoard(board)} className="rounded-lg p-2 text-slate-500 hover:bg-slate-800 hover:text-white"><Copy size={14} /></button><button title="Rename" onClick={() => void renameLocalBoard(board)} className="rounded-lg p-2 text-slate-500 hover:bg-slate-800 hover:text-white"><Pencil size={14} /></button><button title="Delete" onClick={() => void deleteLocalBoard(board)} className="rounded-lg p-2 text-slate-500 hover:bg-rose-950/60 hover:text-rose-300"><Trash2 size={14} /></button></div></article>)}</div>}
-    {showCloudBoards && isSignedIn && <><div className="flex items-center justify-between border-t border-slate-800 pt-5"><div><h2 className="text-lg font-bold text-white">Collaborative boards</h2><p className="mt-1 text-xs text-slate-400">Private cloud boards available on your signed-in account.</p></div><button onClick={() => setShowCloudBoards(false)} className="rounded-lg border border-slate-700 px-3 py-2 text-xs text-slate-300">Hide</button></div>{busy && !boards.length ? <div className="flex items-center gap-2 rounded-xl border border-slate-800 bg-slate-900 p-5 text-sm text-slate-400"><Loader2 className="animate-spin" size={16} />Loading cloud boards…</div> : <><BoardSection title="Owned and shared with me" boards={owned} profileId={profile.id} onOpen={(board) => void openBoard(board)} onRename={(board) => void rename(board)} onDelete={(board) => void removeBoard(board)} onDuplicate={(board) => void duplicate(board)} /><BoardSection title="Shared with me" boards={shared} profileId={profile.id} onOpen={(board) => void openBoard(board)} onRename={(board) => void rename(board)} onDelete={(board) => void removeBoard(board)} onDuplicate={(board) => void duplicate(board)} />{!filtered.length && <p className="rounded-xl border border-slate-800 bg-slate-900 p-5 text-center text-xs text-slate-400">No cloud boards yet. Open a local board and choose Collaborate / Invite Others to sync it.</p>}</>}</>}
+    {!localFiltered.length ? <div className="rounded-2xl border border-dashed border-slate-700 bg-slate-900/50 p-9 text-center"><div className="mx-auto grid h-12 w-12 place-items-center rounded-2xl bg-slate-800 text-cyan-300"><Pencil size={22} /></div><h3 className="mt-4 font-bold text-white">No local boards yet</h3><p className="mt-2 text-xs text-slate-400">Open Smart Board to start drawing. Your work saves in this browser.</p><button onClick={() => void createLocalBoard()} className="mt-5 rounded-lg bg-cyan-300 px-4 py-2.5 text-xs font-bold text-slate-950">Open Smart Board</button></div> : <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">{localFiltered.map((board) => <article key={board.id} className="group rounded-2xl border border-slate-800 bg-slate-900/75 p-4"><button onClick={() => void openLocalBoard(board.id)} className="block w-full text-left"><div className="mb-3 grid h-10 w-10 place-items-center rounded-xl bg-cyan-400/10 text-cyan-300"><Pencil size={19} /></div><h3 className="truncate text-sm font-bold text-white">{board.title}</h3><p className="mt-1 text-[11px] text-slate-500">Saved locally · {new Date(board.updated_at).toLocaleDateString()}</p></button><div className="mt-4 flex gap-1 border-t border-slate-800 pt-3"><button onClick={() => void openLocalBoard(board.id)} className="flex-1 rounded-lg bg-slate-800 px-3 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-700">Open board</button><button title="Duplicate" onClick={() => void duplicateLocalBoard(board)} className="rounded-lg p-2 text-slate-500 hover:bg-slate-800 hover:text-white"><Copy size={14} /></button><button title="Rename" onClick={() => { setDialogValue(board.title); setInsertDialog({ kind: 'rename', title: board.title }); setLocalSelected(board); }} className="rounded-lg p-2 text-slate-500 hover:bg-slate-800 hover:text-white"><Pencil size={14} /></button><button title="Delete" onClick={() => void deleteLocalBoard(board)} className="rounded-lg p-2 text-slate-500 hover:bg-rose-950/60 hover:text-rose-300"><Trash2 size={14} /></button></div></article>)}</div>}
+    {showCloudBoards && isSignedIn && <><div className="flex items-center justify-between border-t border-slate-800 pt-5"><div><h2 className="text-lg font-bold text-white">Collaborative boards</h2><p className="mt-1 text-xs text-slate-400">Private cloud boards available on your signed-in account.</p></div><button onClick={() => setShowCloudBoards(false)} className="rounded-lg border border-slate-700 px-3 py-2 text-xs text-slate-300">Hide</button></div>{busy && !boards.length ? <div className="flex items-center gap-2 rounded-xl border border-slate-800 bg-slate-900 p-5 text-sm text-slate-400"><Loader2 className="animate-spin" size={16} />Loading cloud boards…</div> : <><BoardSection title="Owned and shared with me" boards={owned} profileId={profile.id} onOpen={(board) => void openBoard(board)} onRename={(board) => { setDialogValue(board.title); setInsertDialog({ kind: 'rename', title: board.title }); setSelected(board); }} onDelete={(board) => void removeBoard(board)} onDuplicate={(board) => void duplicate(board)} /><BoardSection title="Shared with me" boards={shared} profileId={profile.id} onOpen={(board) => void openBoard(board)} onRename={(board) => { setDialogValue(board.title); setInsertDialog({ kind: 'rename', title: board.title }); setSelected(board); }} onDelete={(board) => void removeBoard(board)} onDuplicate={(board) => void duplicate(board)} />{!filtered.length && <p className="rounded-xl border border-slate-800 bg-slate-900 p-5 text-center text-xs text-slate-400">No cloud boards yet. Open a local board and choose Collaborate / Invite Others to sync it.</p>}</>}</>}
   </section>;
 };
 

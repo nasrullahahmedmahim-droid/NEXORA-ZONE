@@ -8,6 +8,7 @@ import mammoth from 'mammoth';
 import { visibleAssistantText } from './src/services/aiStream';
 import { extractPptxSlides, extractXlsxSheets, extractPdfPages } from './src/services/documentExtractors';
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from 'crypto';
+import { createClassroomRouter } from './src/server/classroomRoutes';
 
 dotenv.config();
 
@@ -17,9 +18,14 @@ const __dirname = path.dirname(__filename);
 const app = express();
 const PORT = process.env.PORT || 3000;
 
+
 // High body limit for document and image uploads
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ extended: true, limit: '50mb' }));
+
+// Authenticated classroom lifecycle and LiveKit token endpoints. The router
+// verifies every Supabase bearer token and authorizes membership server-side.
+app.use('/api/classrooms', createClassroomRouter());
 
 // Shared AI credentials need a server-enforced backstop. Do not key this limit
 // from client-supplied user IDs, which visitors can change in the request body.
@@ -147,6 +153,8 @@ app.get('/api/health', (req: Request, res: Response) => {
   ].filter(Boolean);
   res.json({
     status: 'ok',
+    classroomApi: 'registered',
+    livekitConfigured: Boolean(process.env.LIVEKIT_URL && process.env.LIVEKIT_API_KEY && process.env.LIVEKIT_API_SECRET),
     aiConfigured: configuredAiProviders.length > 0,
     aiProviders: configuredAiProviders,
     aiModel: process.env.OPENROUTER_MODEL || (apiKey ? (process.env.GEMINI_MODEL || 'gemini-3.8-flash') : null),

@@ -67,9 +67,11 @@ import { QuestionBankView } from './components/qbank/QuestionBankView';
 import { RoutineView } from './components/routine/RoutineView';
 import { DiuStudentDashboard } from './components/dashboard/DiuStudentDashboard';
 import { AcademicOverview } from './components/academic/AcademicOverview';
+import { ClassroomErrorBoundary } from './components/classroom/ClassroomErrorBoundary';
 const CodingLabPage = lazy(() => import('./components/coding/CodingLab').then((module) => ({ default: module.CodingLab })));
 const ClassWizCalculator = lazy(() => import('./components/calculator/ClassWizCalculator').then((module) => ({ default: module.ClassWizCalculator })));
 const MeetWorkspace = lazy(() => import('./components/meet/MeetWorkspace').then((module) => ({ default: module.MeetWorkspace })));
+const LiveClassroom = lazy(() => import('./components/classroom/LiveClassroom').then((module) => ({ default: module.LiveClassroom })));
 
 // Icons
 import {
@@ -117,6 +119,7 @@ export default function App() {
     if (window.location.pathname === '/coding-lab') return 'coding-lab';
     if (window.location.pathname === '/calculator') return 'calculator';
     const params = new URLSearchParams(window.location.search);
+    if (params.has('classroom')) return 'classroom';
     if (params.has('smartBoard') || params.has('meetBoard')) return 'meet';
     return 'home';
   });
@@ -792,6 +795,14 @@ export default function App() {
           <Suspense fallback={<div className="rounded-2xl border border-slate-800 bg-slate-900 p-6 text-sm text-slate-400">Opening NEXORA Meet…</div>}>
             <MeetWorkspace profile={profile} theme={theme} onSignIn={() => setIsAuthModalOpen(true)} />
           </Suspense>
+        )}
+
+        {currentTab === 'classroom' && (
+          <ClassroomErrorBoundary>
+            <Suspense fallback={<div className="mx-auto min-h-[50vh] max-w-5xl rounded-3xl border border-slate-800 bg-slate-900 p-8 text-sm text-slate-300">Opening NEXORA Live Classroom…</div>}>
+              <LiveClassroom profile={profile} theme={theme} onSignIn={() => setIsAuthModalOpen(true)} />
+            </Suspense>
+          </ClassroomErrorBoundary>
         )}
 
         {/* ==================== 8. PROFILE TAB ==================== */}

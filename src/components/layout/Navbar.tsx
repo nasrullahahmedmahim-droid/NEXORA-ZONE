@@ -34,6 +34,7 @@ export const Navbar: React.FC<NavbarProps> = ({
     { id: 'calculator', label: 'Calculator', icon: Calculator },
     { id: 'games', label: 'Games', icon: Gamepad2 },
     { id: 'messages', label: 'Messages', icon: MessageSquare },
+    { id: 'classroom', label: 'LIVE CLASS', icon: Presentation },
     { id: 'meet', label: 'SMART BOARD', icon: Presentation },
     { id: 'profile', label: 'Profile', icon: User },
     { id: 'about', label: 'About', icon: Info }

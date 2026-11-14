@@ -1,0 +1,525 @@
+import React, { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Camera, CameraOff, Code2, Copy, Hand, Loader2, Maximize2, MessageCircle, Mic, MicOff, MonitorUp, Plus, Presentation, Send, Users, Video, X } from 'lucide-react';
+import { LocalParticipant, Participant, Room, RoomEvent, Track, VideoQuality } from 'livekit-client';
+import type { UserProfile } from '../../types';
+import { classroomService, DEFAULT_CLASSROOM_CODE, type ClassroomCodeState, type ClassroomDetails, type ClassroomMember, type ClassroomMessage, type ClassroomRecord, type ScreenAnnotation } from '../../services/classroom';
+import { whiteboardService, type WhiteboardRecord } from '../../services/whiteboards';
+import { containedMediaRect, normalizedMediaPoint, shouldApplyAnnotationSnapshot } from '../../services/screenAnnotationGeometry';
+import { codingExecutionService, type CodingLanguage } from '../../services/codingExecution';
+
+const EmbeddedMeetWorkspace = lazy(() => import('../meet/MeetWorkspace').then((module) => ({ default: module.MeetWorkspace })));
+const ClassroomCodePresentation = lazy(() => import('../coding/CodingLab').then((module) => ({ default: module.ClassroomCodePresentation })));
+type Props = { profile: UserProfile; theme: 'dark' | 'light'; onSignIn: () => void };
+type ActiveRoom = { classroom: ClassroomRecord; membership: ClassroomMember };
+
+function apiMessage(error: unknown) { return error instanceof Error ? error.message : 'Classroom request failed.'; }
+function canManageClassroomMember(member: ClassroomMember | null | undefined) { return member?.role === 'host' || member?.role === 'teacher'; }
+
+function VideoTile({ participant, local, active, compact = false, source = 'primary', room, canAnnotate = false, annotations = [], onAnnotationsChange }: { participant: Participant; local?: boolean; active?: boolean; compact?: boolean; source?: 'primary' | 'camera' | 'screen'; room?: Room | null; canAnnotate?: boolean; annotations?: ScreenAnnotation[]; onAnnotationsChange?: (annotations: ScreenAnnotation[]) => void }) {
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const audioRef = useRef<HTMLAudioElement>(null);
+  const stageRef = useRef<HTMLDivElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const drawingRef = useRef<ScreenAnnotation | null>(null);
+  const redoRef = useRef<ScreenAnnotation[]>([]);
+  const [annotationTool, setAnnotationTool] = useState<ScreenAnnotation['tool']>('pen');
+  const [draft, setDraft] = useState<ScreenAnnotation | null>(null);
+  const screen = participant.getTrackPublication(Track.Source.ScreenShare)?.track;
+  const camera = participant.getTrackPublication(Track.Source.Camera)?.track;
+  const audio = participant.getTrackPublication(Track.Source.Microphone)?.track;
+  const video = source === 'screen' ? screen : source === 'camera' ? camera : screen || camera;
+  useEffect(() => {
+    if (!video || !videoRef.current) return;
+    video.attach(videoRef.current);
+    return () => { video.detach(videoRef.current!); };
+  }, [video]);
+  useEffect(() => {
+    if (!audio || !audioRef.current || local) return;
+    audio.attach(audioRef.current);
+    return () => { audio.detach(audioRef.current!); };
+  }, [audio, local]);
+  const pointAt = (event: React.PointerEvent<HTMLCanvasElement>) => {
+    const bounds = stageRef.current?.getBoundingClientRect();
+    const videoElement = videoRef.current;
+    if (!bounds) return null;
+    return normalizedMediaPoint(event.clientX, event.clientY, bounds,
+      videoElement?.videoWidth || bounds.width, videoElement?.videoHeight || bounds.height);
+  };
+  useEffect(() => {
+    if (source !== 'screen' || !canvasRef.current || !stageRef.current) return;
+    const canvas = canvasRef.current; const stage = stageRef.current;
+    const paint = () => {
+      const bounds = stage.getBoundingClientRect(); const dpr = window.devicePixelRatio || 1;
+      canvas.width = Math.max(1, Math.round(bounds.width * dpr)); canvas.height = Math.max(1, Math.round(bounds.height * dpr));
+      canvas.style.width = `${bounds.width}px`; canvas.style.height = `${bounds.height}px`;
+      const ctx = canvas.getContext('2d'); if (!ctx) return;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, bounds.width, bounds.height);
+      const videoElement = videoRef.current; const vw = videoElement?.videoWidth || bounds.width; const vh = videoElement?.videoHeight || bounds.height;
+      const media = containedMediaRect(bounds.width, bounds.height, vw, vh); const w = media.width; const h = media.height;
+      const left = media.left; const top = media.top;
+      const all = [...annotations, ...(draft ? [draft] : [])];
+      for (const annotation of all) {
+        if (!annotation.points.length) continue;
+        const points = annotation.points.map((point) => ({ x: left + point.x * w, y: top + point.y * h }));
+        ctx.save(); ctx.globalCompositeOperation = annotation.tool === 'eraser' ? 'destination-out' : 'source-over';
+        ctx.globalAlpha = annotation.tool === 'highlighter' ? 0.26 : annotation.tool === 'laser' ? 0.9 : 1;
+        ctx.strokeStyle = annotation.tool === 'laser' ? '#fb3b52' : annotation.color; ctx.fillStyle = ctx.strokeStyle;
+        ctx.lineWidth = annotation.tool === 'highlighter' ? Math.max(10, w * 0.015) : annotation.tool === 'eraser' ? Math.max(18, w * 0.025) : Math.max(2, w * 0.0028);
+        ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+        if (annotation.tool === 'text' && annotation.text) {
+          ctx.globalAlpha = 1; ctx.font = `600 ${Math.max(16, w * 0.026)}px sans-serif`; ctx.fillText(annotation.text, points[0].x, points[0].y);
+        } else if (annotation.tool === 'rectangle' && points.length >= 2) {
+          const first = points[0]; const last = points[points.length - 1]; ctx.strokeRect(first.x, first.y, last.x - first.x, last.y - first.y);
+        } else if (annotation.tool === 'arrow' && points.length >= 2) {
+          const start = points[0]; const end = points[points.length - 1]; const angle = Math.atan2(end.y - start.y, end.x - start.x); const head = Math.max(10, w * 0.016);
+          ctx.beginPath(); ctx.moveTo(start.x, start.y); ctx.lineTo(end.x, end.y); ctx.lineTo(end.x - head * Math.cos(angle - Math.PI / 6), end.y - head * Math.sin(angle - Math.PI / 6)); ctx.moveTo(end.x, end.y); ctx.lineTo(end.x - head * Math.cos(angle + Math.PI / 6), end.y - head * Math.sin(angle + Math.PI / 6)); ctx.stroke();
+        } else {
+          ctx.beginPath(); ctx.moveTo(points[0].x, points[0].y); for (const point of points.slice(1)) ctx.lineTo(point.x, point.y); ctx.stroke();
+          if (annotation.tool === 'laser') { const tip = points[points.length - 1]; ctx.beginPath(); ctx.arc(tip.x, tip.y, Math.max(4, w * 0.006), 0, Math.PI * 2); ctx.fill(); }
+        }
+        ctx.restore();
+      }
+    };
+    const observer = new ResizeObserver(paint); observer.observe(stage); paint();
+    videoRef.current?.addEventListener('loadedmetadata', paint);
+    return () => { observer.disconnect(); videoRef.current?.removeEventListener('loadedmetadata', paint); };
+  }, [source, annotations, draft, video]);
+  const startDrawing = (event: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!canAnnotate || !onAnnotationsChange) return;
+    const point = pointAt(event); if (!point) return;
+    event.currentTarget.setPointerCapture(event.pointerId);
+    const text = annotationTool === 'text' ? window.prompt('Annotation text (up to 500 characters)')?.slice(0, 500) : undefined;
+    if (annotationTool === 'text' && !text?.trim()) return;
+    const stroke: ScreenAnnotation = { id: crypto.randomUUID(), tool: annotationTool, color: annotationTool === 'highlighter' ? '#ffd84d' : '#ff4f67', points: [point], ...(text ? { text: text.trim() } : {}) };
+    drawingRef.current = stroke; setDraft(stroke);
+  };
+  const continueDrawing = (event: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!drawingRef.current) return;
+    const point = pointAt(event); if (!point) return;
+    const updated = { ...drawingRef.current, points: [...drawingRef.current.points.slice(-598), point] };
+    drawingRef.current = updated; setDraft(updated);
+  };
+  const finishDrawing = () => {
+    const stroke = drawingRef.current; drawingRef.current = null; setDraft(null);
+    if (!stroke || !onAnnotationsChange) return;
+    redoRef.current = [];
+    onAnnotationsChange([...annotations, stroke].slice(-500));
+  };
+  const undoAnnotation = () => {
+    if (!annotations.length) return;
+    redoRef.current.push(annotations[annotations.length - 1]); onAnnotationsChange?.(annotations.slice(0, -1));
+  };
+  const redoAnnotation = () => {
+    const stroke = redoRef.current.pop(); if (stroke) onAnnotationsChange?.([...annotations, stroke]);
+  };
+  const name = participant.name || participant.identity || 'Participant';
+  return <div ref={stageRef} className={`relative overflow-hidden rounded-2xl border bg-slate-950 ${active ? 'border-cyan-300 ring-2 ring-cyan-400/50' : 'border-slate-700'} ${compact ? 'aspect-video' : 'min-h-40 aspect-video'}`}>
+    <video ref={videoRef} autoPlay playsInline muted={Boolean(local)} className={`h-full w-full ${source === 'screen' ? 'object-contain' : 'object-cover'} ${video ? '' : 'hidden'}`} />
+    {source === 'screen' && <><canvas ref={canvasRef} className={`absolute inset-0 z-10 h-full w-full ${canAnnotate ? 'cursor-crosshair touch-none' : 'pointer-events-none'}`} onPointerDown={startDrawing} onPointerMove={continueDrawing} onPointerUp={finishDrawing} onPointerCancel={finishDrawing} />{canAnnotate && <div className="absolute left-2 top-2 z-20 flex flex-wrap gap-1 rounded-xl border border-slate-600 bg-slate-950/90 p-1 shadow-xl">{(['pen', 'highlighter', 'eraser', 'arrow', 'rectangle', 'text', 'laser'] as const).map((tool) => <button key={tool} onClick={() => setAnnotationTool(tool)} aria-pressed={annotationTool === tool} className={`rounded-lg px-2 py-1.5 text-[10px] font-semibold capitalize ${annotationTool === tool ? 'bg-cyan-300 text-slate-950' : 'text-slate-200 hover:bg-slate-800'}`}>{tool}</button>)}<button onClick={undoAnnotation} title="Undo last annotation" className="rounded-lg px-2 py-1.5 text-[10px] text-slate-200 hover:bg-slate-800">Undo</button><button onClick={redoAnnotation} title="Redo annotation" className="rounded-lg px-2 py-1.5 text-[10px] text-slate-200 hover:bg-slate-800">Redo</button><button onClick={() => { redoRef.current = annotations; onAnnotationsChange?.([]); }} title="Clear annotations" className="rounded-lg px-2 py-1.5 text-[10px] text-rose-200 hover:bg-rose-950/60">Clear</button></div>}</>}
+    {!video && <div className="grid h-full min-h-40 place-items-center bg-gradient-to-br from-slate-800 to-slate-950"><div className="grid h-14 w-14 place-items-center rounded-full bg-slate-700 text-lg font-bold text-cyan-100">{name.slice(0, 1).toUpperCase()}</div></div>}
+    {audio && !local && <audio ref={audioRef} autoPlay />}
+    <div className="absolute inset-x-0 bottom-0 flex items-center justify-between gap-2 bg-gradient-to-t from-black/80 to-transparent px-3 pb-3 pt-8 text-xs font-semibold text-white"><span className="truncate">{name}{local ? ' · You' : ''}{screen ? ' · Sharing screen' : ''}{active ? ' · Speaking' : ''}</span><span className="flex shrink-0 items-center gap-2"><span aria-label={participant.isCameraEnabled ? 'Camera on' : 'Camera off'} title={participant.isCameraEnabled ? 'Camera on' : 'Camera off'}>{participant.isCameraEnabled ? <Camera size={14}/> : <CameraOff size={14}/>}</span><span aria-label={participant.isMicrophoneEnabled ? 'Microphone on' : 'Microphone off'} title={participant.isMicrophoneEnabled ? 'Microphone on' : 'Microphone off'}>{participant.isMicrophoneEnabled ? <Mic size={14} /> : <MicOff size={14} />}</span></span></div>
+  </div>;
+}
+
+export const LiveClassroom: React.FC<Props> = ({ profile, theme, onSignIn }) => {
+  const signedIn = profile.id !== 'guest' && Boolean(profile.email?.includes('@'));
+  const [title, setTitle] = useState('NEXORA Live Classroom');
+  const [code, setCode] = useState(() => new URLSearchParams(window.location.search).get('classroom') || '');
+  const [active, setActive] = useState<ActiveRoom | null>(null);
+  const [details, setDetails] = useState<ClassroomDetails | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [mediaMessage, setMediaMessage] = useState('');
+  const [room, setRoom] = useState<Room | null>(null);
+  const [connection, setConnection] = useState<'connecting' | 'connected' | 'reconnecting' | 'disconnected'>('connecting');
+  const [cameraOn, setCameraOn] = useState(false);
+  const [micOn, setMicOn] = useState(false);
+  const [screenOn, setScreenOn] = useState(false);
+  const [chatInput, setChatInput] = useState('');
+  const [handRaised, setHandRaised] = useState(false);
+  const [chatOpen, setChatOpen] = useState(true);
+  const [participantsOpen, setParticipantsOpen] = useState(false);
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [spotlightId, setSpotlightId] = useState<string | null>(null);
+  const [expandedStage, setExpandedStage] = useState(false);
+  const [participantPage, setParticipantPage] = useState(0);
+  const [boards, setBoards] = useState<WhiteboardRecord[]>([]);
+  const [showBoards, setShowBoards] = useState(false);
+  const [presenterName, setPresenterName] = useState('');
+  const [activeSpeakers, setActiveSpeakers] = useState<Set<string>>(new Set());
+  const [annotations, setAnnotations] = useState<ScreenAnnotation[]>([]);
+  const annotationVersionRef = useRef(0);
+  const presentationVersionRef = useRef(-1);
+  const annotationQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const presentationRef = useRef<ClassroomDetails['presentation']>(null);
+  const codeVersionRef = useRef(0);
+  const codeQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const presentationRequestRef = useRef(Promise.resolve());
+  const [codeConflict, setCodeConflict] = useState(false);
+
+  const applyPresentationAnnotations = (presentation: ClassroomDetails['presentation']) => {
+    presentationRef.current = presentation;
+    if (presentation && Number(presentation.code_version || 0) >= codeVersionRef.current) codeVersionRef.current = Number(presentation.code_version || 0);
+    if (!presentation) { annotationVersionRef.current = 0; presentationVersionRef.current = -1; setAnnotations([]); return; }
+    if (shouldApplyAnnotationSnapshot(presentationVersionRef.current, annotationVersionRef.current, presentation.version, presentation.annotation_version || 0)) {
+      presentationVersionRef.current = presentation.version;
+      annotationVersionRef.current = presentation.annotation_version || 0;
+      setAnnotations(presentation.annotation_state || []);
+    }
+  };
+
+  useEffect(() => {
+    annotationVersionRef.current = 0; presentationVersionRef.current = -1;
+    annotationQueueRef.current = Promise.resolve(); presentationRef.current = null; setAnnotations([]); codeVersionRef.current = 0; codeQueueRef.current = Promise.resolve(); setCodeConflict(false); setSpotlightId(null); setParticipantPage(0);
+  }, [active?.classroom.id]);
+  const [roomRevision, setRoomRevision] = useState(0);
+  const [now, setNow] = useState(Date.now());
+  const priorPresentation = useRef<ClassroomDetails['presentation']>(null);
+  const restoringScreenRef = useRef<Promise<void> | null>(null);
+  const sending = useRef(false);
+
+  const refreshDetails = useCallback(async () => {
+    if (!active) return;
+    const next = await classroomService.details(active.classroom.id);
+    setActive((current) => current && current.membership.role !== next.membership.role ? { ...current, membership: next.membership } : current);
+    setDetails(next); setHandRaised(Boolean(next.membership.hand_raised));
+    applyPresentationAnnotations(next.presentation);
+    const presenter = next.members.find((member) => member.user_id === next.presentation?.presenter_id);
+    setPresenterName(presenter?.user_id === profile.id ? 'You' : presenter?.user_id || 'Teacher');
+  }, [active?.classroom.id, profile.id]);
+
+  const restorePreviousPresentation = useCallback(() => {
+    if (!active) return Promise.resolve();
+    if (restoringScreenRef.current) return restoringScreenRef.current;
+    const previous = priorPresentation.current;
+    const roomId = active.classroom.id;
+    const restore = (async () => {
+      if (previous?.mode === 'smartboard' && previous.board_id && previous.share_token) await classroomService.present(roomId, 'smartboard', previous.board_id, previous.share_token);
+      else await classroomService.present(roomId, previous?.mode === 'code' ? 'code' : 'meeting');
+      await refreshDetails();
+    })().finally(() => { restoringScreenRef.current = null; priorPresentation.current = null; });
+    restoringScreenRef.current = restore;
+    return restore;
+  }, [active?.classroom.id, refreshDetails]);
+
+  useEffect(() => {
+    if (!active) return;
+    let alive = true;
+    const load = async () => { try { const next = await classroomService.details(active.classroom.id); if (alive) { setActive((current) => current && current.membership.role !== next.membership.role ? { ...current, membership: next.membership } : current); setDetails(next); setHandRaised(Boolean(next.membership.hand_raised)); applyPresentationAnnotations(next.presentation); } } catch (cause) { if (alive) setError(apiMessage(cause)); } };
+    void load();
+    const timer = window.setInterval(() => { void load(); }, 4500);
+    return () => { alive = false; window.clearInterval(timer); };
+  }, [active]);
+
+  useEffect(() => {
+    if (!active) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [active]);
+
+  useEffect(() => {
+    const presentation = details?.presentation;
+    const url = new URL(window.location.href);
+    if (presentation?.mode === 'smartboard' && presentation.board_id && presentation.share_token) {
+      url.searchParams.set('meetBoard', presentation.board_id);
+      url.searchParams.set('meetShare', presentation.share_token);
+      window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
+    } else if (url.searchParams.has('meetBoard') && !url.searchParams.has('smartBoard')) {
+      url.searchParams.delete('meetBoard'); url.searchParams.delete('meetShare');
+      window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
+    }
+  }, [details?.presentation?.mode, details?.presentation?.board_id, details?.presentation?.share_token]);
+
+  useEffect(() => {
+    if (!active) return;
+    let cancelled = false;
+    let current: Room | null = null;
+    setConnection('connecting'); setError('');
+    setMediaMessage('');
+    void (async () => {
+      try {
+        const credentials = await classroomService.token(active.classroom.id, profile.displayName);
+        if (cancelled) return;
+        current = new Room({ adaptiveStream: true, dynacast: true });
+        const update = () => { setRoom((existing) => { if (current && existing !== current) return current; return existing; }); setRoomRevision((value) => value + 1); };
+        current.on(RoomEvent.ParticipantConnected, update)
+          .on(RoomEvent.ParticipantDisconnected, update)
+          .on(RoomEvent.TrackSubscribed, update)
+          .on(RoomEvent.TrackUnsubscribed, update)
+          .on(RoomEvent.TrackPublished, update)
+          .on(RoomEvent.TrackUnpublished, update)
+          .on(RoomEvent.LocalTrackUnpublished, (publication) => {
+            update();
+            if (publication.source === Track.Source.ScreenShare) {
+              setScreenOn(false);
+              void restorePreviousPresentation().catch((cause) => setError(apiMessage(cause)));
+            }
+          })
+          .on(RoomEvent.DataReceived, (payload, sender, _kind, topic) => {
+            if (!sender || sender.identity !== presentationRef.current?.presenter_id) return;
+            try {
+              const message = JSON.parse(new TextDecoder().decode(payload));
+              if (topic === 'nexora-screen-annotations' && Array.isArray(message.annotations) && Number.isSafeInteger(message.version)) {
+                annotationVersionRef.current = Math.max(annotationVersionRef.current, message.version);
+                setAnnotations(message.annotations as ScreenAnnotation[]);
+              } else if (topic === 'nexora-classroom-code' && message.code && Number.isSafeInteger(message.version) && message.version > codeVersionRef.current) {
+                codeVersionRef.current = message.version;
+                setDetails((current) => current?.presentation ? { ...current, presentation: { ...current.presentation, code_state: message.code, code_version: message.version } } : current);
+              }
+            } catch { setError('A screen annotation update could not be read.'); }
+          })
+          .on(RoomEvent.ActiveSpeakersChanged, (speakers) => { setActiveSpeakers(new Set(speakers.map((speaker) => speaker.identity))); update(); })
+          .on(RoomEvent.ConnectionStateChanged, (state) => setConnection(state === 'connected' ? 'connected' : state === 'reconnecting' ? 'reconnecting' : state === 'disconnected' ? 'disconnected' : 'connecting'))
+          .on(RoomEvent.Disconnected, () => { setConnection('disconnected'); update(); });
+        await current.connect(credentials.url, credentials.token, { autoSubscribe: false });
+        if (cancelled) { current.disconnect(); return; }
+        setRoom(current); setConnection('connected');
+      } catch (cause) {
+        if (!cancelled) {
+          setConnection('disconnected');
+          const message = apiMessage(cause);
+          if (/livekit.*not configured|self-hosted livekit/i.test(message)) setMediaMessage('Classroom is active. Audio/video is unavailable because the LiveKit server has not been configured.');
+          else setError(message);
+        }
+      }
+    })();
+    return () => { cancelled = true; current?.disconnect(); setRoom((existing) => existing === current ? null : existing); };
+  }, [active?.classroom.id, profile.displayName, restorePreviousPresentation]);
+
+  const enterRoom = async (joined: ActiveRoom) => { setActive(joined); setDetails(null); setError(''); };
+  const createRoom = async () => {
+    setBusy(true); setError('');
+    try { const result = await classroomService.create(title); setCode(result.classroom.meeting_code); await enterRoom(result); }
+    catch (cause) { setError(apiMessage(cause)); }
+    finally { setBusy(false); }
+  };
+  const joinRoom = async () => {
+    setBusy(true); setError('');
+    try { const result = await classroomService.join(code); await enterRoom(result); }
+    catch (cause) { setError(apiMessage(cause)); }
+    finally { setBusy(false); }
+  };
+  const closeRoom = async (endForEveryone = false) => {
+    if (!active) return;
+    setBusy(true); setError('');
+    try {
+      if (endForEveryone && active.membership.role === 'host') await classroomService.end(active.classroom.id);
+      else await classroomService.leave(active.classroom.id);
+      room?.disconnect(); setRoom(null); setActive(null); setDetails(null); setCameraOn(false); setMicOn(false); setScreenOn(false);
+      const url = new URL(window.location.href); url.searchParams.delete('classroom'); url.searchParams.delete('meetBoard'); url.searchParams.delete('meetShare');
+      window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
+    } catch (cause) { setError(apiMessage(cause)); }
+    finally { setBusy(false); }
+  };
+  const toggleCamera = async () => {
+    if (!room) return;
+    try { await room.localParticipant.setCameraEnabled(!cameraOn); setCameraOn(!cameraOn); }
+    catch (cause) { setError(`Camera could not start. Check browser permission and device. ${apiMessage(cause)}`); }
+  };
+  const toggleMic = async () => {
+    if (!room) return;
+    try { await room.localParticipant.setMicrophoneEnabled(!micOn); setMicOn(!micOn); }
+    catch (cause) { setError(`Microphone could not start. Check browser permission and device. ${apiMessage(cause)}`); }
+  };
+  const setPresentationMode = async (mode: 'meeting' | 'smartboard' | 'code' | 'screen', boardId?: string, shareToken?: string) => {
+    if (!active) return;
+    presentationRequestRef.current = presentationRequestRef.current.catch(() => undefined).then(async () => {
+      await classroomService.present(active.classroom.id, mode, boardId, shareToken);
+      await refreshDetails();
+    });
+    return presentationRequestRef.current;
+  };
+  const saveSharedCode = (next: ClassroomCodeState) => {
+    if (!active || !room || (!canManageClassroomMember(active.membership) && !active.membership.can_edit_code)) return;
+    setCodeConflict(false);
+    codeQueueRef.current = codeQueueRef.current.then(async () => {
+      try {
+        const saved = await classroomService.saveCode(active.classroom.id, next, codeVersionRef.current);
+        codeVersionRef.current = saved.version;
+        const payload = new TextEncoder().encode(JSON.stringify({ code: saved.code, version: saved.version }));
+        await room.localParticipant.publishData(payload, { reliable: true, topic: 'nexora-classroom-code' });
+        setDetails((current) => current?.presentation ? { ...current, presentation: { ...current.presentation, code_state: saved.code, code_version: saved.version } } : current);
+      } catch (cause) {
+        setCodeConflict(true); setError(apiMessage(cause));
+        await refreshDetails().catch(() => undefined);
+      }
+    });
+  };
+  const runSharedCode = async (input: ClassroomCodeState) => {
+    if (!active || (!canManageClassroomMember(active.membership) && !active.membership.can_edit_code)) return;
+    saveSharedCode({ ...input, status: 'RUNNING' });
+    try {
+      const result = await codingExecutionService.execute({ language: input.language, source: input.source, stdin: input.stdin, timeoutMs: 20_000 });
+      saveSharedCode({ ...input, stdout: result.stdout, stderr: result.stderr, status: result.status, diagnostics: result.diagnostics });
+    } catch (cause) {
+      saveSharedCode({ ...input, stdout: '', stderr: '', status: 'RUNTIME_ERROR', diagnostics: apiMessage(cause) });
+    }
+  };
+  const toggleScreen = async () => {
+    if (!room || !active) return;
+    try {
+      if (!screenOn) {
+        priorPresentation.current = details?.presentation || null;
+        restoringScreenRef.current = null;
+        const publication = await (room.localParticipant as LocalParticipant).setScreenShareEnabled(true);
+        if (!publication) return;
+        setScreenOn(true);
+        await setPresentationMode('screen');
+      } else {
+        await room.localParticipant.setScreenShareEnabled(false); setScreenOn(false);
+        await restorePreviousPresentation();
+      }
+    } catch (cause) { setError(`Screen sharing could not start or stop. ${apiMessage(cause)}`); }
+  };
+  const openBoardPicker = async () => {
+    setError('');
+    try { const result = await whiteboardService.listBoards(); setBoards(result.filter((board) => board.owner_id === profile.id)); setShowBoards(true); }
+    catch (cause) { setError(apiMessage(cause)); }
+  };
+  const presentBoard = async (board: WhiteboardRecord) => {
+    if (!active) return;
+    setBusy(true); setError('');
+    try {
+      if (board.share_enabled && board.share_can_edit) {
+        throw new Error('This board already has an edit-share link. Choose a different board or change its sharing to read-only in Smart Board first; existing collaborators were not changed.');
+      }
+      const shareToken = await whiteboardService.setSharing(board.id, true, false);
+      if (!shareToken) throw new Error('NEXORA could not create a read-only board invitation.');
+      await setPresentationMode('smartboard', board.id, shareToken); setShowBoards(false);
+    } catch (cause) { setError(apiMessage(cause)); }
+    finally { setBusy(false); }
+  };
+  const createAndPresentBoard = async () => {
+    setError('');
+    try { const board = await whiteboardService.createBoard(`${active?.classroom.title || 'Classroom'} board`); await presentBoard(board); }
+    catch (cause) { setError(apiMessage(cause)); }
+  };
+  const toggleHand = async () => {
+    if (!active) return;
+    try { const result = await classroomService.raiseHand(active.classroom.id, !handRaised); setHandRaised(result.handRaised); await refreshDetails(); }
+    catch (cause) { setError(apiMessage(cause)); }
+  };
+  const toggleRoomLock = async () => {
+    if (!active || !details) return;
+    try { await classroomService.lock(active.classroom.id, !details.classroom.is_locked); await refreshDetails(); }
+    catch (cause) { setError(apiMessage(cause)); }
+  };
+  const changeMemberRole = async (member: ClassroomMember) => {
+    if (!active) return;
+    const role = member.role === 'teacher' ? 'student' : 'teacher';
+    try { await classroomService.setMemberRole(active.classroom.id, member.user_id, role); await refreshDetails(); }
+    catch (cause) { setError(apiMessage(cause)); }
+  };
+  const changeCodeAccess = async (member: ClassroomMember) => {
+    if (!active || active.membership.role !== 'host') return;
+    try { await classroomService.setCodeAccess(active.classroom.id, member.user_id, !member.can_edit_code); await refreshDetails(); }
+    catch (cause) { setError(apiMessage(cause)); }
+  };
+  const commitAnnotations = (next: ScreenAnnotation[]) => {
+    if (!active || !room || details?.presentation?.presenter_id !== profile.id) return;
+    setAnnotations(next);
+    annotationQueueRef.current = annotationQueueRef.current.then(async () => {
+      try {
+        const saved = await classroomService.saveAnnotations(active.classroom.id, next, annotationVersionRef.current);
+        annotationVersionRef.current = saved.version;
+        const payload = new TextEncoder().encode(JSON.stringify({ annotations: saved.annotations, version: saved.version }));
+        await room.localParticipant.publishData(payload, { reliable: true, topic: 'nexora-screen-annotations' });
+        setAnnotations(saved.annotations);
+        const laser = saved.annotations.filter((annotation) => annotation.tool === 'laser');
+        if (laser.length) window.setTimeout(() => {
+          const remaining = saved.annotations.filter((annotation) => annotation.tool !== 'laser' || !laser.some((item) => item.id === annotation.id));
+          if (remaining.length !== saved.annotations.length) commitAnnotations(remaining);
+        }, 900);
+      } catch (cause) { setError(apiMessage(cause)); }
+    });
+  };
+  const sendMessage = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!active || !chatInput.trim() || sending.current) return;
+    sending.current = true;
+    const content = chatInput.trim(); setChatInput('');
+    try { await classroomService.sendMessage(active.classroom.id, content, profile.displayName); await refreshDetails(); }
+    catch (cause) { setChatInput(content); setError(apiMessage(cause)); }
+    finally { sending.current = false; }
+  };
+  const copyInvite = async () => {
+    if (!active) return;
+    const url = new URL(window.location.href); url.searchParams.set('classroom', active.classroom.meeting_code);
+    url.searchParams.delete('meetBoard'); url.searchParams.delete('meetShare'); url.searchParams.delete('smartBoard');
+    try { await navigator.clipboard.writeText(url.toString()); }
+    catch { setError('The invitation link is ready in the address bar but clipboard access was blocked.'); }
+  };
+  const participants = useMemo(() => room ? [room.localParticipant, ...room.remoteParticipants.values()] : [], [room, details?.members.length, roomRevision]);
+  const sortedMessages = details?.chat || [];
+  const presentation = details?.presentation;
+  const orderedParticipants = useMemo(() => [...participants].sort((a, b) => Number(b.identity === presentation?.presenter_id) - Number(a.identity === presentation?.presenter_id)), [participants, presentation?.presenter_id]);
+  const participantPageSize = 8;
+  const visibleParticipants = orderedParticipants.slice(participantPage * participantPageSize, (participantPage + 1) * participantPageSize);
+  const visibleMembers = (details?.members || []).slice(participantPage * participantPageSize, (participantPage + 1) * participantPageSize);
+  const spotlightParticipant = spotlightId ? participants.find((participant) => participant.identity === spotlightId) : undefined;
+  useEffect(() => {
+    if (!room) return;
+    const presenterId = details?.presentation?.presenter_id;
+    const prioritySpeaker = [...activeSpeakers][0];
+    const visibleIds = new Set(participants.slice(participantPage * 8, (participantPage + 1) * 8).map((participant) => participant.identity));
+    for (const participant of room.remoteParticipants.values()) {
+      for (const publication of participant.trackPublications.values()) {
+        if (publication.kind === Track.Kind.Audio) { publication.setSubscribed(true); continue; }
+        const priority = participant.identity === presenterId || participant.identity === spotlightId || participant.identity === prioritySpeaker;
+        const visible = visibleIds.has(participant.identity);
+        const share = publication.source === Track.Source.ScreenShare && participant.identity === presenterId;
+        publication.setSubscribed(priority || visible || share);
+        if (priority || share) publication.setVideoQuality(VideoQuality.HIGH);
+        else if (visible) publication.setVideoQuality(VideoQuality.MEDIUM);
+      }
+    }
+  }, [room, roomRevision, details?.presentation?.presenter_id, spotlightId, participantPage, activeSpeakers]);
+
+  if (!signedIn) return <section className="mx-auto max-w-4xl rounded-3xl border border-slate-800 bg-slate-950 p-8 text-center text-white"><div className="mx-auto grid h-14 w-14 place-items-center rounded-2xl bg-cyan-400/10 text-cyan-300"><Video /></div><h1 className="mt-4 text-2xl font-black">NEXORA Live Classroom</h1><p className="mx-auto mt-2 max-w-lg text-sm leading-6 text-slate-400">Sign in to create or join a classroom. The Smart Board remains available independently in guest mode.</p><button onClick={onSignIn} className="mt-5 rounded-xl bg-cyan-300 px-5 py-3 text-sm font-bold text-slate-950">Sign in to continue</button></section>;
+
+  if (!active) return <section className="mx-auto max-w-5xl space-y-6 text-white">
+    <header className="rounded-3xl border border-slate-800 bg-gradient-to-br from-slate-900 to-slate-950 p-6 sm:p-9"><div className="flex items-center gap-2 text-xs font-bold uppercase tracking-[0.2em] text-cyan-300"><Video size={16} />NEXORA Live Classroom</div><h1 className="mt-3 text-3xl font-black tracking-tight sm:text-4xl">Teach together, live.</h1><p className="mt-3 max-w-2xl text-sm leading-6 text-slate-300">Create a private classroom or join with an invitation code. Camera and microphone stay off until you turn them on.</p></header>
+    <div className="grid gap-5 lg:grid-cols-2"><form onSubmit={(event) => { event.preventDefault(); void createRoom(); }} className="rounded-2xl border border-slate-800 bg-slate-900 p-6"><div className="grid h-11 w-11 place-items-center rounded-xl bg-cyan-400/10 text-cyan-300"><Plus /></div><h2 className="mt-4 text-xl font-bold">Create a classroom</h2><p className="mt-1 text-sm text-slate-400">You’ll be the host. Share the code to invite students.</p><label className="mt-5 block text-xs font-semibold text-slate-300">Classroom name<input value={title} onChange={(event) => setTitle(event.target.value)} maxLength={100} className="mt-2 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-3 text-sm text-white outline-none focus:border-cyan-400" /></label><button disabled={busy || !title.trim()} className="mt-4 inline-flex items-center gap-2 rounded-xl bg-cyan-300 px-4 py-3 text-sm font-bold text-slate-950 disabled:opacity-50">{busy ? <Loader2 className="animate-spin" size={16} /> : <Plus size={16} />}Create classroom</button></form>
+      <form onSubmit={(event) => { event.preventDefault(); void joinRoom(); }} className="rounded-2xl border border-slate-800 bg-slate-900 p-6"><div className="grid h-11 w-11 place-items-center rounded-xl bg-violet-400/10 text-violet-300"><Users /></div><h2 className="mt-4 text-xl font-bold">Join a classroom</h2><p className="mt-1 text-sm text-slate-400">Enter the 8-character code shared by your teacher.</p><label className="mt-5 block text-xs font-semibold text-slate-300">Meeting code<input autoComplete="off" value={code} onChange={(event) => setCode(event.target.value.toUpperCase().replace(/[^A-HJ-NP-Z2-9]/g, '').slice(0, 8))} maxLength={8} placeholder="ABCD2345" className="mt-2 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-3 font-mono text-lg uppercase tracking-[0.25em] text-white outline-none focus:border-violet-400" /></label><button disabled={busy || code.length !== 8} className="mt-4 inline-flex items-center gap-2 rounded-xl bg-violet-300 px-4 py-3 text-sm font-bold text-slate-950 disabled:opacity-50">{busy ? <Loader2 className="animate-spin" size={16} /> : <Users size={16} />}Join classroom</button></form></div>
+    {error && <p role="alert" className="rounded-xl border border-rose-500/30 bg-rose-950/30 p-4 text-sm text-rose-200">{error}</p>}
+    <p className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 text-xs leading-5 text-slate-400">Classroom creation, invitations, and joining work independently of audio/video. LiveKit media status is checked after you enter the room.</p>
+  </section>;
+
+  const isHost = active.membership.role === 'host';
+  const canShareScreen = active.membership.role === 'host' || active.membership.role === 'teacher' || active.membership.can_share_screen;
+  const canAnnotateScreen = Boolean(room && (active.membership.role === 'host' || active.membership.role === 'teacher') && presentation?.mode === 'screen' && presentation.presenter_id === profile.id);
+  const presentationBoard = presentation?.mode === 'smartboard' && Boolean(presentation.board_id && presentation.share_token);
+  const presentingParticipant = presentation?.presenter_id ? participants.find((participant) => participant.identity === presentation.presenter_id) : undefined;
+  const codeState = presentation?.code_state || DEFAULT_CLASSROOM_CODE;
+  const isTeacher = canManageClassroomMember(active.membership);
+  return <section className="mx-auto max-w-[1500px] space-y-4 text-white">
+    <header className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-950 px-4 py-3"><div className="min-w-0"><div className="flex items-center gap-2 text-xs text-cyan-300"><span className={`h-2 w-2 rounded-full ${connection === 'connected' ? 'bg-emerald-400' : connection === 'reconnecting' ? 'bg-amber-400' : 'bg-rose-400'}`} />{connection === 'connected' ? 'Live' : connection === 'reconnecting' ? 'Reconnecting' : connection === 'connecting' ? 'Connecting' : 'Media unavailable'}<span className="text-slate-500">· {Math.floor(Math.max(0, now - Date.parse(active.classroom.created_at)) / 60000)} min</span></div><h1 className="mt-1 truncate text-lg font-bold">{active.classroom.title}</h1></div><div className="flex items-center gap-2">{isHost && <button onClick={() => void toggleRoomLock()} title={details?.classroom.is_locked ? 'Unlock room' : 'Lock room to new students'} className="rounded-lg border border-slate-700 px-3 py-2 text-xs text-slate-300">{details?.classroom.is_locked ? 'Unlock' : 'Lock room'}</button>}<span className="rounded-lg border border-slate-700 px-3 py-2 font-mono text-xs tracking-widest">{active.classroom.meeting_code}</span><button onClick={() => void copyInvite()} title="Copy invitation link" className="rounded-lg border border-slate-700 p-2 text-slate-300 hover:bg-slate-800"><Copy size={16} /></button><button onClick={() => void closeRoom(isHost)} disabled={busy} className="rounded-lg border border-rose-500/40 px-3 py-2 text-xs font-semibold text-rose-200 hover:bg-rose-950/50">{isHost ? 'End for everyone' : 'Leave'}</button></div></header>
+    {error && <p role="alert" className="flex items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-950/30 px-4 py-3 text-sm text-amber-100"><span>{error}</span><button onClick={() => setError('')} aria-label="Dismiss" className="shrink-0"><X size={15} /></button></p>}
+    {mediaMessage && <p role="status" className="rounded-xl border border-amber-500/30 bg-amber-950/20 px-4 py-3 text-sm text-amber-100">{mediaMessage} The meeting code, invitation, chat, and room information remain available.</p>}
+    <div className={`grid items-start gap-4 ${presentation && presentation.mode !== 'meeting' && sidebarOpen ? 'xl:grid-cols-[minmax(0,1fr)_280px_320px]' : 'xl:grid-cols-[minmax(0,1fr)_340px]'}`}>
+      <div className={`min-w-0 space-y-3 ${expandedStage ? 'xl:col-span-full' : ''}`}>
+        {spotlightParticipant ? <div className="relative rounded-2xl border border-cyan-800/60 bg-slate-950 p-3"><div className="mb-2 flex items-center justify-between"><span className="text-sm font-semibold">Your local spotlight · {spotlightParticipant.name || spotlightParticipant.identity}</span><button onClick={() => setSpotlightId(null)} className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs">Return to presentation</button></div><button className="block w-full cursor-pointer" onClick={() => setSpotlightId(null)} title="Return to presentation"><VideoTile participant={spotlightParticipant} local={spotlightParticipant.identity === profile.id} active={activeSpeakers.has(spotlightParticipant.identity)} /></button></div>
+          : presentationBoard ? <div className="relative rounded-2xl border border-cyan-800/60 bg-slate-950 p-3"><div className="mb-2 flex items-center justify-between gap-3 px-1"><div><div className="text-sm font-bold text-cyan-100">{isTeacher ? 'Presenting Smart Board' : 'Teacher is presenting the Smart Board'}</div><div className="mt-1 text-xs text-slate-400">Shared live board · {connection}</div></div><div className="flex gap-2"><button onClick={() => setExpandedStage((value) => !value)} aria-label={expandedStage ? 'Restore layout' : 'Expand presentation'} className="rounded-lg border border-slate-700 p-2 text-slate-300"><Maximize2 size={15}/></button>{isTeacher && <button onClick={() => void setPresentationMode('meeting').catch((cause) => setError(apiMessage(cause)))} className="rounded-lg border border-slate-700 px-3 py-2 text-xs text-slate-300">Stop presenting</button>}</div></div><Suspense fallback={<div className="grid min-h-[50vh] place-items-center text-sm text-slate-400"><Loader2 className="mr-2 inline animate-spin" size={16} />Opening the shared board…</div>}><EmbeddedMeetWorkspace profile={profile} theme={theme} onSignIn={onSignIn} /></Suspense></div>
+          : presentation?.mode === 'code' ? <div className="space-y-2"><div className="flex justify-end"><button onClick={() => setExpandedStage((value) => !value)} aria-label={expandedStage ? 'Restore layout' : 'Expand presentation'} className="rounded-lg border border-slate-700 p-2 text-slate-300"><Maximize2 size={15}/></button></div>{codeConflict && <p role="status" className="text-xs text-amber-200">Shared code reloaded after a concurrent edit.</p>}<Suspense fallback={<div className="grid min-h-[45vh] place-items-center rounded-xl bg-slate-950 text-sm text-slate-400"><Loader2 className="mr-2 inline animate-spin" size={16}/>Loading existing code environment…</div>}><ClassroomCodePresentation state={codeState} editable={presentation.presenter_id === profile.id || active.membership.can_edit_code} onChange={saveSharedCode} onRun={runSharedCode}/></Suspense></div>
+          : presentation?.mode === 'screen' ? <div className="rounded-2xl border border-cyan-800/60 bg-slate-950 p-4"><div className="mb-3 flex items-center justify-between"><div className="text-sm font-bold text-cyan-100">{presenterName || 'Teacher'} is sharing a screen</div><button onClick={() => setExpandedStage((value) => !value)} aria-label={expandedStage ? 'Restore layout' : 'Expand presentation'} className="rounded-lg border border-slate-700 p-2 text-slate-300"><Maximize2 size={15}/></button></div>{presentingParticipant ? <VideoTile participant={presentingParticipant} local={presentingParticipant.identity === profile.id} active={activeSpeakers.has(presentingParticipant.identity)} source="screen" room={room} canAnnotate={canAnnotateScreen} annotations={annotations} onAnnotationsChange={commitAnnotations} /> : <div className="grid min-h-[45vh] place-items-center text-sm text-amber-200">The presenter disconnected. The last presentation state is saved.</div>}</div>
+          : <div className="grid gap-3 sm:grid-cols-2 2xl:grid-cols-3">{visibleParticipants.map((participant) => <button key={participant.identity} className="min-w-0 cursor-pointer text-left" onClick={() => setSpotlightId(participant.identity)} aria-label={`Spotlight ${participant.name || participant.identity} locally`}><VideoTile participant={participant} local={participant.identity === profile.id} active={activeSpeakers.has(participant.identity)} /></button>)}{!participants.length && <div className="col-span-full grid min-h-[45vh] place-items-center rounded-2xl border border-dashed border-slate-700 bg-slate-950 text-center"><div><Video className="mx-auto text-slate-600" size={32} /><p className="mt-3 text-sm text-slate-300">{connection === 'connected' ? 'Waiting for participants to join.' : connection === 'reconnecting' ? 'Reconnecting to the media server…' : mediaMessage ? 'Audio/video is unavailable until a LiveKit media server is configured.' : connection === 'connecting' ? 'Connecting to the media server…' : 'Media disconnected. Check the server connection or retry.'}</p><p className="mt-1 text-xs text-slate-500">Your camera and microphone are off.</p></div></div>}{participants.length > participantPageSize && <div className="col-span-full flex items-center justify-center gap-3"><button disabled={!participantPage} onClick={() => setParticipantPage((page) => page - 1)} className="rounded-lg border border-slate-700 px-3 py-2 text-xs disabled:opacity-40">Previous</button><span className="text-xs text-slate-400">{participantPage + 1} / {Math.ceil(participants.length / participantPageSize)}</span><button disabled={(participantPage + 1) * participantPageSize >= participants.length} onClick={() => setParticipantPage((page) => page + 1)} className="rounded-lg border border-slate-700 px-3 py-2 text-xs disabled:opacity-40">Next</button></div>}</div>}
+        <div className="flex flex-wrap items-center justify-center gap-2 rounded-2xl border border-slate-800 bg-slate-950 p-3">
+          {isTeacher && <><button onClick={() => void setPresentationMode('meeting').catch((cause) => setError(apiMessage(cause)))} aria-pressed={!presentation || presentation.mode === 'meeting'} className="rounded-xl border border-slate-700 px-3 py-2 text-xs font-bold text-slate-200">Meeting</button><button onClick={() => void openBoardPicker()} disabled={busy} aria-pressed={presentation?.mode === 'smartboard'} className="inline-flex items-center gap-2 rounded-xl bg-cyan-300 px-3 py-2 text-xs font-bold text-slate-950"><Presentation size={15}/>SMART BOARD</button><button onClick={() => void setPresentationMode('code').catch((cause) => setError(apiMessage(cause)))} aria-pressed={presentation?.mode === 'code'} className="inline-flex items-center gap-2 rounded-xl border border-violet-500/40 bg-violet-950/50 px-3 py-2 text-xs font-bold text-violet-100"><Code2 size={15}/>CODE ENVIRONMENT</button></>}
+          {presentation?.mode !== 'meeting' && <button onClick={() => setSidebarOpen((value) => !value)} aria-expanded={sidebarOpen} className="rounded-xl border border-slate-700 px-3 py-2 text-xs text-slate-200">{sidebarOpen ? 'Hide participants' : 'Show participants'}</button>}
+          <button onClick={() => void toggleMic()} disabled={!room} aria-pressed={micOn} className={`inline-flex items-center gap-2 rounded-xl px-4 py-3 text-sm font-semibold ${micOn ? 'bg-slate-800 text-white' : 'bg-rose-500/15 text-rose-200'}`}>{micOn ? <Mic size={17} /> : <MicOff size={17} />}{micOn ? 'Mute' : 'Unmute'}</button>
+          <button onClick={() => void toggleCamera()} disabled={!room} aria-pressed={cameraOn} className={`inline-flex items-center gap-2 rounded-xl px-4 py-3 text-sm font-semibold ${cameraOn ? 'bg-slate-800 text-white' : 'bg-slate-800 text-slate-300'}`}>{cameraOn ? <Camera size={17} /> : <CameraOff size={17} />}{cameraOn ? 'Camera on' : 'Camera off'}</button>
+          {canShareScreen && <button onClick={() => void toggleScreen()} disabled={!room} className={`inline-flex items-center gap-2 rounded-xl px-4 py-3 text-sm font-semibold ${screenOn ? 'bg-cyan-300 text-slate-950' : 'bg-slate-800 text-white'}`}><MonitorUp size={17} />{screenOn ? 'Stop share' : 'Share screen'}</button>}
+          <button onClick={() => void toggleHand()} aria-pressed={handRaised} className={`inline-flex items-center gap-2 rounded-xl px-4 py-3 text-sm font-semibold ${handRaised ? 'bg-amber-300 text-slate-950' : 'bg-slate-800 text-white'}`}><Hand size={17} />{handRaised ? 'Lower hand' : 'Raise hand'}</button>
+          <button onClick={() => setParticipantsOpen((value) => !value)} className="inline-flex items-center gap-2 rounded-xl bg-slate-800 px-4 py-3 text-sm font-semibold text-white"><Users size={17} />{details?.members.length || 0}</button>
+          <button onClick={() => setChatOpen((value) => !value)} className="inline-flex items-center gap-2 rounded-xl bg-slate-800 px-4 py-3 text-sm font-semibold text-white"><MessageCircle size={17} />Chat</button>
+        </div>
+        {participantsOpen && <div className="rounded-2xl border border-slate-800 bg-slate-950 p-4"><h2 className="mb-3 text-sm font-bold">Participants · {details?.members.length || 0}</h2><div className="space-y-2">{visibleMembers.map((member) => <div key={member.user_id} className="flex items-center justify-between gap-3 rounded-lg bg-slate-900 px-3 py-2 text-xs"><span className="truncate">{member.user_id === profile.id ? `${profile.displayName} (you)` : room?.remoteParticipants.get(member.user_id)?.name || member.user_id}</span><span className="ml-2 shrink-0 text-slate-400">{member.hand_raised ? '✋ ' : ''}{member.role}</span>{isHost && member.user_id !== profile.id && <div className="flex gap-1"><button onClick={() => void changeMemberRole(member)} className="rounded-md bg-slate-800 px-2 py-1 text-[10px] text-cyan-200">Make {member.role === 'teacher' ? 'student' : 'teacher'}</button>{presentation?.mode === 'code' && member.role !== 'host' && <button onClick={() => void changeCodeAccess(member)} className="rounded-md bg-slate-800 px-2 py-1 text-[10px] text-violet-200">{member.can_edit_code ? 'Revoke code edit' : 'Allow code edit'}</button>}</div>}</div>)}</div>{(details?.members.length || 0) > participantPageSize && <div className="mt-3 flex items-center justify-center gap-3"><button disabled={!participantPage} onClick={() => setParticipantPage((page) => page - 1)} className="rounded-md border border-slate-700 px-2 py-1 text-xs disabled:opacity-40">Previous</button><span className="text-[10px] text-slate-500">{participantPage + 1}/{Math.ceil((details?.members.length || 0) / participantPageSize)}</span><button disabled={(participantPage + 1) * participantPageSize >= (details?.members.length || 0)} onClick={() => setParticipantPage((page) => page + 1)} className="rounded-md border border-slate-700 px-2 py-1 text-xs disabled:opacity-40">Next</button></div>}</div>}
+      </div>
+      {presentation && presentation.mode !== 'meeting' && sidebarOpen && <aside className="flex max-h-[78vh] min-h-[320px] flex-col gap-3 overflow-hidden rounded-2xl border border-slate-800 bg-slate-950 p-3"><header className="flex items-center justify-between"><div><h2 className="text-sm font-bold">Class participants</h2><p className="text-[10px] text-slate-500">{participants.length} in this room</p></div><button onClick={() => setSidebarOpen(false)} aria-label="Collapse participant sidebar" className="rounded-lg p-2 text-slate-400 hover:bg-slate-800"><X size={14}/></button></header>{presentingParticipant && <div><div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-cyan-300">Teacher · {activeSpeakers.has(presentingParticipant.identity) ? 'Speaking' : 'Pinned'}</div><button className="w-full text-left" onClick={() => setSpotlightId(presentingParticipant.identity)}><VideoTile participant={presentingParticipant} local={presentingParticipant.identity === profile.id} active={activeSpeakers.has(presentingParticipant.identity)} compact source="camera"/></button></div>}<div className="min-h-0 flex-1 overflow-y-auto"><div className="mb-2 text-[10px] font-bold uppercase tracking-wider text-slate-400">Students</div><div className="grid grid-cols-2 gap-2">{visibleParticipants.filter((participant) => participant.identity !== presentation.presenter_id).map((participant) => <button key={participant.identity} onClick={() => setSpotlightId(participant.identity)} className="min-w-0 text-left"><VideoTile participant={participant} local={participant.identity === profile.id} active={activeSpeakers.has(participant.identity)} compact source="camera"/><span className="mt-1 block truncate text-[10px] text-slate-300">{details?.members.find((member) => member.user_id === participant.identity)?.hand_raised ? '✋ ' : ''}{participant.name || participant.identity}</span></button>)}</div>{!participants.length && <p className="py-4 text-center text-xs text-slate-500">No connected video participants.</p>}</div><footer className="flex items-center justify-between gap-2 border-t border-slate-800 pt-2"><button disabled={!participantPage} onClick={() => setParticipantPage((page) => page - 1)} className="rounded-md border border-slate-700 px-2 py-1 text-[10px] disabled:opacity-40">Previous</button><span className="text-[10px] text-slate-500">Page {participantPage + 1} · {Math.ceil(participants.length / participantPageSize)}</span><button disabled={(participantPage + 1) * participantPageSize >= participants.length} onClick={() => setParticipantPage((page) => page + 1)} className="rounded-md border border-slate-700 px-2 py-1 text-[10px] disabled:opacity-40">Next</button></footer></aside>}
+      {chatOpen && <aside className="flex max-h-[72vh] min-h-[420px] flex-col rounded-2xl border border-slate-800 bg-slate-950"><header className="flex items-center justify-between border-b border-slate-800 px-4 py-3"><div><h2 className="text-sm font-bold">Classroom chat</h2><p className="mt-0.5 text-[11px] text-slate-500">Messages are saved for room recovery</p></div><button onClick={() => setChatOpen(false)} aria-label="Close chat" className="rounded-lg p-2 text-slate-400 hover:bg-slate-800"><X size={15} /></button></header><div className="flex-1 space-y-3 overflow-y-auto p-3">{sortedMessages.length ? sortedMessages.map((message: ClassroomMessage) => <div key={message.id} className="rounded-xl bg-slate-900 p-3"><div className="flex justify-between gap-2"><span className="truncate text-xs font-semibold text-cyan-200">{message.display_name}</span><time className="shrink-0 text-[10px] text-slate-500">{new Date(message.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</time></div><p className="mt-1 whitespace-pre-wrap break-words text-xs leading-5 text-slate-200">{message.content}</p></div>) : <div className="grid h-full place-items-center text-center text-xs text-slate-500">Start the conversation with your class.</div>}</div><form onSubmit={(event) => void sendMessage(event)} className="flex gap-2 border-t border-slate-800 p-3"><input value={chatInput} onChange={(event) => setChatInput(event.target.value)} maxLength={2000} placeholder="Message everyone…" className="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2.5 text-xs text-white outline-none focus:border-cyan-500"/><button disabled={!chatInput.trim()} aria-label="Send message" className="rounded-lg bg-cyan-300 p-2.5 text-slate-950 disabled:opacity-40"><Send size={16} /></button></form></aside>}
+    </div>
+    {showBoards && <div className="fixed inset-0 z-[90] grid place-items-center bg-black/75 p-4" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setShowBoards(false); }}><div role="dialog" aria-modal="true" aria-label="Choose a Smart Board" className="max-h-[80vh] w-full max-w-xl overflow-hidden rounded-2xl border border-slate-700 bg-slate-950"><header className="flex items-center justify-between border-b border-slate-800 p-4"><div><h2 className="font-bold">Present an existing Smart Board</h2><p className="mt-1 text-xs text-slate-400">Students receive read-only access automatically.</p></div><button onClick={() => setShowBoards(false)} aria-label="Close" className="rounded-lg p-2 text-slate-400 hover:bg-slate-800"><X size={16} /></button></header><div className="max-h-[60vh] space-y-2 overflow-y-auto p-4">{boards.length ? boards.map((board) => <button key={board.id} onClick={() => void presentBoard(board)} disabled={busy} className="flex w-full items-center justify-between gap-3 rounded-xl border border-slate-800 bg-slate-900 p-4 text-left hover:border-cyan-700 disabled:opacity-50"><span className="min-w-0"><span className="block truncate text-sm font-semibold">{board.title}</span><span className="mt-1 block text-[11px] text-slate-500">Updated {new Date(board.updated_at).toLocaleString()}</span></span>{busy ? <Loader2 className="animate-spin" size={16} /> : <Presentation className="text-cyan-300" size={17} />}</button>) : <div className="rounded-xl border border-dashed border-slate-700 p-6 text-center"><p className="text-sm text-slate-300">No cloud boards you own yet.</p><p className="mt-2 text-xs text-slate-500">Create one from your existing Smart Board or start a classroom board now.</p><button onClick={() => void createAndPresentBoard()} disabled={busy} className="mt-3 rounded-lg bg-cyan-300 px-3 py-2 text-xs font-bold text-slate-950 disabled:opacity-50">{busy ? 'Creating…' : 'Create and present a board'}</button></div>}</div></div></div>}
+    <div className="sr-only" aria-live="polite">{connection} · {participants.length} connected</div>
+  </section>;
+};

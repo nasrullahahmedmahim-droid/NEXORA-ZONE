@@ -31,6 +31,10 @@ try {
   try { $existing = Invoke-WebRequest -Uri "$Url/api/health" -TimeoutSec 2 } catch {}
   $reuseExisting = $false
   if ($existing -and $existing.StatusCode -eq 200) {
+    $health = $existing.Content | ConvertFrom-Json
+    if ($health.classroomApi -ne 'registered') {
+      throw 'Port 3000 is serving an older NEXORA backend without the Live Classroom API. Stop that server process, then run this launcher again.'
+    }
     $reuseExisting = $true
     Log 'Reused existing healthy server on port 3000.'
   } else {

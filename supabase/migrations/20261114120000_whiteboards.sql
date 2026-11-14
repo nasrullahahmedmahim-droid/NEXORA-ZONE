@@ -26,10 +26,23 @@ create table if not exists public.nexora_whiteboard_elements (
   board_id uuid not null references public.nexora_whiteboards(id) on delete cascade,
   element_id text not null check (length(element_id) between 1 and 128),
   element jsonb not null check (jsonb_typeof(element) = 'object' and octet_length(element::text) <= 180000),
+  updated_by uuid references auth.users(id) on delete set null,
   updated_at timestamptz not null default now(),
   primary key (board_id, element_id)
 );
 create index if not exists nexora_whiteboard_elements_board_updated_idx on public.nexora_whiteboard_elements(board_id, updated_at);
+
+create table if not exists public.nexora_whiteboard_presence (
+  board_id uuid not null references public.nexora_whiteboards(id) on delete cascade,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  display_name text not null default 'Student' check (length(trim(display_name)) between 1 and 80),
+  avatar_url text not null default '' check (length(avatar_url) <= 2048),
+  can_edit boolean not null default false,
+  cursor jsonb check (cursor is null or (jsonb_typeof(cursor) = 'object' and octet_length(cursor::text) <= 4096)),
+  updated_at timestamptz not null default now(),
+  primary key (board_id, user_id)
+);
+create index if not exists nexora_whiteboard_presence_updated_idx on public.nexora_whiteboard_presence(board_id, updated_at desc);
 
 create or replace function public.nexora_can_access_whiteboard(target_board uuid)
 returns boolean language sql stable security definer set search_path = public, auth
@@ -57,6 +70,7 @@ grant execute on function public.nexora_can_edit_whiteboard(uuid) to authenticat
 alter table public.nexora_whiteboards enable row level security;
 alter table public.nexora_whiteboard_permissions enable row level security;
 alter table public.nexora_whiteboard_elements enable row level security;
+alter table public.nexora_whiteboard_presence enable row level security;
 
 drop policy if exists nexora_whiteboards_read_access on public.nexora_whiteboards;
 create policy nexora_whiteboards_read_access on public.nexora_whiteboards for select to authenticated
@@ -111,6 +125,21 @@ create policy nexora_whiteboard_elements_update_editors on public.nexora_whitebo
   using (public.nexora_can_edit_whiteboard(board_id)) with check (public.nexora_can_edit_whiteboard(board_id));
 grant select, insert, update on public.nexora_whiteboard_elements to authenticated;
 
+drop policy if exists nexora_whiteboard_presence_read on public.nexora_whiteboard_presence;
+create policy nexora_whiteboard_presence_read on public.nexora_whiteboard_presence for select to authenticated
+  using (public.nexora_can_access_whiteboard(board_id));
+drop policy if exists nexora_whiteboard_presence_insert_self on public.nexora_whiteboard_presence;
+create policy nexora_whiteboard_presence_insert_self on public.nexora_whiteboard_presence for insert to authenticated
+  with check (user_id = auth.uid() and public.nexora_can_access_whiteboard(board_id) and can_edit = public.nexora_can_edit_whiteboard(board_id));
+drop policy if exists nexora_whiteboard_presence_update_self on public.nexora_whiteboard_presence;
+create policy nexora_whiteboard_presence_update_self on public.nexora_whiteboard_presence for update to authenticated
+  using (user_id = auth.uid() and public.nexora_can_access_whiteboard(board_id))
+  with check (user_id = auth.uid() and public.nexora_can_access_whiteboard(board_id) and can_edit = public.nexora_can_edit_whiteboard(board_id));
+drop policy if exists nexora_whiteboard_presence_delete_self on public.nexora_whiteboard_presence;
+create policy nexora_whiteboard_presence_delete_self on public.nexora_whiteboard_presence for delete to authenticated
+  using (user_id = auth.uid());
+grant select, insert, update, delete on public.nexora_whiteboard_presence to authenticated;
+
 -- Atomic per-element last-writer resolution. Higher Excalidraw versions win;
 -- equal versions use versionNonce as a deterministic tie-break. Tombstones persist.
 create or replace function public.nexora_merge_whiteboard_element()
@@ -125,6 +154,7 @@ begin
       raise exception 'This board reached the 2,000 editable-element limit';
     end if;
   end if;
+  new.updated_by := auth.uid();
   new.updated_at := now();
   if tg_op = 'UPDATE' then
     old_version := coalesce((old.element->>'version')::bigint, 0);
@@ -182,22 +212,5 @@ revoke all on function public.nexora_accept_whiteboard_share(uuid) from public;
 grant execute on function public.nexora_set_whiteboard_sharing(uuid, boolean, boolean) to authenticated;
 grant execute on function public.nexora_accept_whiteboard_share(uuid) to authenticated;
 
--- Private Realtime topics are authorized against the same board permissions.
-alter table realtime.messages enable row level security;
-drop policy if exists nexora_whiteboard_realtime_read on realtime.messages;
-create policy nexora_whiteboard_realtime_read on realtime.messages for select to authenticated
-  using (
-    realtime.topic() ~ '^nexora-whiteboard:[0-9a-fA-F-]{36}:(draw|presence)$'
-    and public.nexora_can_access_whiteboard(split_part(replace(realtime.topic(), 'nexora-whiteboard:', ''), ':', 1)::uuid)
-  );
-drop policy if exists nexora_whiteboard_realtime_write on realtime.messages;
-create policy nexora_whiteboard_realtime_write on realtime.messages for insert to authenticated
-  with check (
-    (
-      realtime.topic() ~ '^nexora-whiteboard:[0-9a-fA-F-]{36}:draw$'
-      and public.nexora_can_edit_whiteboard(split_part(replace(realtime.topic(), 'nexora-whiteboard:', ''), ':', 1)::uuid)
-    ) or (
-      realtime.topic() ~ '^nexora-whiteboard:[0-9a-fA-F-]{36}:presence$'
-      and public.nexora_can_access_whiteboard(split_part(replace(realtime.topic(), 'nexora-whiteboard:', ''), ':', 1)::uuid)
-    )
-  );
+-- Ensure PostgREST notices the new tables and RPCs immediately.
+notify pgrst, 'reload schema';

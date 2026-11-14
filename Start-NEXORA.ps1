@@ -5,14 +5,26 @@ $LogDir = Join-Path $ProjectRoot 'logs'
 $LogFile = Join-Path $LogDir 'launcher.log'
 $PidFile = Join-Path $LogDir 'launcher-process.json'
 $Url = 'http://localhost:3000'
-$NodeExe = 'C:\Program Files\WindowsApps\OpenAI.CodexPrimaryRuntime.v26-1105-1297-0_26.1105.1297.0_x64__3k8sg7r9htsxt\dependencies\node\bin\node.exe'
+$NodeExe = $null
 New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
 function Log($Message) { Add-Content -LiteralPath $LogFile -Value "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') $Message" }
 function Show-Status($Message) { Write-Host "`n  NEXORA  |  $Message" -ForegroundColor Cyan }
 try {
   Show-Status 'Checking dependencies...'
   if (-not (Test-Path (Join-Path $ProjectRoot 'package.json'))) { throw "package.json was not found at $ProjectRoot" }
-  if (-not (Test-Path $NodeExe)) { $nodeCommand = Get-Command node.exe -ErrorAction SilentlyContinue; if ($nodeCommand) { $NodeExe = $nodeCommand.Source } else { throw 'Node.js was not found. Install Node.js 22 or later, then run this launcher again.' } }
+  $nodeCommand = Get-Command node.exe -ErrorAction SilentlyContinue
+  if ($nodeCommand) { $NodeExe = $nodeCommand.Source }
+  if (-not $NodeExe) {
+    $runtimeNode = Join-Path $env:USERPROFILE '.cache\codex-runtimes\codex-primary-runtime\dependencies\node\bin\node.exe'
+    if (Test-Path -LiteralPath $runtimeNode) { $NodeExe = $runtimeNode }
+  }
+  if (-not $NodeExe) {
+    $installedNode = @('C:\Program Files\nodejs\node.exe','C:\Program Files (x86)\nodejs\node.exe') | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    if ($installedNode) { $NodeExe = $installedNode }
+  }
+  if (-not $NodeExe) { throw 'Node.js was not found. Install Node.js 22 or later, then run this launcher again.' }
+  $nodeVersion = & $NodeExe --version
+  if ($LASTEXITCODE -ne 0 -or $nodeVersion -notmatch '^v(\d+)\.' -or [int]$Matches[1] -lt 22) { throw "Node.js 22 or later is required. Found $nodeVersion at $NodeExe." }
   if (-not (Test-Path (Join-Path $ProjectRoot 'node_modules\tsx\dist\cli.mjs'))) { throw 'Project dependencies are missing. Open a terminal in the project and run npm install once, then retry.' }
   Show-Status 'Connecting to local services...'
   $existing = $null

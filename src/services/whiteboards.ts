@@ -30,7 +30,7 @@ function messageOf(error: unknown): string {
     const message = String(error.message);
     if (message.includes("Could not find the table 'public.nexora_whiteboards' in the schema cache")
       || message.includes('public.nexora_whiteboards') && ('code' in error && error.code === '42P01')) {
-      return 'NEXORA MEET database setup is incomplete. Apply supabase/migrations/20261114120000_whiteboards.sql to the connected Supabase project, then reload this page.';
+      return 'Whiteboards are not installed in this Supabase project. In Supabase Dashboard → SQL Editor, run supabase/migrations/20261114120000_whiteboards.sql, then reload NEXORA.';
     }
     return message;
   }
@@ -46,9 +46,13 @@ export const whiteboardService = {
     return (data || []) as WhiteboardRecord[];
   },
 
-  async createBoard(ownerId: string, title = 'Untitled board'): Promise<WhiteboardRecord> {
+  async createBoard(_ownerId: string, title = 'Untitled board'): Promise<WhiteboardRecord> {
+    const { data: authData, error: authError } = await client().auth.getUser();
+    if (authError || !authData.user) throw new Error('Sign in again before creating a whiteboard.');
+    // PostgreSQL fills owner_id from auth.uid(), so the row and RLS check use
+    // the exact same authenticated request context.
     const { data, error } = await client().from('nexora_whiteboards')
-      .insert({ owner_id: ownerId, title: title.trim().slice(0, 120) || 'Untitled board' })
+      .insert({ title: title.trim().slice(0, 120) || 'Untitled board' })
       .select('id,owner_id,title,created_at,updated_at,share_enabled,share_can_edit').single();
     if (error) throw new Error(messageOf(error));
     return data as WhiteboardRecord;
@@ -145,66 +149,80 @@ export const whiteboardService = {
     onStatus: (status: 'connecting' | 'connected' | 'reconnecting' | 'disconnected' | 'error') => void;
   }) {
     const db = client();
-    const drawChannel = db.channel(`nexora-whiteboard:${boardId}:draw`, {
-      config: { private: true, broadcast: { self: false } }
-    });
-    const presenceChannel = db.channel(`nexora-whiteboard:${boardId}:presence`, {
-      config: { private: true, presence: { key: presence.userId }, broadcast: { self: false } }
-    });
-    let drawConnected = false;
-    let presenceConnected = false;
-    const reportStatus = (status: string) => {
-      if (drawConnected && presenceConnected) handlers.onStatus('connected');
-      else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') handlers.onStatus('error');
-      else if (status === 'CLOSED') handlers.onStatus('disconnected');
-      else if (status === 'SUBSCRIBING' || drawConnected || presenceConnected) handlers.onStatus('reconnecting');
-      else handlers.onStatus('connecting');
-    };
-    drawChannel.on('broadcast', { event: 'elements' }, (message: any) => {
-      const payload = message?.payload;
-      if (payload && Array.isArray(payload.elements) && typeof payload.userId === 'string') {
-        handlers.onElements(payload.elements as ExcalidrawElement[], payload.userId);
-      }
-    });
-    drawChannel.on('broadcast', { event: 'canvas-state' }, (message: any) => {
-      const payload = message?.payload;
-      if (payload && payload.userId !== presence.userId && payload.state && typeof payload.state === 'object') {
-        handlers.onCanvasState(payload.state as Record<string, unknown>, String(payload.userId || ''));
-      }
-    });
-    presenceChannel.on('broadcast', { event: 'cursor' }, (message: any) => {
-      const value = message?.payload;
-      if (value && value.userId !== presence.userId && Number.isFinite(value.x) && Number.isFinite(value.y)) {
-        handlers.onCursor({ userId: String(value.userId), displayName: String(value.displayName || 'Student'), avatarUrl: String(value.avatarUrl || ''), canEdit: Boolean(value.canEdit), cursor: { x: value.x, y: value.y } });
-      }
-    });
-    presenceChannel.on('presence', { event: 'sync' }, () => {
-      const state = presenceChannel.presenceState() as Record<string, Array<Record<string, unknown>>>;
-      const users = Object.values(state).flat().map((user) => ({
-        userId: String(user.userId || ''), displayName: String(user.displayName || 'Student'),
-        avatarUrl: String(user.avatarUrl || ''), canEdit: Boolean(user.canEdit)
-      })).filter((user) => user.userId);
+    let closed = false;
+    let cursor: { x: number; y: number } | null = null;
+    let lastCursorWrite = 0;
+    const topic = `nexora-whiteboard:${boardId}`;
+    const channel = db.channel(topic);
+    const reportPresence = async () => {
+      if (closed) return;
+      const aliveAfter = new Date(Date.now() - 45000).toISOString();
+      const { data, error } = await db.from('nexora_whiteboard_presence')
+        .select('user_id,display_name,avatar_url,can_edit,cursor').eq('board_id', boardId).gt('updated_at', aliveAfter);
+      if (error) throw new Error(messageOf(error));
+      const users = (data || []).map((row: any) => ({
+        userId: String(row.user_id), displayName: String(row.display_name || 'Student'),
+        avatarUrl: String(row.avatar_url || ''), canEdit: Boolean(row.can_edit),
+        ...(row.cursor && Number.isFinite(row.cursor.x) && Number.isFinite(row.cursor.y)
+          ? { cursor: { x: Number(row.cursor.x), y: Number(row.cursor.y) } } : {})
+      })) as WhiteboardPresence[];
       handlers.onPresence(users);
-    });
+      for (const user of users) if (user.userId !== presence.userId && user.cursor) handlers.onCursor(user);
+    };
+    const writePresence = async () => {
+      if (closed) return;
+      const { error } = await db.from('nexora_whiteboard_presence').upsert({
+        board_id: boardId, user_id: presence.userId, display_name: presence.displayName,
+        avatar_url: presence.avatarUrl, can_edit: presence.canEdit, cursor,
+        updated_at: new Date().toISOString()
+      }, { onConflict: 'board_id,user_id' });
+      if (error) throw new Error(messageOf(error));
+    };
+    const presenceChanged = () => { void reportPresence().catch(() => handlers.onStatus('reconnecting')); };
+
     handlers.onStatus('connecting');
-    drawChannel.subscribe((status: string) => {
-      if (status === 'SUBSCRIBED') {
-        drawConnected = true;
-      } else if (status === 'CLOSED' || status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') drawConnected = false;
-      reportStatus(status);
-    });
-    presenceChannel.subscribe(async (status: string) => {
-      if (status === 'SUBSCRIBED') {
-        presenceConnected = true;
-        await presenceChannel.track({ ...presence, onlineAt: new Date().toISOString() });
-      } else if (status === 'CLOSED' || status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') presenceConnected = false;
-      reportStatus(status);
-    });
+    channel
+      .on('postgres_changes' as any, { event: '*', schema: 'public', table: 'nexora_whiteboard_elements', filter: `board_id=eq.${boardId}` }, (payload: any) => {
+        const row = payload.new;
+        if (row?.element && typeof row.updated_by === 'string') handlers.onElements([row.element as ExcalidrawElement], row.updated_by);
+      })
+      .on('postgres_changes' as any, { event: '*', schema: 'public', table: 'nexora_whiteboard_presence', filter: `board_id=eq.${boardId}` }, presenceChanged)
+      .on('postgres_changes' as any, { event: 'UPDATE', schema: 'public', table: 'nexora_whiteboards', filter: `id=eq.${boardId}` }, (payload: any) => {
+        if (payload.new?.canvas_state && typeof payload.new.canvas_state === 'object') handlers.onCanvasState(payload.new.canvas_state, String(payload.new.owner_id || ''));
+      })
+      .subscribe((status: string) => {
+        if (status === 'SUBSCRIBED') {
+          handlers.onStatus('connected');
+          void Promise.all([reportPresence(), writePresence(), whiteboardService.loadElements(boardId), whiteboardService.getBoard(boardId)])
+            .then(([, , elements, board]) => {
+              if (elements.length) handlers.onElements(elements, '');
+              handlers.onCanvasState(board.canvas_state || {}, '');
+            }).catch(() => handlers.onStatus('reconnecting'));
+        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') handlers.onStatus('reconnecting');
+        else if (status === 'CLOSED') handlers.onStatus('disconnected');
+        else if (status === 'SUBSCRIBING') handlers.onStatus('connecting');
+      });
+    const heartbeat = window.setInterval(() => {
+      void writePresence().then(reportPresence).catch(() => handlers.onStatus('reconnecting'));
+    }, 15000);
+
     return {
-      sendElements: (elements: readonly ExcalidrawElement[]) => drawChannel.send({ type: 'broadcast', event: 'elements', payload: { userId: presence.userId, elements } }),
-      sendCanvasState: (state: Record<string, unknown>) => drawChannel.send({ type: 'broadcast', event: 'canvas-state', payload: { userId: presence.userId, state } }),
-      sendCursor: (x: number, y: number) => presenceChannel.send({ type: 'broadcast', event: 'cursor', payload: { userId: presence.userId, displayName: presence.displayName, avatarUrl: presence.avatarUrl, canEdit: presence.canEdit, x, y } }),
-      close: () => { void db.removeChannel(drawChannel); void db.removeChannel(presenceChannel); }
+      // Scene writes are persisted to Postgres and delivered to authorized peers by Realtime.
+      sendElements: async (_elements: readonly ExcalidrawElement[]) => undefined,
+      sendCanvasState: async (_state: Record<string, unknown>) => undefined,
+      sendCursor: (x: number, y: number) => {
+        cursor = { x, y };
+        if (Date.now() - lastCursorWrite < 500) return;
+        lastCursorWrite = Date.now();
+        void writePresence().catch(() => handlers.onStatus('reconnecting'));
+      },
+      close: () => {
+        closed = true;
+        window.clearInterval(heartbeat);
+        void db.from('nexora_whiteboard_presence').delete().eq('board_id', boardId).eq('user_id', presence.userId);
+        handlers.onPresence([]);
+        handlers.onStatus('disconnected');
+      }
     };
   }
 };

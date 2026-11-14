@@ -116,6 +116,8 @@ export default function App() {
   const [currentTab, setCurrentTab] = useState<string>(() => {
     if (window.location.pathname === '/coding-lab') return 'coding-lab';
     if (window.location.pathname === '/calculator') return 'calculator';
+    const params = new URLSearchParams(window.location.search);
+    if (params.has('smartBoard') || params.has('meetBoard')) return 'meet';
     return 'home';
   });
   const [studySubTab, setStudySubTab] = useState<
@@ -443,10 +445,14 @@ export default function App() {
   };
 
   useEffect(() => {
-    const syncRoute = () => setCurrentTab(
-      window.location.pathname === '/coding-lab' ? 'coding-lab' :
-      window.location.pathname === '/calculator' ? 'calculator' : 'home'
-    );
+    const syncRoute = () => {
+      const params = new URLSearchParams(window.location.search);
+      setCurrentTab(
+        window.location.pathname === '/coding-lab' ? 'coding-lab' :
+        window.location.pathname === '/calculator' ? 'calculator' :
+        params.has('smartBoard') || params.has('meetBoard') ? 'meet' : 'home'
+      );
+    };
     window.addEventListener('popstate', syncRoute);
     return () => window.removeEventListener('popstate', syncRoute);
   }, []);

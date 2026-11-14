@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { UserProfile } from '../../types';
-import { supabase, isSupabaseConfigured } from '../../services/supabase';
+import { supabase, isSupabaseConfigured, supabaseConfigurationError } from '../../services/supabase';
 import { X, CheckCircle, ShieldCheck, LogOut, AlertTriangle } from 'lucide-react';
 
 interface AuthModalProps {
@@ -28,11 +28,17 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setErrorMessage(null);
     if (!isSupabaseConfigured || !supabase) {
       setIsAuthenticating(false);
-      setErrorMessage('Google sign-in is not configured. Set the Supabase URL and anon key, then enable Google in Supabase Auth providers.');
+      setErrorMessage(supabaseConfigurationError || 'Google sign-in is not configured.');
       return;
     }
 
     try {
+      // Google returns to the app root. Preserve deep links such as a classroom
+      // invite or shared Smart Board so a second account lands back in the room.
+      sessionStorage.setItem('nexora_oauth_return_to', JSON.stringify({
+        path: `${window.location.pathname}${window.location.search}${window.location.hash}`,
+        createdAt: Date.now()
+      }));
       const { error } = await supabase.auth.signInWithOAuth({
         provider: 'google',
         options: { redirectTo: window.location.origin }

@@ -259,7 +259,23 @@ export default function App() {
         // Put the authenticated identity in React immediately. Progress restore may take
         // longer (or fail because the sync table is not installed), but login must stick.
         applyAuthUser(session.user);
-        if (event === 'SIGNED_IN') setIsAuthModalOpen(false);
+        if (event === 'SIGNED_IN') {
+          setIsAuthModalOpen(false);
+          try {
+            const pending = JSON.parse(sessionStorage.getItem('nexora_oauth_return_to') || 'null') as { path?: string; createdAt?: number } | null;
+            sessionStorage.removeItem('nexora_oauth_return_to');
+            if (pending?.path?.startsWith('/') && Number.isFinite(pending.createdAt)
+              && Date.now() - Number(pending.createdAt) < 15 * 60_000) {
+              const target = new URL(pending.path, window.location.origin);
+              if (target.origin === window.location.origin) {
+                window.history.replaceState(window.history.state, '', `${target.pathname}${target.search}${target.hash}`);
+                window.dispatchEvent(new PopStateEvent('popstate', { state: window.history.state }));
+              }
+            }
+          } catch {
+            sessionStorage.removeItem('nexora_oauth_return_to');
+          }
+        }
         window.setTimeout(async () => {
           if (disposed) return;
           await activateAccount(session.user);
@@ -310,9 +326,8 @@ export default function App() {
     });
 
     void (async () => {
-      // Some embedded browsers leave Supabase's implicit OAuth response in the URL
-      // without exchanging it. Consume the fragment directly, persist the session,
-      // and remove credentials from browser history before continuing startup.
+      // PKCE callback codes are normally consumed automatically by Supabase. Keep
+      // legacy fragment handling for sessions created by an older app build.
       const fragment = new URLSearchParams(window.location.hash.replace(/^#/, ''));
       const accessToken = fragment.get('access_token');
       const refreshToken = fragment.get('refresh_token');

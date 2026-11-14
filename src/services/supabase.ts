@@ -2,11 +2,32 @@ import { createClient, RealtimeChannel } from '@supabase/supabase-js';
 import { MessageItem } from '../types';
 
 // Environment variables
-const rawUrl = (import.meta as any).env?.VITE_SUPABASE_URL || '';
-const supabaseUrl = rawUrl.replace(/\/rest\/v1\/?$/, '').replace(/\/+$/, '');
-const supabaseAnonKey = (import.meta as any).env?.VITE_SUPABASE_ANON_KEY || '';
+declare global {
+  interface Window {
+    __NEXORA_SUPABASE_CONFIG__?: { url?: string; anonKey?: string };
+  }
+}
 
-export const isSupabaseConfigured = Boolean(supabaseUrl && supabaseAnonKey);
+const runtimeConfig = typeof window !== 'undefined' ? window.__NEXORA_SUPABASE_CONFIG__ : undefined;
+const rawUrl = runtimeConfig?.url || (import.meta as any).env?.VITE_SUPABASE_URL || '';
+const supabaseUrl = rawUrl.replace(/\/rest\/v1\/?$/, '').replace(/\/+$/, '');
+const supabaseAnonKey = runtimeConfig?.anonKey || (import.meta as any).env?.VITE_SUPABASE_ANON_KEY || '';
+const expectedSupabaseProject = 'iwgbsvhjdbfixkkblkpj';
+
+export const supabaseConfigurationError = !supabaseUrl || !supabaseAnonKey
+  ? 'Google sign-in is not configured. Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY in the environment used to build the frontend.'
+  : (() => {
+      try {
+        const projectHost = new URL(supabaseUrl).hostname;
+        return projectHost !== `${expectedSupabaseProject}.supabase.co`
+          ? `NEXORA is configured for the wrong Supabase project (${projectHost}). Set VITE_SUPABASE_URL to https://${expectedSupabaseProject}.supabase.co.`
+          : '';
+      } catch {
+        return 'VITE_SUPABASE_URL is not a valid Supabase project URL.';
+      }
+    })();
+
+export const isSupabaseConfigured = !supabaseConfigurationError;
 
 // Supabase client instance (mock safe if env not configured)
 export const supabase = isSupabaseConfigured
@@ -15,7 +36,9 @@ export const supabase = isSupabaseConfigured
         persistSession: true,
         autoRefreshToken: true,
         detectSessionInUrl: true,
-        flowType: 'implicit'
+        // PKCE is the recommended browser flow. Supabase consumes the `code`
+        // callback and stores the session using its persistent browser storage.
+        flowType: 'pkce'
       },
       realtime: {
         params: {

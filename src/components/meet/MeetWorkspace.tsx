@@ -65,7 +65,12 @@ export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn }) => 
   const [localSelected, setLocalSelected] = useState<LocalSmartBoard | null>(null);
   const [cloudDraft, setCloudDraft] = useState<LocalCloudDraft | null>(null);
   const [showCloudBoards, setShowCloudBoards] = useState(false);
-  const [pendingCollaborationId, setPendingCollaborationId] = useState('');
+  const [pendingCollaborationId, setPendingCollaborationId] = useState(() => {
+    try {
+      const pending = JSON.parse(sessionStorage.getItem('nexora_smart_board_pending_collaboration') || 'null') as { id?: string; createdAt?: number } | null;
+      return pending?.id && Number.isFinite(pending.createdAt) && Date.now() - Number(pending.createdAt) < 15 * 60_000 ? pending.id : '';
+    } catch { return ''; }
+  });
   const [selected, setSelected] = useState<WhiteboardRecord | null>(null);
   const [elements, setElements] = useState<ExcalidrawElement[] | null>(null);
   const [canEdit, setCanEdit] = useState(false);
@@ -293,6 +298,7 @@ export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn }) => 
     if (!isSignedIn || !pendingCollaborationId) return;
     const id = pendingCollaborationId;
     setPendingCollaborationId('');
+    sessionStorage.removeItem('nexora_smart_board_pending_collaboration');
     void (async () => {
       const local = await smartBoardLocal.get(id);
       if (!local) throw new Error('The local board could not be recovered.');
@@ -416,8 +422,14 @@ export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn }) => 
 
   const collaborateLocalBoard = (id = localSelected?.id || '') => {
     if (!id) return;
-    setError(''); setPendingCollaborationId(id);
-    if (!isSignedIn) onSignIn();
+    setError('');
+    if (!isSignedIn) {
+      sessionStorage.setItem('nexora_smart_board_pending_collaboration', JSON.stringify({ id, createdAt: Date.now() }));
+      setPendingCollaborationId(id);
+      onSignIn();
+      return;
+    }
+    setPendingCollaborationId(id);
   };
 
   const beginInsert = (kind: 'equation' | 'code' | 'table') => {

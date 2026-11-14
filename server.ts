@@ -1,6 +1,7 @@
 import express, { Request, Response, NextFunction } from 'express';
 import dotenv from 'dotenv';
 import path from 'path';
+import { readFile } from 'fs/promises';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, Type } from '@google/genai';
 import { Chess } from 'chess.js';
@@ -153,6 +154,9 @@ app.get('/api/health', (req: Request, res: Response) => {
   ].filter(Boolean);
   res.json({
     status: 'ok',
+    supabaseBrowserAuthConfigured: Boolean(
+      process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL
+    ) && Boolean(process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY),
     classroomApi: 'registered',
     livekitConfigured: Boolean(process.env.LIVEKIT_URL && process.env.LIVEKIT_API_KEY && process.env.LIVEKIT_API_SECRET),
     aiConfigured: configuredAiProviders.length > 0,
@@ -2616,9 +2620,26 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    app.use(express.static(path.join(__dirname, 'dist')));
-    app.get('*', (req: Request, res: Response) => {
-      res.sendFile(path.join(__dirname, 'dist', 'index.html'));
+    const distDirectory = path.join(__dirname, 'dist');
+    app.use(express.static(distDirectory, { index: false }));
+    app.get('*', async (_req: Request, res: Response, next: NextFunction) => {
+      try {
+        const html = await readFile(path.join(distDirectory, 'index.html'), 'utf8');
+        const projectUrl = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '';
+        const publishableKey = process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY || '';
+        let browserConfig = '';
+        try {
+          const validProject = new URL(projectUrl).hostname === 'iwgbsvhjdbfixkkblkpj.supabase.co';
+          const validKey = /^(sb_publishable_[A-Za-z0-9_-]+|eyJ[A-Za-z0-9_.-]+)$/.test(publishableKey);
+          if (validProject && validKey) {
+            const json = JSON.stringify({ url: projectUrl, anonKey: publishableKey }).replace(/</g, '\\u003c');
+            browserConfig = `<script>window.__NEXORA_SUPABASE_CONFIG__=${json};</script>`;
+          }
+        } catch { /* Invalid or missing server config stays unavailable to the browser. */ }
+        res.type('html').send(html.replace('</head>', `${browserConfig}</head>`));
+      } catch (error) {
+        next(error);
+      }
     });
   }
 

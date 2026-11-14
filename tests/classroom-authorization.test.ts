@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { canEditClassroomBoard, canEndClassroom, canManageClassroom, canPublishScreen, isActiveMember, isMeetingCode } from '../src/server/classroomAuthorization';
+import { canEditPresentedBoard } from '../src/services/classroom';
 import { containedMediaRect, isValidAnnotationSnapshot, normalizedMediaPoint, shouldApplyAnnotationSnapshot } from '../src/services/screenAnnotationGeometry';
 
 const host = { userId: 'teacher-1', role: 'host' as const, leftAt: null, canShareScreen: false, canEditBoard: false };
@@ -26,6 +27,16 @@ test('screen and board publishing use membership grants rather than frontend rol
   assert.equal(canPublishScreen({ ...student, canShareScreen: true }, 'student-1'), true);
   assert.equal(canEditClassroomBoard(student, 'student-1'), false);
   assert.equal(canEditClassroomBoard({ ...student, canEditBoard: true }, 'student-1'), true);
+});
+
+test('presented Smart Board modes enforce host, viewer, and granted collaborator access', () => {
+  assert.equal(canEditPresentedBoard('teacher_only', 'host', false), true);
+  assert.equal(canEditPresentedBoard('teacher_only', 'teacher', false), false);
+  assert.equal(canEditPresentedBoard('teacher_only', 'student', true), false);
+  assert.equal(canEditPresentedBoard('view_only', 'host', false), false);
+  assert.equal(canEditPresentedBoard('collaborative', 'teacher', false), true);
+  assert.equal(canEditPresentedBoard('collaborative', 'student', true), true);
+  assert.equal(canEditPresentedBoard('collaborative', 'student', false), false);
 });
 
 test('room membership and invite-code validation reject inactive users and malformed codes', () => {

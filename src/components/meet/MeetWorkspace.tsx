@@ -9,7 +9,7 @@ import { supabase } from '../../services/supabase';
 import { whiteboardService, type WhiteboardPresence, type WhiteboardRecord } from '../../services/whiteboards';
 import { smartBoardLocal, type LocalCloudDraft, type LocalSmartBoard } from '../../services/smartBoardLocal';
 
-type Props = { profile: UserProfile; theme: 'dark' | 'light'; onSignIn: () => void };
+type Props = { profile: UserProfile; theme: 'dark' | 'light'; onSignIn: () => void; classroomBoardId?: string; classroomShareToken?: string; classroomCanEdit?: boolean };
 type SaveState = 'saved' | 'saving' | 'unsaved' | 'error';
 type NetworkState = 'connecting' | 'connected' | 'reconnecting' | 'disconnected' | 'error';
 type BoardInsertDialog = { kind: 'equation' | 'code' | 'table' | 'rename'; title?: string };
@@ -59,7 +59,7 @@ function readableEquation(latex: string): string {
   return result.replace(/[{}]/g, '').replace(/\\,/g, ' ').trim();
 }
 
-export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn }) => {
+export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn, classroomBoardId, classroomShareToken, classroomCanEdit }) => {
   const [boards, setBoards] = useState<WhiteboardRecord[]>([]);
   const [localBoards, setLocalBoards] = useState<LocalSmartBoard[]>([]);
   const [localSelected, setLocalSelected] = useState<LocalSmartBoard | null>(null);
@@ -181,10 +181,11 @@ export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn }) => 
     if (localSelected?.id === board.id) closeBoard();
   };
 
-  const openBoard = useCallback(async (board: WhiteboardRecord, shareToken?: string) => {
+  const openBoard = useCallback(async (board: WhiteboardRecord, shareToken?: string, classroomEdit?: boolean) => {
     if (shareToken) await whiteboardService.acceptShare(shareToken);
     const fullBoard = await whiteboardService.getBoard(board.id);
     const access = await whiteboardService.getAccess(fullBoard.id, profile.id);
+    if (typeof classroomEdit === 'boolean') access.canEdit = classroomEdit;
     const [cloudElements, cachedDraft] = await Promise.all([
       whiteboardService.loadElements(fullBoard.id), smartBoardLocal.getCloudDraft(fullBoard.id)
     ]);
@@ -259,6 +260,17 @@ export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn }) => 
     });
     channelRef.current = handle;
   }, [profile.id, profile.displayName, profile.avatarUrl]);
+
+  useEffect(() => {
+    if (!isSignedIn || !classroomBoardId) return;
+    let cancelled = false;
+    void (async () => {
+      if (classroomShareToken) await whiteboardService.acceptShare(classroomShareToken);
+      const board = await whiteboardService.getBoard(classroomBoardId);
+      if (!cancelled) await openBoard(board, classroomShareToken, classroomCanEdit);
+    })().catch((cause) => { if (!cancelled) setError(cause instanceof Error ? cause.message : 'Could not open the classroom Smart Board.'); });
+    return () => { cancelled = true; };
+  }, [isSignedIn, classroomBoardId, classroomShareToken, classroomCanEdit, openBoard]);
 
   useEffect(() => {
     if (!isSignedIn) return;

@@ -309,6 +309,23 @@ router.patch('/:id/presentation', async (req: AuthenticatedRequest, res: Respons
   } catch (error: any) { return res.status(500).json({ error: error?.message || 'Could not update presentation state.' }); }
 });
 
+router.patch('/:id/board-permissions', async (req: AuthenticatedRequest, res: Response) => {
+  const db = ready(res); if (!db) return;
+  const mode = req.body?.boardPermissionMode;
+  if (!['teacher_only', 'view_only', 'collaborative'].includes(mode)) return res.status(400).json({ error: 'Choose a valid board access mode.' });
+  try {
+    const roomId = String(req.params.id); const userId = req.classroomUser!.id;
+    const member = await getMembership(db, roomId, userId);
+    if (!canEndClassroom(member, userId)) return res.status(403).json({ error: 'Only the classroom host can change Smart Board permissions.' });
+    const { data: current, error: readError } = await db.from('nexora_classroom_presentations').select('mode').eq('classroom_id', roomId).maybeSingle();
+    if (readError) throw new Error(readError.message);
+    if (current?.mode !== 'smartboard') return res.status(409).json({ error: 'Start presenting the Smart Board before changing its access mode.' });
+    const { error } = await db.from('nexora_classroom_presentations').update({ board_permission_mode: mode, updated_at: new Date().toISOString() }).eq('classroom_id', roomId);
+    if (error) throw new Error(error.message);
+    return res.json({ boardPermissionMode: mode });
+  } catch (error: any) { return res.status(500).json({ error: error?.message || 'Could not update Smart Board permissions.' }); }
+});
+
 router.patch('/:id/code', async (req: AuthenticatedRequest, res: Response) => {
   const db = ready(res); if (!db) return;
   const { language, source, stdin, stdout, stderr, status, diagnostics } = req.body || {};

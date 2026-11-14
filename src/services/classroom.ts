@@ -13,13 +13,19 @@ export interface ClassroomMember { user_id: string; role: 'host' | 'teacher' | '
 export interface ClassroomMessage { id: string; user_id: string; display_name: string; content: string; created_at: string }
 export interface ScreenAnnotation { id: string; tool: 'pen' | 'highlighter' | 'eraser' | 'arrow' | 'rectangle' | 'text' | 'laser'; color: string; points: Array<{ x: number; y: number }>; text?: string }
 export type ClassroomPresentationMode = 'meeting' | 'smartboard' | 'code' | 'screen';
+export type ClassroomBoardPermissionMode = 'teacher_only' | 'view_only' | 'collaborative';
+export function canEditPresentedBoard(mode: ClassroomBoardPermissionMode, role: ClassroomMember['role'], granted: boolean): boolean {
+  if (mode === 'view_only') return false;
+  if (mode === 'teacher_only') return role === 'host';
+  return role === 'host' || role === 'teacher' || granted;
+}
 export interface ClassroomCodeState { language: 'c' | 'cpp' | 'python'; source: string; stdin: string; stdout: string; stderr: string; status: string; diagnostics: string }
 export const DEFAULT_CLASSROOM_CODE: ClassroomCodeState = { language: 'python', source: 'print("Hello, classroom!")\n', stdin: '', stdout: '', stderr: '', status: 'READY', diagnostics: '' };
 export interface ClassroomDetails {
   classroom: ClassroomRecord;
   membership: ClassroomMember;
   members: ClassroomMember[];
-  presentation: { classroom_id: string; presenter_id: string | null; mode: ClassroomPresentationMode; board_id: string | null; share_token: string | null; scene_id: string | null; version: number; annotation_state: ScreenAnnotation[]; annotation_version: number; code_state: ClassroomCodeState; code_version: number } | null;
+  presentation: { classroom_id: string; presenter_id: string | null; mode: ClassroomPresentationMode; board_id: string | null; share_token: string | null; board_permission_mode: ClassroomBoardPermissionMode; scene_id: string | null; version: number; annotation_state: ScreenAnnotation[]; annotation_version: number; code_state: ClassroomCodeState; code_version: number } | null;
   chat: ClassroomMessage[];
 }
 
@@ -50,6 +56,9 @@ export const classroomService = {
   end(id: string) { return request<{ ended: boolean }>(`/${encodeURIComponent(id)}/end`, { method: 'POST' }); },
   present(id: string, mode: ClassroomPresentationMode, boardId?: string | null, shareToken?: string | null) {
     return request<{ presentation: ClassroomDetails['presentation'] }>(`/${encodeURIComponent(id)}/presentation`, { method: 'PATCH', body: JSON.stringify({ mode, boardId, shareToken }) });
+  },
+  setBoardPermissionMode(id: string, boardPermissionMode: ClassroomBoardPermissionMode) {
+    return request<{ boardPermissionMode: ClassroomBoardPermissionMode }>(`/${encodeURIComponent(id)}/board-permissions`, { method: 'PATCH', body: JSON.stringify({ boardPermissionMode }) });
   },
   saveCode(id: string, state: ClassroomCodeState, expectedVersion: number) {
     return request<{ code: ClassroomCodeState; version: number }>(`/${encodeURIComponent(id)}/code`, { method: 'PATCH', body: JSON.stringify({ ...state, expectedVersion }) });

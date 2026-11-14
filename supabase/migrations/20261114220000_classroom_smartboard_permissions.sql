@@ -20,7 +20,7 @@ as $$
         and case p.board_permission_mode
           when 'view_only' then false
           when 'collaborative' then m.role in ('host', 'teacher') or m.can_edit_board
-          else m.role = 'host' and c.owner_id = auth.uid()
+          else m.role in ('host', 'teacher')
         end
     )
     else exists (

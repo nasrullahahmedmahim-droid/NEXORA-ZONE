@@ -16,7 +16,7 @@ export type ClassroomPresentationMode = 'meeting' | 'smartboard' | 'code' | 'scr
 export type ClassroomBoardPermissionMode = 'teacher_only' | 'view_only' | 'collaborative';
 export function canEditPresentedBoard(mode: ClassroomBoardPermissionMode, role: ClassroomMember['role'], granted: boolean): boolean {
   if (mode === 'view_only') return false;
-  if (mode === 'teacher_only') return role === 'host';
+  if (mode === 'teacher_only') return role === 'host' || role === 'teacher';
   return role === 'host' || role === 'teacher' || granted;
 }
 export interface ClassroomCodeState { language: 'c' | 'cpp' | 'python'; source: string; stdin: string; stdout: string; stderr: string; status: string; diagnostics: string }

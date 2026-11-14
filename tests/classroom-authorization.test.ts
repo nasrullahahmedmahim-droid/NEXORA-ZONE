@@ -31,7 +31,7 @@ test('screen and board publishing use membership grants rather than frontend rol
 
 test('presented Smart Board modes enforce host, viewer, and granted collaborator access', () => {
   assert.equal(canEditPresentedBoard('teacher_only', 'host', false), true);
-  assert.equal(canEditPresentedBoard('teacher_only', 'teacher', false), false);
+  assert.equal(canEditPresentedBoard('teacher_only', 'teacher', false), true);
   assert.equal(canEditPresentedBoard('teacher_only', 'student', true), false);
   assert.equal(canEditPresentedBoard('view_only', 'host', false), false);
   assert.equal(canEditPresentedBoard('collaborative', 'teacher', false), true);

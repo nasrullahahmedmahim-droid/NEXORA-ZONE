@@ -138,14 +138,14 @@ export const McqPractice: React.FC = () => {
       const t = q.topic || selectedSubject;
       learningIntelligence.recordEvent({
         studentId: storageService.getProfile().id,
-        eventType: 'question_attempted', module: 'mcq', relatedResourceId: q.id,
+        eventType: 'question_attempted', module: 'exam', topicId: t, relatedResourceId: q.id,
         metadata: { difficulty: q.difficulty, answered: selectedAnswers[idx] !== undefined }
       });
       learningIntelligence.recordEvent({
         studentId: storageService.getProfile().id,
         eventType: isCorrect ? 'question_correct' : 'question_incorrect',
-        module: 'mcq', relatedResourceId: q.id,
-        metadata: { difficulty: q.difficulty, topicLabel: t }
+        module: 'exam', topicId: t, relatedResourceId: q.id,
+        metadata: { difficulty: q.difficulty, topicLabel: t, verifiedResult: true }
       });
       if (isCorrect) {
         correctCount++;

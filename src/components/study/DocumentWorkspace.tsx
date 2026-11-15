@@ -5,6 +5,7 @@ import { apiService } from '../../services/api';
 import { documentService } from '../../services/documents';
 import { MathText } from './MathText';
 import { learningIntelligence } from '../../services/learningIntelligence';
+import { NaliRecommendation } from '../../services/nali';
 import { getStudyAiContext } from '../../services/studyAiContext';
 import { MaterialSavePanel } from './MaterialSavePanel';
 import { StudyNoteRenderer } from './StudyNoteRenderer';
@@ -66,6 +67,7 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
 
   // Search filter
   const [searchFilter, setSearchFilter] = useState<string>('');
+  const [naliRecommendations, setNaliRecommendations] = useState<NaliRecommendation[]>(() => learningIntelligence.getRecommendations().slice(0, 3));
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const selectedDoc = documents.find((d) => d.id === selectedDocId) || documents[0];
@@ -140,7 +142,14 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
         timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
       };
 
-      if (selectedDoc) learningIntelligence.recordEvent({ studentId: storageService.getProfile().id, eventType: 'document_studied', module: 'documents', relatedResourceId: selectedDoc.id, metadata: { queryLength: query.length, page: pageNum || 0 } });
+      if (selectedDoc) {
+        const event = learningIntelligence.recordEvent({ studentId: storageService.getProfile().id, eventType: 'document_studied', module: 'rag', relatedResourceId: selectedDoc.id, metadata: { queryLength: query.length, page: pageNum || 0, retrievalOnly: true } });
+        // Document retrieval is an episodic study record, not a mastery result.
+        void learningIntelligence.saveMemory({ studentId: storageService.getProfile().id, memoryType: 'episodic',
+          content: `Studied ${selectedDoc.name}${pageNum ? ` around page ${pageNum}` : ''}; document retrieval only, no mastery result.`,
+          sourceEventId: event.id, confidence: 1 });
+        setNaliRecommendations(learningIntelligence.getRecommendations().slice(0, 3));
+      }
 
       setRagAnswers((prev) => [newAnswer, ...prev]);
       setRagQuery('');
@@ -444,6 +453,25 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
                 Compare Algorithms
               </button>
             </div>
+
+            {naliRecommendations.length > 0 && (
+              <section aria-label="NALI study recommendations" className="rounded-xl border border-violet-500/25 bg-violet-500/5 p-3 space-y-2">
+                <div className="flex items-center gap-2 text-[11px] font-bold text-violet-200">
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>Next steps from your verified practice</span>
+                </div>
+                {naliRecommendations.map((item) => (
+                  <button key={item.conceptId} type="button" onClick={() => {
+                    const prompt = `Find relevant passages in ${selectedDoc?.name || 'my course documents'} about ${item.conceptId} and explain them with citations.`;
+                    setRagQuery(prompt);
+                    if (selectedDoc) void handleRagQuery(undefined, prompt);
+                  }} className="w-full text-left rounded-lg bg-slate-950/70 hover:bg-slate-950 px-3 py-2 text-[11px] text-slate-200 transition-colors">
+                    <span className="font-semibold text-violet-200">{item.conceptId}</span>
+                    <span className="block text-slate-400 mt-0.5">{item.reason}</span>
+                  </button>
+                ))}
+              </section>
+            )}
           </div>
 
           {/* Processing Indicator */}

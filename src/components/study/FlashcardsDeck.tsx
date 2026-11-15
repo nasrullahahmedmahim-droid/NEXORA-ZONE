@@ -8,6 +8,7 @@ import { MathText } from './MathText';
 import { learningIntelligence } from '../../services/learningIntelligence';
 import { getStudyAiContext } from '../../services/studyAiContext';
 import { MaterialSavePanel } from './MaterialSavePanel';
+import { scheduleSm2 } from '../../services/nali';
 import {
   Layers,
   RotateCw,
@@ -76,54 +77,29 @@ export const FlashcardsDeck: React.FC = () => {
     // quality: 1 = Again/Hard, 3 = Good, 5 = Easy
     if (!currentCard) return;
 
-    let { repetitions = 0, intervalDays = 1, easinessFactor = 2.5 } = currentCard;
-
-    // Calculate new Easiness Factor: EF' = EF + (0.1 - (5 - q) * (0.08 + (5 - q) * 0.02))
-    const q = qualityScore;
-    easinessFactor = easinessFactor + (0.1 - (5 - q) * (0.08 + (5 - q) * 0.02));
-    if (easinessFactor < 1.3) easinessFactor = 1.3;
-
-    let nextStatus: 'new' | 'learning' | 'mastered' = 'learning';
-
-    if (qualityScore < 3) {
-      // Again: restart repetitions
-      repetitions = 0;
-      intervalDays = 1;
-      nextStatus = 'learning';
-    } else {
-      // Passed
-      if (repetitions === 0) {
-        intervalDays = 1;
-      } else if (repetitions === 1) {
-        intervalDays = 6;
-      } else {
-        intervalDays = Math.round(intervalDays * easinessFactor);
-      }
-      repetitions += 1;
-      if (repetitions >= 4 || qualityScore === 5) {
-        nextStatus = 'mastered';
-      }
-    }
-
-    const nextDate = new Date();
-    nextDate.setDate(nextDate.getDate() + intervalDays);
+    const { repetitions = 0, intervalDays = 1, easinessFactor = 2.5 } = currentCard;
+    const schedule = scheduleSm2(qualityScore, repetitions, easinessFactor, intervalDays);
+    const { repetitions: nextRepetitions, intervalDays: nextInterval, ease: nextEase } = schedule;
+    const nextStatus: 'new' | 'learning' | 'mastered' = qualityScore < 3 ? 'learning' : nextRepetitions >= 4 ? 'mastered' : 'learning';
 
     const updated = cards.map((c) => {
       if (c.id !== currentCard.id) return c;
       return {
         ...c,
-        repetitions,
-        intervalDays,
-        easinessFactor,
+        repetitions: nextRepetitions,
+        intervalDays: nextInterval,
+        easinessFactor: nextEase,
         status: nextStatus,
         lastReviewed: new Date().toISOString(),
-        nextReviewDate: nextDate.toISOString()
+        nextReviewDate: schedule.nextReviewAt
       };
     });
 
     setCards(updated);
     storageService.saveFlashcards(updated);
-    learningIntelligence.recordEvent({ studentId: storageService.getProfile().id, eventType: 'flashcard_reviewed', module: 'flashcards', relatedResourceId: currentCard.id, metadata: { quality: qualityScore, topic: currentCard.topic } });
+    const reviewEvidenceId = `${currentCard.id}:${Date.now()}`;
+    learningIntelligence.recordEvent({ studentId: storageService.getProfile().id, eventType: 'flashcard_reviewed', module: 'flashcards', topicId: currentCard.topic || undefined, relatedResourceId: reviewEvidenceId, metadata: { quality: qualityScore, topic: currentCard.topic, correct: qualityScore >= 3, difficulty: currentCard.difficulty === 'hard' ? .8 : currentCard.difficulty === 'easy' ? .2 : .5, verifiedResult: true } });
+    if (currentCard.topic) learningIntelligence.updateMastery(currentCard.topic, qualityScore >= 3, undefined, undefined, reviewEvidenceId);
 
     // Update profile mastered count
     const profile = storageService.getProfile();

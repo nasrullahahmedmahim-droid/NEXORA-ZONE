@@ -14,7 +14,8 @@
     "prebuild": "node scripts/copy-coding-runtimes.mjs",
     "verify:coding-runtime": "node scripts/verify-coding-runtimes.mjs",
     "test:classroom": "tsx --test tests/classroom-authorization.test.ts",
-    "test:document-intelligence": "tsx --test tests/document-intelligence.test.ts"
+    "test:document-intelligence": "tsx --test tests/document-intelligence.test.ts",
+    "test:nali": "tsx --test tests/nali.test.ts"
   },
   "dependencies": {
     "@excalidraw/excalidraw": "0.18.1",

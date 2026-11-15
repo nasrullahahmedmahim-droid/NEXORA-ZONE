@@ -1,5 +1,7 @@
 import { StudySession } from '../types';
 import { supabase } from './supabase';
+import { updateBkt, recommendNext, ConceptState, ConceptLink, NaliRecommendation } from './nali';
+import { storageService } from './storage';
 
 export type LearningEventType =
   | 'topic_started' | 'topic_completed' | 'topic_self_reported' | 'course_self_reported_complete' | 'document_opened' | 'document_studied'
@@ -56,6 +58,10 @@ const MASTERY_KEY = 'nexora_topic_mastery';
 const ENGAGEMENT_KEY = 'nexora_website_engagement';
 const STUDY_RECORDS_KEY = 'nexora_intentional_study_sessions';
 const MASTERY_MIN_EVIDENCE = 5;
+function scopedKey(key: string): string {
+  try { const id = storageService.getProfile().id; return `${key}:${id || 'guest'}`; }
+  catch { return `${key}:guest`; }
+}
 
 const safeRead = <T,>(key: string, fallback: T): T => {
   try {
@@ -101,7 +107,7 @@ function classify(probability: number, evidence: number): TopicMasteryState['cla
 }
 
 export const learningIntelligence = {
-  getEvents(): LearningEvent[] { return safeRead<LearningEvent[]>(EVENTS_KEY, []); },
+  getEvents(): LearningEvent[] { return safeRead<LearningEvent[]>(scopedKey(EVENTS_KEY), []); },
 
   recordEvent(event: Omit<LearningEvent, 'id' | 'timestamp'> & { timestamp?: string }): LearningEvent {
     const normalized: LearningEvent = {
@@ -112,7 +118,7 @@ export const learningIntelligence = {
     };
     const events = this.getEvents();
     events.push(normalized);
-    localStorage.setItem(EVENTS_KEY, JSON.stringify(events.slice(-5000)));
+    localStorage.setItem(scopedKey(EVENTS_KEY), JSON.stringify(events.slice(-5000)));
     window.dispatchEvent(new Event('nexora:learning-event'));
     void currentOwner(normalized.studentId).then((ownerId) => {
       if (!ownerId || !supabase) return;
@@ -129,7 +135,7 @@ export const learningIntelligence = {
     return normalized;
   },
 
-  getMastery(): TopicMasteryState[] { return safeRead<TopicMasteryState[]>(MASTERY_KEY, []); },
+  getMastery(): TopicMasteryState[] { return safeRead<TopicMasteryState[]>(scopedKey(MASTERY_KEY), []); },
 
   updateMastery(topicId: string, correct: boolean, courseId?: string | number, parameters = { pInitial: 0.2, pLearn: 0.15, pGuess: 0.2, pSlip: 0.1 }, questionId?: string): TopicMasteryState {
     const valid = Object.values(parameters).every((value) => Number.isFinite(value) && value >= 0 && value <= 1);
@@ -138,27 +144,25 @@ export const learningIntelligence = {
     const index = states.findIndex((state) => state.topicId === topicId);
     const previous = index >= 0 ? states[index] : undefined;
     const previousProbability = previous?.probability ?? parameters.pInitial;
-    const daysSinceEvidence = previous?.lastEvidenceAt ? Math.max(0, (Date.now() - Date.parse(previous.lastEvidenceAt)) / 86_400_000) : 0;
-    const prior = parameters.pInitial + (previousProbability - parameters.pInitial) * Math.pow(0.5, daysSinceEvidence / 30);
-    const numerator = correct ? prior * (1 - parameters.pSlip) : prior * parameters.pSlip;
-    const denominator = correct
-      ? numerator + (1 - prior) * parameters.pGuess
-      : numerator + (1 - prior) * (1 - parameters.pGuess);
-    const posterior = denominator > 0 ? numerator / denominator : prior;
-    const learnedProbability = posterior + (1 - posterior) * parameters.pLearn;
-    const repeatedQuestion = Boolean(questionId && previous?.attemptedQuestionIds.includes(questionId));
-    const probability = prior + (learnedProbability - prior) * (repeatedQuestion ? 0.25 : 1);
-    const evidenceCount = (previous?.evidenceCount || 0) + 1;
     const attemptedQuestionIds = Array.from(new Set([...(previous?.attemptedQuestionIds || []), ...(questionId ? [questionId] : [])])).slice(-200);
     const uniqueQuestionCount = attemptedQuestionIds.length;
+    const ownerId = storageService.getProfile().id || 'guest';
+    const bkt = updateBkt(previous ? { userId: ownerId, conceptId: topicId, courseId: previous.courseId ? String(previous.courseId) : undefined,
+      mastery: previousProbability, confidence: previous.confidence, evidenceCount: previous.evidenceCount, uniqueEvidenceCount: previous.uniqueQuestionCount,
+      correctCount: 0, incorrectCount: 0, lastEvaluatedAt: previous.lastEvidenceAt, parameters: { ...parameters, pForget: 0.01 }, version: 1,
+      evidenceIds: previous.attemptedQuestionIds } : undefined,
+      { userId: ownerId, conceptId: topicId, courseId: courseId ? String(courseId) : undefined, correct,
+        evidenceId: questionId || `attempt-${Date.now()}-${Math.random()}` });
+    const probability = bkt.mastery;
+    const evidenceCount = (previous?.evidenceCount || 0) + 1;
     const next: TopicMasteryState = {
       topicId, courseId: courseId ?? previous?.courseId, probability,
       evidenceCount, uniqueQuestionCount, attemptedQuestionIds,
-      confidence: 1 - Math.exp(-uniqueQuestionCount / 8),
+      confidence: 1 - Math.exp(-uniqueQuestionCount / 5),
       classification: classify(probability, uniqueQuestionCount), lastEvidenceAt: new Date().toISOString()
     };
     if (index >= 0) states[index] = next; else states.push(next);
-    localStorage.setItem(MASTERY_KEY, JSON.stringify(states));
+    localStorage.setItem(scopedKey(MASTERY_KEY), JSON.stringify(states));
     void currentSignedInOwner().then((ownerId) => {
       if (!ownerId || !supabase) return;
       return supabase.from('student_topic_mastery_states').upsert({
@@ -169,6 +173,30 @@ export const learningIntelligence = {
       });
     }).then((result) => { if (result?.error) console.warn('[NEXORA] Mastery cloud sync deferred:', result.error.message); });
     return next;
+  },
+
+  getRecommendations(): NaliRecommendation[] {
+    const profileId = storageService.getProfile().id || 'guest';
+    const states: ConceptState[] = this.getMastery().map(s => ({ userId: profileId, conceptId: s.topicId,
+      courseId: s.courseId ? String(s.courseId) : undefined, mastery: s.probability, confidence: s.confidence,
+      evidenceCount: s.evidenceCount, uniqueEvidenceCount: s.uniqueQuestionCount, correctCount: 0, incorrectCount: 0,
+      lastEvaluatedAt: s.lastEvidenceAt, parameters: { pInitial: .2, pLearn: .15, pForget: .01, pSlip: .1, pGuess: .2 }, version: 1 }));
+    return recommendNext(states);
+  },
+
+  async saveMemory(input: { studentId: string; memoryType: 'episodic' | 'semantic' | 'procedural'; content: string; sourceEventId: string; confidence: number }): Promise<boolean> {
+    const ownerId = await currentOwner(input.studentId);
+    if (!ownerId || !supabase || !input.content.trim() || input.content.length > 1200) return false;
+    const { error } = await supabase.from('student_memory').upsert({ user_id: ownerId, memory_type: input.memoryType,
+      content: input.content.trim(), source_event_id: input.sourceEventId, confidence: clamp01(input.confidence), updated_at: new Date().toISOString() }, { onConflict: 'user_id,source_event_id' });
+    if (error) { console.warn('[NEXORA] Memory persistence deferred:', error.message); return false; }
+    return true;
+  },
+
+  async getPersistentMemories(limit = 12): Promise<Array<{ memory_type: string; content: string; confidence: number }>> {
+    const ownerId = await currentSignedInOwner(); if (!ownerId || !supabase) return [];
+    const { data, error } = await supabase.from('student_memory').select('memory_type,content,confidence').eq('user_id', ownerId).order('updated_at', { ascending: false }).limit(Math.max(1, Math.min(30, limit)));
+    if (error) { console.warn('[NEXORA] Memory retrieval deferred:', error.message); return []; } return data || [];
   },
 
   priorityScore(signals: RecommendationSignals): number {

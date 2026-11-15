@@ -7,6 +7,12 @@ export interface ExtractedDocumentPage {
   citationLabel?: string;
   tables?: string[];
   hasImages?: boolean;
+  paragraphs?: string[];
+  bullets?: string[];
+  headingLevel?: number;
+  extractionConfidence?: number;
+  extractionStatus?: 'complete' | 'partial' | 'failed';
+  normalizedText?: string;
 }
 
 export interface ExtractedSlide extends ExtractedDocumentPage {
@@ -22,6 +28,54 @@ function decodeXml(value: string): string {
     return ({ amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" } as Record<string,string>)[code.toLowerCase()] || entity;
   });
 }
+const normalizeText = (value:string) => value.normalize('NFKC').replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g,' ').replace(/[\t ]+/g,' ').replace(/ *\n */g,'\n').trim();
+
+function wordParagraphText(xml: string): string {
+  return Array.from(xml.matchAll(/<w:t(?:\s[^>]*)?>([\s\S]*?)<\/w:t>|<w:tab\s*\/>|<w:br(?:\s[^>]*)?\/>/gi), match =>
+    match[1] !== undefined ? decodeXml(match[1]) : match[0].startsWith('<w:tab') ? '\t' : '\n').join('').trim();
+}
+
+/** Extract ordered DOCX headings, paragraphs, bullets and table rows. Labels are sections, not invented print-page numbers. */
+export async function extractDocxSections(input: Uint8Array): Promise<ExtractedDocumentPage[]> {
+  let zip: JSZip;
+  try { zip = await JSZip.loadAsync(input); } catch { throw new Error('This Word file is damaged or is not a valid DOCX archive.'); }
+  const bodyFile = zip.files['word/document.xml'];
+  if (!bodyFile) throw new Error('This Word file is missing its main document content.');
+  const xml = await bodyFile.async('string');
+  const blocks: Array<{ kind:'paragraph'|'table'; xml:string }> = [];
+  const body = xml.match(/<w:body(?:\s[^>]*)?>([\s\S]*?)<\/w:body>/i)?.[1] || xml;
+  const blockPattern = /<w:p(?:\s[^>]*)?>[\s\S]*?<\/w:p>|<w:tbl(?:\s[^>]*)?>[\s\S]*?<\/w:tbl>/gi;
+  for (const match of body.matchAll(blockPattern)) blocks.push({ kind: match[0].startsWith('<w:tbl') ? 'table' : 'paragraph', xml: match[0] });
+  const sections: ExtractedDocumentPage[] = [];
+  let paragraphs: string[] = [], bullets: string[] = [], tables: string[] = [], heading: string | undefined, headingLevel: number | undefined, hasImages = false;
+  const flush = () => {
+    if (!paragraphs.length && !tables.length && !heading) return;
+    const pageNumber = sections.length + 1;
+    const text = [heading, ...paragraphs, ...tables.map((table,index)=>`Table ${index+1}:\n${table}`)].filter(Boolean).join('\n\n');
+    sections.push({ pageNumber, citationLabel:`Section ${pageNumber}`, title:heading, headingLevel, text, normalizedText:normalizeText(text), paragraphs:[...paragraphs], bullets:[...bullets], tables:[...tables],
+      extractionConfidence:.94, extractionStatus:hasImages?'partial':'complete', hasImages });
+    paragraphs=[]; bullets=[]; tables=[]; heading=undefined; headingLevel=undefined; hasImages=false;
+  };
+  for (const block of blocks) {
+    if (block.kind === 'table') {
+      if(/<w:(?:drawing|pict)\b/i.test(block.xml)) hasImages=true;
+      const rows=Array.from(block.xml.matchAll(/<w:tr(?:\s[^>]*)?>([\s\S]*?)<\/w:tr>/gi), row=>Array.from(row[1].matchAll(/<w:tc(?:\s[^>]*)?>([\s\S]*?)<\/w:tc>/gi), cell=>Array.from(cell[1].matchAll(/<w:p(?:\s[^>]*)?>[\s\S]*?<\/w:p>/gi),p=>wordParagraphText(p[0])).filter(Boolean).join(' / ')).join(' | ')).filter(row=>row.replace(/[|\s]/g,''));
+      if(rows.length) tables.push(rows.join('\n'));
+      continue;
+    }
+    if(/<w:(?:drawing|pict)\b/i.test(block.xml)) hasImages=true;
+    const text=wordParagraphText(block.xml); if(!text) continue;
+    const style=block.xml.match(/<w:pStyle\b[^>]*w:val="([^"]+)"/i)?.[1] || '';
+    const level=style.match(/Heading\s*(\d+)/i)?.[1] || style.match(/heading(\d+)/i)?.[1];
+    const hasList=/<w:numPr\b/i.test(block.xml);
+    if(level && Number(level)<=3){ flush(); heading=text; headingLevel=Number(level); }
+    else { paragraphs.push(hasList?`• ${text}`:text); if(hasList) bullets.push(text); }
+  }
+  flush();
+  if(!sections.length) throw new Error('No readable paragraphs or tables were found in this Word document.');
+  // Detected drawings are flagged; this text extractor does not claim to interpret them.
+  return sections;
+}
 
 function attr(xml: string, name: string): string | undefined {
   const match = xml.match(new RegExp('(?:^|\\s)' + name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '="([^"]*)"'));
@@ -29,9 +83,16 @@ function attr(xml: string, name: string): string | undefined {
 }
 
 function paragraphText(xml: string): string[] {
-  return Array.from(xml.matchAll(/<a:p(?:\s[^>]*)?>([\s\S]*?)<\/a:p>/gi), ([, paragraph]) =>
-    Array.from(paragraph.matchAll(/<a:t(?:\s[^>]*)?>([\s\S]*?)<\/a:t>/gi), ([, text]) => decodeXml(text)).join('').trim()
-  ).filter(Boolean);
+  return Array.from(xml.matchAll(/<a:p(?:\s[^>]*)?>([\s\S]*?)<\/a:p>/gi), ([, paragraph]) => {
+    const content=Array.from(paragraph.matchAll(/<a:t(?:\s[^>]*)?>([\s\S]*?)<\/a:t>/gi), ([, text]) => decodeXml(text)).join('').trim();
+    const properties=paragraph.match(/<a:pPr(?:\s[^>]*)?>([\s\S]*?)<\/a:pPr>/i)?.[1] || '';
+    const bullet=properties.match(/<a:buChar\b([^>]*)\/?\s*>/i);
+    const automatic=/<a:buAutoNum\b/i.test(properties);
+    if(!content)return '';
+    if(bullet)return `${attr(bullet[1],'char')||'•'} ${content}`;
+    if(automatic)return `1. ${content}`;
+    return content;
+  }).filter(Boolean);
 }
 
 function tableRows(xml: string): string[] {
@@ -124,8 +185,8 @@ export async function extractPptxSlides(input: Uint8Array, options: { maxImageBy
       }
     }
     const content = [paragraphs.join('\n'), ...tables.map((table, index) => `Table ${index + 1}:\n${table}`), notes].filter(Boolean);
-    output.push({ pageNumber: number, citationLabel: `Slide ${number}`, title, tables, hasImages: imageIds.length > 0,
-      text: content.join('\n\n') || (imageIds.length ? '[No selectable text found; this slide contains embedded visual material.]' : '[No selectable text found on this slide.]'), images });
+    const text=content.join('\n\n') || (imageIds.length ? '[No selectable text found; this slide contains embedded visual material.]' : '[No selectable text found on this slide.]');
+    output.push({ pageNumber: number, citationLabel: `Slide ${number}`, title, tables, hasImages: imageIds.length > 0, text, normalizedText:normalizeText(text), images });
   }
   return output;
 }
@@ -174,8 +235,8 @@ export async function extractXlsxSheets(input: Uint8Array): Promise<ExtractedDoc
       }
       if (cells.length) rows.push(`Row ${rowNumber}: ${cells.join(' | ')}`);
     }
-    sheets.push({ pageNumber: sheets.length + 1, citationLabel: `Sheet ${sheetName}`, title: sheetName,
-      text: rows.join('\n') || '[No non-empty cells found on this sheet.]' });
+    const text=rows.join('\n') || '[No non-empty cells found on this sheet.]';
+    sheets.push({ pageNumber: sheets.length + 1, citationLabel: `Sheet ${sheetName}`, title: sheetName, text, normalizedText:normalizeText(text) });
   }
   if (!sheets.length) throw new Error('This spreadsheet has no readable worksheets.');
   return sheets;
@@ -187,6 +248,6 @@ export async function extractPdfPages(input: Uint8Array): Promise<ExtractedDocum
   const parser = new mod.PDFParse({ data: input });
   try {
     const result = await parser.getText();
-    return (result.pages || []).map((page: { num: number; text: string }) => ({ pageNumber: page.num, citationLabel: `Page ${page.num}`, text: page.text || '[No selectable text found on this page.]' }));
+    return (result.pages || []).map((page: { num: number; text: string }) => { const text=page.text || '[No selectable text found on this page.]'; return { pageNumber: page.num, citationLabel: `Page ${page.num}`, text, normalizedText:normalizeText(text) }; });
   } finally { await parser.destroy?.(); }
 }

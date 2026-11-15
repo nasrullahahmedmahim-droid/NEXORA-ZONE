@@ -1,4 +1,4 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import { DocumentItem, DocumentPage } from '../../types';
 import { storageService } from '../../services/storage';
 import { apiService } from '../../services/api';
@@ -6,6 +6,7 @@ import { documentService } from '../../services/documents';
 import { MathText } from './MathText';
 import { learningIntelligence } from '../../services/learningIntelligence';
 import { NaliRecommendation } from '../../services/nali';
+import { buildDocumentOutline, continueDocumentWalkthrough, DocumentWalkthrough, ExplanationDepth, isCompleteDocumentRequest, readDocumentWalkthrough } from '../../services/documentWalkthrough';
 import { getStudyAiContext } from '../../services/studyAiContext';
 import { MaterialSavePanel } from './MaterialSavePanel';
 import { StudyNoteRenderer } from './StudyNoteRenderer';
@@ -54,6 +55,8 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
   // RAG Query states
   const [ragQuery, setRagQuery] = useState<string>('');
   const [targetPageInput, setTargetPageInput] = useState<string>('');
+  const [explanationDepth, setExplanationDepth] = useState<ExplanationDepth>('normal');
+  const [walkthrough, setWalkthrough] = useState<DocumentWalkthrough>();
   const [ragAnswers, setRagAnswers] = useState<
     Array<{
       id: string;
@@ -71,9 +74,14 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const selectedDoc = documents.find((d) => d.id === selectedDocId) || documents[0];
+  const ownerId = storageService.getProfile().id;
+  useEffect(() => {
+    setWalkthrough(selectedDoc ? readDocumentWalkthrough(window.localStorage, ownerId, selectedDoc.id) : undefined);
+  }, [selectedDoc?.id, ownerId]);
   const activePage: DocumentPage | undefined = selectedDoc?.pages?.find(
     (p) => p.pageNumber === activePageNum
   ) || selectedDoc?.pages?.[0];
+  const documentOutline = selectedDoc ? buildDocumentOutline(selectedDoc) : [];
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files || []);
@@ -120,6 +128,31 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
 
     try {
       const pageNum = targetPageInput ? parseInt(targetPageInput, 10) : undefined;
+      const wantsWalkthrough = explanationDepth === 'complete' || isCompleteDocumentRequest(query);
+      if (wantsWalkthrough && selectedDoc) {
+        const record = await continueDocumentWalkthrough({
+          storage: window.localStorage, doc: selectedDoc, ownerId,
+          depth: explanationDepth === 'complete' ? 'deep' : explanationDepth,
+          onProgress: setProcessStatus,
+          explainPage: async (page, position, total) => {
+            const result = await apiService.queryDocumentRag({
+              query: `${query || 'Teach this material'}\n\nExplain this page in detail as part ${position} of ${total} in the complete document. Identify the page topic, explain each important point and term, clarify formulas/tables/visual descriptions present in the text, give a labeled example where useful, and connect only to relationships supported by this page. Preserve uncertainty and cite the exact source location.`,
+              docId: selectedDoc.id, studentId: ownerId, targetPage: page.pageNumber,
+              docTitle: selectedDoc.name, sourceType: selectedDoc.type, pages: [page],
+              academicContext: getStudyAiContext(), depth: explanationDepth === 'complete' ? 'deep' : explanationDepth
+            });
+            return { answer: result.answer, citations: (result.sources || []).map(source => source.citation || `[Source: ${source.docTitle} | ${source.section}]`) };
+          }
+        });
+        setWalkthrough(record);
+        const event = learningIntelligence.recordEvent({ studentId: ownerId, eventType: 'document_studied', module: 'rag', relatedResourceId: selectedDoc.id,
+          metadata: { walkthrough: true, explainedPages: record.pages.filter(page => page.status === 'complete').length, unavailablePages: record.pages.filter(page => page.status === 'unavailable').length, retrievalOnly: true } });
+        void learningIntelligence.saveMemory({ studentId: ownerId, memoryType: 'episodic',
+          content: `Completed a document walkthrough session for ${selectedDoc.name}; covered ${record.pages.filter(page => page.status === 'complete').length} locations. This is activity history, not a mastery result.`,
+          sourceEventId: event.id, confidence: 1 });
+        setRagQuery('');
+        return;
+      }
       const res = await apiService.queryDocumentRag({
         query,
         docId: selectedDoc?.id,
@@ -130,7 +163,8 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
         sourceType: selectedDoc?.type,
         sourceText: selectedDoc?.extractedText,
         pages: selectedDoc?.pages,
-        academicContext: getStudyAiContext()
+        academicContext: getStudyAiContext(),
+        depth: explanationDepth === 'complete' ? 'deep' : explanationDepth
       });
 
       const newAnswer = {
@@ -156,6 +190,7 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
       setTargetPageInput('');
     } catch (err: any) {
       console.error(err);
+      setWalkthrough(selectedDoc ? readDocumentWalkthrough(window.localStorage, ownerId, selectedDoc.id) : undefined);
       setRagError(err?.message || 'Document analysis failed. Please try again.');
     } finally {
       setIsProcessing(false);
@@ -295,6 +330,24 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
             </div>
           </div>
 
+          {selectedDoc && (
+            <details className="rounded-2xl bg-slate-900/90 border border-slate-800 p-4">
+              <summary className="cursor-pointer text-xs font-bold text-cyan-200">Document outline & extraction coverage ({documentOutline.length} locations)</summary>
+              <p className="mt-2 text-[10px] text-slate-400">Titles come from extracted source structure. Badges mark detected content types; they do not claim visual understanding where extraction warnings say otherwise.</p>
+              {selectedDoc.parsedStructure?.extractionNote && <p className="mt-2 text-[10px] text-amber-200">{selectedDoc.parsedStructure.extractionNote}</p>}
+              <ol className="mt-3 space-y-1.5 max-h-64 overflow-y-auto">
+                {documentOutline.map(entry => (
+                  <li key={`${selectedDoc.id}:${entry.pageNumber}`}>
+                    <button type="button" onClick={() => setActivePageNum(entry.pageNumber)} className="w-full rounded-lg hover:bg-slate-950/80 px-2 py-1.5 text-left">
+                      <span className="text-[11px] font-semibold text-slate-200">{entry.citationLabel}: {entry.heading}</span>
+                      <span className="ml-2 text-[9px] font-mono text-slate-400">{entry.hasReadableText ? 'text extracted' : 'text unavailable'}{entry.hasTables ? ' · table' : ''}{entry.hasFormula ? ' · formula signal' : ''}{entry.hasVisualContent ? ' · embedded visual' : ''}</span>
+                    </button>
+                  </li>
+                ))}
+              </ol>
+            </details>
+          )}
+
           {/* Active Page / Slide Inspector (Docling Structure) */}
           {selectedDoc && (
             <div className="p-5 rounded-2xl bg-slate-900/90 border border-slate-800 space-y-4">
@@ -395,6 +448,20 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
               )}
             </div>
 
+            <label className="flex items-center gap-2 text-[11px] text-slate-300">
+              <span>Explanation depth</span>
+              <select value={explanationDepth} onChange={(event) => setExplanationDepth(event.target.value as ExplanationDepth)}
+                className="bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white">
+                <option value="quick">Quick answer</option>
+                <option value="normal">Normal explanation</option>
+                <option value="detailed">Detailed explanation</option>
+                <option value="deep">Deep academic</option>
+                <option value="complete">Complete walkthrough</option>
+                <option value="exam">Exam preparation</option>
+                <option value="critical">Critical analysis</option>
+              </select>
+            </label>
+
             {ragError && <p role="alert" className="text-sm text-rose-300">{ragError}</p>}
             <form onSubmit={handleRagQuery} className="space-y-3">
               <div className="flex flex-col sm:flex-row gap-2">
@@ -480,6 +547,44 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
               <RefreshCw className="w-4 h-4 animate-spin text-cyan-400" />
               <span>{processStatus || 'Retrieving document vectors and generating grounded citations...'}</span>
             </div>
+          )}
+
+          {selectedDoc && walkthrough?.documentId === selectedDoc.id && (
+            <section aria-label="Document walkthrough coverage" className="rounded-2xl bg-slate-900/90 border border-violet-500/30 p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-sm font-bold text-violet-200">Complete document walkthrough</h3>
+                  <p className="text-[11px] text-slate-400 mt-1">
+                    {walkthrough.pages.filter(page => page.status === 'complete').length} of {walkthrough.pages.length} locations explained · {walkthrough.pages.filter(page => page.status === 'unavailable').length} unavailable for extraction
+                  </p>
+                </div>
+                {walkthrough.pages.some(page => page.status === 'pending') && (
+                  <button type="button" disabled={isProcessing} onClick={() => void handleRagQuery(undefined, 'Explain every page of this complete document in original order.')}
+                    className="px-3 py-2 rounded-lg bg-violet-500/15 border border-violet-400/30 text-violet-100 text-xs font-semibold disabled:opacity-50">
+                    {isProcessing ? 'Working…' : `Continue (${walkthrough.pages.find(page => page.status === 'pending')?.citationLabel})`}
+                  </button>
+                )}
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {walkthrough.pages.map(page => (
+                  <button key={page.pageNumber} type="button" onClick={() => { setActivePageNum(page.pageNumber); }}
+                    title={page.note || page.citationLabel}
+                    className={`rounded-md border px-2 py-1 text-[10px] font-mono ${page.status === 'complete' ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200' : page.status === 'unavailable' ? 'bg-amber-500/10 border-amber-500/30 text-amber-200' : 'bg-slate-950 border-slate-700 text-slate-400'}`}>
+                    {page.citationLabel}
+                  </button>
+                ))}
+              </div>
+              <div className="max-h-[55vh] overflow-y-auto space-y-4 pr-1">
+                {walkthrough.pages.filter(page => page.status !== 'pending').map(page => (
+                  <article key={page.pageNumber} className="border-t border-slate-800 pt-3">
+                    <h4 className="text-xs font-bold text-cyan-200">{page.citationLabel}{page.title ? ` · ${page.title}` : ''}</h4>
+                    {page.answer ? <div className="mt-2 text-xs sm:text-sm text-slate-200 leading-relaxed"><StudyNoteRenderer content={page.answer} /></div>
+                      : <p className="mt-2 text-xs text-amber-200">{page.note}</p>}
+                    {page.citations.map((citation, index) => <p key={index} className="mt-1 text-[10px] font-mono text-cyan-300">{citation}</p>)}
+                  </article>
+                ))}
+              </div>
+            </section>
           )}
 
           {/* Answers Feed */}

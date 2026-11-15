@@ -7,7 +7,7 @@ import { GoogleGenAI, Type } from '@google/genai';
 import { Chess } from 'chess.js';
 import mammoth from 'mammoth';
 import { visibleAssistantText } from './src/services/aiStream';
-import { extractPptxSlides, extractXlsxSheets, extractPdfPages } from './src/services/documentExtractors';
+import { extractPptxSlides, extractXlsxSheets, extractPdfPages, extractDocxSections, ExtractedDocumentPage } from './src/services/documentExtractors';
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from 'crypto';
 import { createClassroomRouter } from './src/server/classroomRoutes';
 
@@ -329,9 +329,9 @@ app.post('/api/ai/parse-document', async (req: Request, res: Response) => {
       fullExtractedText = buffer.toString('utf8').replace(/^\uFEFF/, '');
       pages = fullExtractedText.split(/\n\s*\n/).filter((part) => part.trim()).map((text, index) => ({ pageNumber: index + 1, citationLabel: `Text section ${index + 1}`, text }));
     } else if (ext === 'docx') {
-      const result = await mammoth.extractRawText({ buffer });
-      fullExtractedText = result.value || '';
-      pages = fullExtractedText.split(/\n\s*\n/).filter((part) => part.trim()).map((text, index) => ({ pageNumber: index + 1, citationLabel: `Text section ${index + 1}`, text }));
+      pages = await extractDocxSections(buffer);
+      fullExtractedText = marked(pages, 'Section');
+      if (pages.some((page) => page.hasImages)) extractionNote = 'Word headings, paragraphs, lists and tables were extracted; embedded images were detected but not visually analyzed by this text pipeline.';
     } else if (ext === 'pptx') {
       const slides = await extractPptxSlides(buffer);
       pages = slides.map(({ images, ...page }) => page);
@@ -421,6 +421,18 @@ app.post('/api/ai/parse-document', async (req: Request, res: Response) => {
 // 6. RAG-POWERED DOCUMENT INTELLIGENCE (/api/ai/rag)
 // Answers questions with exact page references without repeated re-processing
 // ----------------------------------------------------
+function ragDepthInstruction(depth: unknown): string {
+  const instructions: Record<string, string> = {
+    quick: 'Be concise and answer directly; include only essential explanation and citations.',
+    normal: 'Give a clear, balanced explanation and define technical terms needed to understand it.',
+    detailed: 'Explain each important point, define terminology, and include a clearly labeled illustrative example where useful.',
+    deep: 'Teach the supplied evidence carefully at university level. Explain important points, terminology, why they matter, source-supported relationships, formulas or visual evidence, and useful takeaways. Label illustrative examples and do not add unsupported claims.',
+    exam: 'Use an exam-oriented structure with key definitions, distinctions, formulas and source citations. Do not claim exam relevance unless supported by supplied context.',
+    critical: 'Analyze the supplied material rigorously: identify claims, evidence, assumptions, relationships and limitations. Separate source statements from interpretation and cite evidence.'
+  };
+  return instructions[String(depth)] || instructions.normal;
+}
+
 app.post('/api/ai/rag', async (req: Request, res: Response) => {
   const {
     query,
@@ -432,6 +444,7 @@ app.post('/api/ai/rag', async (req: Request, res: Response) => {
     sourceText = '',
     sourceType = '',
     academicContext,
+    depth = 'normal',
     mode = 'qa' // 'qa' | 'summarize-chapter' | 'compare' | 'explain-table'
   } = req.body;
 
@@ -482,7 +495,8 @@ app.post('/api/ai/rag', async (req: Request, res: Response) => {
     const matches = candidateChunks.filter((chunk) => new RegExp(`(?:^|\\n)\\s*${number}\\s*[.)]\\s+`, 'm').test(chunk.content));
     if (!matches.length) return res.json({ answer: `Question ${number} was not found in the extracted pages of this document.`, sources: [], provider: 'grounded-no-match', grounded: false });
     const context = matches.slice(0, 10);
-    const groundedPrompt = `Student query: ${query}\nCourse context: ${academicContextPrompt(academicContext)}\n\nAnswer using only the numbered problem(s) below from the uploaded file. Use course context to choose suitable terminology and depth, but not as source evidence. If the same number occurs in multiple sections, identify each section/page so the student can disambiguate. Do not invent or silently repair equation symbols. Cite exact source labels.\n\n${context.map((chunk) => `[Source: ${docTitle} | ${chunk.citationLabel}]\n${chunk.content}`).join('\n\n---\n\n')}`;
+    const depthGuide = ragDepthInstruction(depth);
+    const groundedPrompt = `Student query: ${query}\nCourse context: ${academicContextPrompt(academicContext)}\nRequested depth: ${depthGuide}\n\nAnswer using only the numbered problem(s) below from the uploaded file. Use course context to choose suitable terminology and depth, but not as source evidence. If the same number occurs in multiple sections, identify each section/page so the student can disambiguate. Do not invent or silently repair equation symbols. Cite exact source labels.\n\n${context.map((chunk) => `[Source: ${docTitle} | ${chunk.citationLabel}]\n${chunk.content}`).join('\n\n---\n\n')}`;
     try {
       const answer = await generateOpenRouterText(groundedPrompt);
       return res.json({ answer, sources: context.map((c) => ({ docTitle, pageNumber: c.pageNumber, section: c.sectionTitle, citation: `[Source: ${docTitle} | ${c.citationLabel}]` })), provider: OR_MODEL });
@@ -528,11 +542,12 @@ app.post('/api/ai/rag', async (req: Request, res: Response) => {
     )
     .join('\n\n---\n\n');
   const courseContext = academicContextPrompt(academicContext);
+  const depthGuide = ragDepthInstruction(depth);
 
   // 2. Grounded generation using the configured free OpenRouter model
   if (OR_KEY) {
     try {
-      const prompt = `Student query: ${query || `Explain page ${targetPage}`}\nCourse context: ${courseContext}\n\nRetrieved context from the uploaded document:\n${contextText}\n\nAnswer only from this context. Use course context to choose suitable terminology and depth, but do not treat it as source evidence. Cite only the exact [Source: ...] labels above, and clearly say when the source does not contain enough information. Never invent a page, slide, section, or citation.`;
+      const prompt = `Student query: ${query || `Explain page ${targetPage}`}\nCourse context: ${courseContext}\nRequested depth: ${depthGuide}\n\nRetrieved context from the uploaded document:\n${contextText}\n\nAnswer only from this context. Use course context to choose suitable terminology and depth, but do not treat it as source evidence. Cite only the exact [Source: ...] labels above, and clearly say when the source does not contain enough information. Never invent a page, slide, section, or citation.`;
       const answer = await generateOpenRouterText(prompt);
       return res.json({
         answer,
@@ -549,6 +564,8 @@ app.post('/api/ai/rag', async (req: Request, res: Response) => {
   if (ai) {
     try {
       const prompt = `Student Query: "${query || `Explain page ${targetPage}`}"
+
+Requested explanation depth: ${ragDepthInstruction(depth)}
 
 Retrieved Context from Student Documents:
 ${contextText || 'No specific document chunks indexed yet.'}
@@ -1742,8 +1759,8 @@ app.post('/api/or/document', async (req: Request, res: Response) => {
     let extractedText = '';
     let usedNativeFile = false;
     const extractionWarnings: string[] = [];
-    const structuredPages: Array<{ pageNumber: number; citationLabel?: string; title?: string; text: string; hasImages?: boolean; images?: Array<{ name: string; mimeType: string; base64: string }> }> = [];
-    const asMarkedText = (items: Array<{ pageNumber: number; title?: string; text: string }>, kind: 'Page'|'Slide'|'Sheet'|'Rows') =>
+    const structuredPages: Array<ExtractedDocumentPage & { images?: Array<{ name: string; mimeType: string; base64: string }> }> = [];
+    const asMarkedText = (items: Array<{ pageNumber: number; title?: string; text: string }>, kind: 'Page'|'Slide'|'Sheet'|'Rows'|'Section') =>
       items.map((page) => `[${kind} ${page.pageNumber}${page.title ? `: ${page.title.replace(/[\r\n\]]/g, ' ')}` : ''}]\n${page.text}`).join('\n\n');
 
     if (['txt', 'md', 'markdown'].includes(kind)) {
@@ -1771,8 +1788,10 @@ app.post('/api/or/document', async (req: Request, res: Response) => {
       if (!extractedText.trim()) return res.status(422).json({ error: 'No readable text or visual description was returned for this image.' });
       extractionWarnings.push('Image text and visual descriptions were generated by AI; verify uncertain handwriting and diagrams against the original.');
     } else if (kind === 'docx') {
-      const result = await mammoth.extractRawText({ buffer });
-      extractedText = result.value || '';
+      const sections = await extractDocxSections(buffer);
+      structuredPages.push(...sections);
+      extractedText = asMarkedText(sections, 'Section');
+      if (sections.some((section) => section.hasImages)) extractionWarnings.push('Word headings, paragraphs, lists and tables were extracted; embedded images were detected but not visually analyzed by this text pipeline.');
     } else if (kind === 'pptx') {
       const slides = await extractPptxSlides(buffer);
       structuredPages.push(...slides);

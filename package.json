@@ -15,7 +15,9 @@
     "verify:coding-runtime": "node scripts/verify-coding-runtimes.mjs",
     "test:classroom": "tsx --test tests/classroom-authorization.test.ts",
     "test:document-intelligence": "tsx --test tests/document-intelligence.test.ts",
-    "test:nali": "tsx --test tests/nali.test.ts"
+    "test:nali": "tsx --test tests/nali.test.ts",
+    "test:document-walkthrough": "tsx --test tests/document-walkthrough.test.ts",
+    "test:docx-structure": "tsx --test tests/docx-structure.test.ts"
   },
   "dependencies": {
     "@excalidraw/excalidraw": "0.18.1",

@@ -9,6 +9,7 @@
 - Tutor uses the existing provider-backed streaming path (`apiService`/`aiStream`) and assembles a bounded recent conversation plus local learning signals. Its provider configuration is unchanged.
 - Document extraction and retrieval live in `documentExtractors.ts`, `documents.ts`, `documentContext.ts`, and `DocumentWorkspace.tsx`; library/Drive in `studyLibrary.ts` and Drive integration.
 - ONLYOFFICE/Canva entry points exist under `components/integrations`; their actual capabilities depend on configured external services.
+- The document pipeline includes OpenRouter/Gemini parse paths in `server.ts`, page-aware local RAG in `documentContext.ts`, and an account/document-local resumable walkthrough in `documentWalkthrough.ts`.
 
 ## NALI service boundaries
 
@@ -20,6 +21,8 @@
 ## Data flow and current coverage
 
 Verified exam answers and flashcard grades update the same topic mastery model. Tutor reads bounded mastery and recent activity context while preserving the existing live provider. Notes, document activity, study sessions and other existing modules emit activity events, but not all have verified outcomes or canonical concept IDs. Recommendation ranking only uses concepts with evidence and gives a reason; verified prerequisite links are available but no unverified curriculum graph is seeded.
+
+DOCX extraction now preserves ordered headings, paragraphs, lists, and table rows in sections; it stores normalized text separately and reports embedded images as detected without claiming they were visually interpreted. PPTX and PDF have existing configured-provider vision paths with bounded pages/images and warnings. The document outline and walkthrough ledger distinguish extracted, unreadable, pending, and explained locations. Full walkthrough requests trigger up to five sequential page-grounded AI requests per batch, and store completed sections in the account-scoped browser localStorage for continuation. This is not cloud-persistent and does not prove mastery.
 
 ## External service constraints
 

@@ -138,6 +138,13 @@ export interface DocumentPage {
   text: string;
   tables?: Array<{ headers: string[]; rows: string[][] }>;
   formulas?: string[];
+  paragraphs?: string[];
+  bullets?: string[];
+  headingLevel?: number;
+  hasImages?: boolean;
+  extractionConfidence?: number;
+  extractionStatus?: 'complete' | 'partial' | 'failed';
+  normalizedText?: string;
 }
 
 export interface DocumentItem {

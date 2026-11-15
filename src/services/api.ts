@@ -56,6 +56,7 @@ export interface RagQueryRequest {
   sourceText?: string;
   pages?: Array<{ pageNumber: number; citationLabel?: string; title?: string; text: string }>;
   academicContext?: StudyAiContext;
+  depth?: 'quick' | 'normal' | 'detailed' | 'deep' | 'exam' | 'critical';
 }
 
 export interface OrChatMessage {
@@ -138,14 +139,15 @@ export const apiService = {
               const start = (match.index || 0) + match[0].length;
               const index = markers.indexOf(match);
               const end = index + 1 < markers.length ? (markers[index + 1].index || extractedText.length) : extractedText.length;
+              const text=extractedText.slice(start, end).replace(/^\s*[-—]+\s*/, '').trim() || '[No selectable text was extracted for this location.]';
               pages.push({ pageNumber: Number(match[2]), citationLabel: `${match[1]} ${match[2]}`, title: match[3]?.trim() || undefined,
-                text: extractedText.slice(start, end).replace(/^\s*[-—]+\s*/, '').trim() || '[No selectable text was extracted for this location.]' });
+                text, normalizedText: text.normalize('NFKC').replace(/[\t ]+/g,' ').replace(/ *\n */g,'\n').trim() });
             });
           } else if (fileExtension === 'pptx' || fileExtension === 'ppt') {
-            pages.push({ pageNumber: 1, citationLabel: 'Slide locations unavailable', title: params.fileName, text: extractedText.trim() });
+            pages.push({ pageNumber: 1, citationLabel: 'Slide locations unavailable', title: params.fileName, text: extractedText.trim(), normalizedText: extractedText.trim().normalize('NFKC') });
             warnings.push('The extractor returned no slide markers; individual slide citations are unavailable.');
           } else if (fileExtension === 'pdf') {
-            pages.push({ pageNumber: 1, citationLabel: 'Page locations unavailable', title: params.fileName, text: extractedText.trim() });
+            pages.push({ pageNumber: 1, citationLabel: 'Page locations unavailable', title: params.fileName, text: extractedText.trim(), normalizedText: extractedText.trim().normalize('NFKC') });
             warnings.push('The extractor returned no page markers; individual page citations are unavailable.');
           } else {
             const paragraphs = extractedText.split(/\n\s*\n/).map((part) => part.trim()).filter(Boolean);
@@ -160,7 +162,7 @@ export const apiService = {
               } else chunk += `${paragraph}\n\n`;
             }
             if (chunk.trim()) sections.push(chunk.trim());
-            sections.forEach((text, index) => pages.push({ pageNumber: index + 1, citationLabel: `Text section ${index + 1}`, text }));
+            sections.forEach((text, index) => pages.push({ pageNumber: index + 1, citationLabel: `Text section ${index + 1}`, text, normalizedText: text.normalize('NFKC') }));
           }
           return {
             id: `doc_or_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`, studentId: params.studentId, name: params.fileName,
@@ -380,6 +382,7 @@ export const apiService = {
       buffer = lines.pop() || '';
       for (const line of lines) processLine(line);
     }
+    buffer += decoder.decode();
     if (buffer.trim()) processLine(buffer);
     if (!fullText.trim()) throw new Error('The AI provider returned no answer. Please try again.');
     return { text: fullText, model };

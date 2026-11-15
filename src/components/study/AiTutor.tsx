@@ -3,7 +3,7 @@ import { apiService } from '../../services/api';
 import { storageService } from '../../services/storage';
 import { documentService } from '../../services/documents';
 import { documentFollowUps } from '../../services/documentContext';
-import { newTutorSessionId, readTutorSession, writeTutorSession, TutorChatMessage as ChatMessage } from '../../services/aiTutorSession';
+import { newTutorSessionId, readTutorSession, readTutorSessions, writeTutorSessions, upsertTutorSession, TutorChatMessage as ChatMessage } from '../../services/aiTutorSession';
 import { learningIntelligence } from '../../services/learningIntelligence';
 import { MathText } from './MathText';
 import { DocumentItem, QBankTaxonomy } from '../../types';
@@ -31,11 +31,15 @@ import {
   Plus
 } from 'lucide-react';
 
+function controllerAborted(error: unknown): boolean {
+  return error instanceof DOMException && error.name === 'AbortError';
+}
 
 export const AiTutor: React.FC = () => {
   const [ownerId, setOwnerId] = useState(() => storageService.getProfile()?.id || 'guest');
-  const [initialTutorSession] = useState(() => readTutorSession(window.sessionStorage, ownerId));
-  const [tutorSessionId, setTutorSessionId] = useState(initialTutorSession.id);
+  const [initialTutorSessions] = useState(() => readTutorSessions(window.localStorage, ownerId));
+  const [sessions, setSessions] = useState(initialTutorSessions);
+  const [tutorSessionId, setTutorSessionId] = useState(initialTutorSessions[0]?.id || newTutorSessionId());
   const [sessionOwner, setSessionOwner] = useState(ownerId);
   const savedAcademicProfile = storageService.getAcademicProfile(storageService.getProfile().id);
   const [taxonomy, setTaxonomy] = useState<QBankTaxonomy | null>(null);
@@ -51,7 +55,7 @@ export const AiTutor: React.FC = () => {
   // Multimodal image attachment
   const [attachedImages, setAttachedImages] = useState<Array<{ base64: string; mimeType: string; name: string }>>([]);
   // Document attachment (PDF/DOCX/PPTX/TXT/MD/images) — extracted once, reused as AI context
-  const [attachedDocs, setAttachedDocs] = useState<DocumentItem[]>(() => documentService.list(ownerId).filter((doc) => initialTutorSession.documentIds.includes(doc.id)));
+  const [attachedDocs, setAttachedDocs] = useState<DocumentItem[]>(() => documentService.list(ownerId).filter((doc) => (initialTutorSessions[0]?.documentIds || []).includes(doc.id)));
   const [docProcessing, setDocProcessing] = useState<string | null>(null);
   const [docPickerOpen, setDocPickerOpen] = useState(false);
   const [libraryDocs, setLibraryDocs] = useState<DocumentItem[]>([]);
@@ -62,7 +66,9 @@ export const AiTutor: React.FC = () => {
   const provider = 'openrouter' as const;
   const [showConfig, setShowConfig] = useState<boolean>(false);
 
-  const [messages, setMessages] = useState<ChatMessage[]>(initialTutorSession.messages);
+  const [messages, setMessages] = useState<ChatMessage[]>(initialTutorSessions[0]?.messages || []);
+  const requestController = useRef<{ controller: AbortController; conversationId: string; ownerId: string } | null>(null);
+  const activeRequestId = useRef<string | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -82,34 +88,66 @@ export const AiTutor: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    const accountChanged = () => setOwnerId(storageService.getProfile()?.id || 'guest');
+    const accountChanged = () => {
+      requestController.current?.controller.abort();
+      requestController.current = null;
+      activeRequestId.current = null;
+      setIsLoading(false);
+      setOwnerId(storageService.getProfile()?.id || 'guest');
+    };
     window.addEventListener('nexora:account-data-restored', accountChanged);
-    return () => window.removeEventListener('nexora:account-data-restored', accountChanged);
+    return () => {
+      window.removeEventListener('nexora:account-data-restored', accountChanged);
+      requestController.current?.controller.abort();
+    };
   }, []);
 
   useEffect(() => {
     if (sessionOwner === ownerId) return;
-    const session = readTutorSession(window.sessionStorage, ownerId);
+    const ownerSessions = readTutorSessions(window.localStorage, ownerId);
+    const session = ownerSessions[0] || readTutorSession(window.localStorage, ownerId);
     setMessages(session.messages);
     setAttachedDocs(documentService.list(ownerId).filter((doc) => session.documentIds.includes(doc.id)));
     setTutorSessionId(session.id);
+    setSessions(ownerSessions);
     setSessionOwner(ownerId);
   }, [ownerId, sessionOwner]);
 
   useEffect(() => {
     if (sessionOwner !== ownerId) return;
-    const timer = window.setTimeout(() => writeTutorSession(window.sessionStorage, ownerId, {
-      id: tutorSessionId, messages, documentIds: attachedDocs.map((doc) => doc.id)
-    }), 250);
+    const timer = window.setTimeout(() => {
+      const title = messages.find((message) => message.role === 'user')?.content.slice(0, 72) || 'New conversation';
+      const persisted = readTutorSessions(window.localStorage, ownerId);
+      const next = upsertTutorSession(persisted, { id: tutorSessionId, messages, documentIds: attachedDocs.map((doc) => doc.id), title, updatedAt: new Date().toISOString() });
+      setSessions(next);
+      writeTutorSessions(window.localStorage, ownerId, next);
+    }, 400);
     return () => window.clearTimeout(timer);
   }, [attachedDocs, messages, ownerId, sessionOwner, tutorSessionId]);
 
   const startNewConversation = () => {
+    requestController.current?.controller.abort();
+    requestController.current = null;
+    activeRequestId.current = null;
+    setIsLoading(false);
     setMessages([]);
     setAttachedDocs([]);
     setAttachedImages([]);
     setInputQuery('');
     setTutorSessionId(newTutorSessionId());
+  };
+
+  const openConversation = (sessionId: string) => {
+    const session = sessions.find((item) => item.id === sessionId);
+    if (!session) return;
+    requestController.current?.controller.abort();
+    requestController.current = null;
+    activeRequestId.current = null;
+    setIsLoading(false);
+    setMessages(session.messages);
+    setAttachedDocs(documentService.list(ownerId).filter((doc) => session.documentIds.includes(doc.id)));
+    setAttachedImages([]);
+    setTutorSessionId(session.id);
   };
 
   const departmentCourses = useMemo(() => taxonomy?.courses
@@ -180,6 +218,10 @@ export const AiTutor: React.FC = () => {
   const handleSendMessage = async (queryToSend?: string) => {
     const textToSend = (queryToSend || inputQuery).trim();
     if ((!textToSend && !attachedImages.length && !attachedDocs.length) || isLoading) return;
+    const requestId = newTutorSessionId();
+    const conversationId = tutorSessionId;
+    const requestOwnerId = ownerId;
+    activeRequestId.current = requestId;
 
     const currentImages = attachedImages;
     const currentDocs = attachedDocs;
@@ -202,7 +244,7 @@ export const AiTutor: React.FC = () => {
 
     setMessages((prev) => [...prev, userMsg]);
     setIsLoading(true);
-    learningIntelligence.recordEvent({ studentId: storageService.getProfile()?.id || 'guest', eventType: 'ai_tutor_interaction', module: 'ai_tutor', metadata: { hasAttachments: Boolean(currentImages.length || currentDocs.length), messageLength: textToSend.length } });
+    learningIntelligence.recordEvent({ studentId: requestOwnerId, eventType: 'ai_tutor_interaction', module: 'ai_tutor', courseId: selectedCourse?.id, topicId: selectedCourse?.name || undefined, metadata: { hasAttachments: Boolean(currentImages.length || currentDocs.length), messageLength: textToSend.length } });
 
     const retrievedPassages = currentDocs.length
       ? documentService.retrieveForDocuments(currentDocs.map((doc) => doc.id), textToSend || defaultPrompt, 20)
@@ -222,7 +264,7 @@ export const AiTutor: React.FC = () => {
 
     // Primary AI streaming path — typing effect as tokens arrive
     if (provider === 'openrouter') {
-      const aiId = `msg_ai_${Date.now()}`;
+      const aiId = `msg_ai_${requestId}`;
       const streamMsg: ChatMessage = {
         id: aiId,
         role: 'model',
@@ -237,10 +279,23 @@ export const AiTutor: React.FC = () => {
           mode === 'exam-oriented' ? 'Answer in an exam-focused format with key terms and marks-oriented structure.' :
           'Explain the concept clearly and concisely.';
         const mathAssignment = /\b(?:solve|answer|work\s*out|complete|do)\b.*\b(?:all|every|each|part\s*(?:\d+|one|two|three)|questions?|problems?|ode|maths?|mathematics)\b|\b(?:all|every)\s+(?:part\s*(?:\d+|one|two|three)|questions?|problems?|ode|maths?|mathematics)\b/i.test(textToSend);
+        const profileId = requestOwnerId;
+        const learningEvents = learningIntelligence.getEvents().filter((event) => event.studentId === profileId).slice(-80);
+        const mastery = learningIntelligence.getMastery().filter((state) => state.classification !== 'insufficient-evidence' && learningEvents.some((event) => event.topicId === state.topicId && (event.eventType === 'question_correct' || event.eventType === 'question_incorrect'))).slice(0, 12);
+        const topicCounts = new Map<string, number>();
+        learningEvents.filter((event) => event.eventType === 'ai_tutor_interaction' && event.courseId).forEach((event) => {
+          const topic = String(event.courseId);
+          topicCounts.set(topic, (topicCounts.get(topic) || 0) + 1);
+        });
+        const learningContext = [
+          mastery.length ? `Recorded topic mastery (based on practice events): ${mastery.map((item) => `${item.topicId}: ${item.classification}`).join('; ')}.` : '',
+          topicCounts.size ? `Topics from the student's recent tutor activity: ${Array.from(topicCounts.entries()).sort((a,b) => b[1]-a[1]).slice(0,5).map(([topic,count]) => `${topic} (${count} interactions)`).join(', ')}.` : '',
+          `Recent learning activity count: ${learningEvents.length}. Adapt explanations gently to these recorded signals; do not claim to remember unrecorded facts.`
+        ].filter(Boolean).join('\n');
         const orMessages = [
           {
             role: 'system' as const,
-            content: `You are NEXORA, an academic mentor for Daffodil International University students. Department: ${selectedDepartment?.name || 'not selected'}. Current curriculum semester: ${semester || 'not selected'}. Course: ${selectedCourse?.name || 'not selected'}. Do not infer missing academic selections or university-specific exam patterns. ${modeInstruction} Use Markdown with headers, lists, tables and LaTeX math ($...$). If an image is attached the user message will describe it.${currentDocs.length ? ` For this request, answer only from the retrieved uploaded-document passages. Do not use memory or outside knowledge to fill gaps. If evidence is insufficient, say that plainly. Cite only the exact source labels supplied in the passages; never invent page numbers or labels.\n\n` : ''}`
+            content: `You are NEXORA, a friendly, rigorous academic mentor. Department: ${selectedDepartment?.name || 'not selected'}. Current curriculum semester: ${semester || 'not selected'}. Course: ${selectedCourse?.name || 'not selected'}. Do not infer missing academic selections or university-specific exam patterns. ${modeInstruction} Use Markdown with headers, lists, tables and LaTeX math ($...$). Give concise, structured answers and useful verifiable reasoning without private chain-of-thought.\n${learningContext}\n${currentDocs.length ? `For this request, answer only from the retrieved uploaded-document passages. Do not use memory or outside knowledge to fill gaps. If evidence is insufficient, say that plainly. Cite only the exact source labels supplied in the passages; never invent page numbers or labels.\n\n` : ''}`
           },
           ...(currentDocs.length ? [{ role: 'system' as const, content: `Use image-verified mathematical transcription before raw PDF text when they conflict. Never silently guess equation symbols, signs, exponents, coefficients, or variable names. Mark genuinely ambiguous symbols as uncertain, but continue with other readable problems. ${mathAssignment ? 'Identify the requested section, list the numbered questions found, solve each in a manageable order, show derivations, verify by substitution or differentiation where practical, cite each page, and never invent questions. If the requested section cannot be identified, ask which heading or part is intended.' : 'For follow-ups, resolve question numbers from this document and the previous conversation.'}` }] : []),
           ...messages.slice(-6).map((m) => ({
@@ -255,18 +310,22 @@ export const AiTutor: React.FC = () => {
               ...currentImages.map((image) => ({ type: 'image_url' as const, image_url: { url: image.base64 } }))]
           }
         ];
-        const profileId = (storageService.getProfile()?.id) || 'guest';
+        const controller = new AbortController();
+        requestController.current = { controller, conversationId, ownerId: requestOwnerId };
         const { text } = await apiService.openRouterChatStream({
           messages: orMessages,
-          userId: profileId,
+          userId: requestOwnerId,
           maxTokens: 4096,
           temperature: 0.6,
+          signal: controller.signal,
           onToken: (delta) => {
+            if (activeRequestId.current !== requestId || tutorSessionId !== conversationId || ownerId !== requestOwnerId) return;
             setMessages((prev) =>
               prev.map((m) => (m.id === aiId ? { ...m, content: m.content + delta } : m))
             );
           }
         });
+        if (activeRequestId.current !== requestId || tutorSessionId !== conversationId || ownerId !== requestOwnerId) return;
         setMessages((prev) =>
           prev.map((m) =>
             m.id === aiId
@@ -282,6 +341,7 @@ export const AiTutor: React.FC = () => {
           )
         );
       } catch (err: any) {
+        if (controllerAborted(err) || activeRequestId.current !== requestId) return;
         setMessages((prev) =>
           prev.map((m) =>
             m.id === aiId
@@ -293,7 +353,11 @@ export const AiTutor: React.FC = () => {
           )
         );
       } finally {
-        setIsLoading(false);
+        if (activeRequestId.current === requestId) {
+          requestController.current = null;
+          activeRequestId.current = null;
+          setIsLoading(false);
+        }
       }
       return;
     }
@@ -447,6 +511,8 @@ export const AiTutor: React.FC = () => {
           NEXORA automatically routes requests through the available AI services. You do not need to choose a provider or enter a personal API key.
         </div>
       )}
+
+      {sessions.length > 0 && <div className="px-4 py-2 border-b border-slate-800 flex gap-2 overflow-x-auto">{sessions.map((session) => <button key={session.id} type="button" onClick={() => openConversation(session.id)} title={session.title} className={`max-w-48 truncate px-2.5 py-1 rounded-lg text-[10px] border ${session.id === tutorSessionId ? 'border-cyan-500/50 text-cyan-200 bg-cyan-500/10' : 'border-slate-700 text-slate-400 hover:text-slate-200'}`}>{session.title || 'New conversation'}</button>)}</div>}
 
       {/* Messages Scroll Area */}
       <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-5">

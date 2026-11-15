@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import JSZip from 'jszip';
 import { DocumentItem } from '../src/types';
 import { documentFollowUps, retrieveDocumentPassages } from '../src/services/documentContext';
-import { newTutorSessionId, readTutorSession, tutorSessionKey, writeTutorSession } from '../src/services/aiTutorSession';
+import { newTutorSessionId, readTutorSession, readTutorSessions, tutorSessionKey, writeTutorSession } from '../src/services/aiTutorSession';
 import { extractPptxSlides, extractXlsxSheets } from '../src/services/documentExtractors';
 import { visibleAssistantText } from '../src/services/aiStream';
 
@@ -53,6 +53,31 @@ test('tutor session references remain account-scoped and image data is not persi
   assert.equal((loaded.messages[0] as any).imagePreview, undefined);
   assert.equal(readTutorSession(store, 'bob').messages.length, 0);
   assert.ok(tutorSessionKey('alice').includes('alice'));
+});
+
+test('tutor preserves and reopens multiple conversations with titles and ordering', () => {
+  const values = new Map<string,string>();
+  const store = { getItem:(key:string) => values.get(key) ?? null, setItem:(key:string,value:string) => { values.set(key,value); } };
+  const first = { id:'chat-1', title:'Pointers', updatedAt:'2026-01-01T00:00:00.000Z', documentIds:[], messages:[{ id:'u1', role:'user' as const, content:'Explain pointers', timestamp:'now' }] };
+  const second = { id:'chat-2', title:'Binary search', updatedAt:'2026-01-02T00:00:00.000Z', documentIds:[], messages:[{ id:'u2', role:'user' as const, content:'Explain binary search', timestamp:'now' }] };
+  writeTutorSession(store, 'alice', first);
+  writeTutorSession(store, 'alice', second);
+  const reopened = readTutorSessions(store, 'alice');
+  assert.deepEqual(reopened.map((session) => session.id), ['chat-2','chat-1']);
+  assert.equal(readTutorSession(store, 'alice').messages[0].content, 'Explain binary search');
+  assert.equal(readTutorSessions(store, 'bob').length, 0);
+});
+
+test('tutor migrates the legacy single-conversation key without losing messages', () => {
+  const values = new Map<string,string>();
+  const legacy = { id:'legacy-chat', documentIds:['d1'], messages:[{ id:'old1', role:'user', content:'Continue my old chat', timestamp:'yesterday' }] };
+  values.set('nexora_ai_tutor_session_alice', JSON.stringify(legacy));
+  const store = { getItem:(key:string) => values.get(key) ?? null, setItem:(key:string,value:string) => { values.set(key,value); } };
+  const migrated = readTutorSessions(store, 'alice');
+  assert.equal(migrated[0].id, 'legacy-chat');
+  assert.equal(migrated[0].messages[0].content, 'Continue my old chat');
+  writeTutorSession(store, 'alice', { ...migrated[0], messages:[...migrated[0].messages, { id:'new1', role:'model', content:'Welcome back', timestamp:'today' }] });
+  assert.equal(readTutorSession(store, 'alice').messages.length, 2);
 });
 
 test('PPTX extraction preserves slide order, empty slides, tables, notes, and image metadata', async () => {

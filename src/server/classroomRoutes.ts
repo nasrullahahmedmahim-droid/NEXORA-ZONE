@@ -276,6 +276,29 @@ router.patch('/:id/members/:userId/code-access', async (req: AuthenticatedReques
   } catch (error: any) { return res.status(500).json({ error: error?.message || 'Could not update code editing access.' }); }
 });
 
+router.patch('/:id/members/:userId/board-access', async (req: AuthenticatedRequest, res: Response) => {
+  const db = ready(res); if (!db) return;
+  if (typeof req.body?.canEdit !== 'boolean') return res.status(400).json({ error: 'Board access must be true or false.' });
+  try {
+    const roomId = String(req.params.id); const actorId = req.classroomUser!.id;
+    const actor = await getMembership(db, roomId, actorId);
+    if (!canEndClassroom(actor, actorId)) return res.status(403).json({ error: 'Only the classroom host can grant or revoke Smart Board editing.' });
+    const targetId = String(req.params.userId);
+    const target = await getMembership(db, roomId, targetId);
+    if (!target || target.role === 'host') return res.status(404).json({ error: 'Active non-host classroom participant not found.' });
+    const { data: presentation, error: presentationError } = await db.from('nexora_classroom_presentations')
+      .select('mode,board_permission_mode').eq('classroom_id', roomId).maybeSingle();
+    if (presentationError) throw new Error(presentationError.message);
+    if (presentation?.mode !== 'smartboard' || presentation.board_permission_mode !== 'collaborative') {
+      return res.status(409).json({ error: 'Set Board access to Collaborative before granting individual edit access.' });
+    }
+    const { error } = await db.from('nexora_classroom_members').update({ can_edit_board: req.body.canEdit })
+      .eq('classroom_id', roomId).eq('user_id', targetId).is('left_at', null);
+    if (error) throw new Error(error.message);
+    return res.json({ userId: targetId, canEditBoard: req.body.canEdit });
+  } catch (error: any) { return res.status(500).json({ error: error?.message || 'Could not update Smart Board editing access.' }); }
+});
+
 router.patch('/:id/presentation', async (req: AuthenticatedRequest, res: Response) => {
   const db = ready(res); if (!db) return;
   try {

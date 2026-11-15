@@ -9,7 +9,7 @@ import { supabase } from '../../services/supabase';
 import { whiteboardService, type WhiteboardPresence, type WhiteboardRecord } from '../../services/whiteboards';
 import { smartBoardLocal, type LocalCloudDraft, type LocalSmartBoard } from '../../services/smartBoardLocal';
 
-type Props = { profile: UserProfile; theme: 'dark' | 'light'; onSignIn: () => void; classroomBoardId?: string; classroomShareToken?: string; classroomCanEdit?: boolean };
+type Props = { profile: UserProfile; theme: 'dark' | 'light'; onSignIn: () => void; classroomBoardId?: string; classroomShareToken?: string; classroomCanEdit?: boolean; classroomId?: string; meetingId?: string };
 type SaveState = 'saved' | 'saving' | 'unsaved' | 'error';
 type NetworkState = 'connecting' | 'connected' | 'reconnecting' | 'disconnected' | 'error';
 type BoardInsertDialog = { kind: 'equation' | 'code' | 'table' | 'rename'; title?: string };
@@ -25,12 +25,16 @@ function newer(incoming: ExcalidrawElement, current?: ExcalidrawElement) {
   return (Number((incoming as any).versionNonce) || 0) > (Number((current as any).versionNonce) || 0);
 }
 
-function mergeElements(base: readonly ExcalidrawElement[], updates: readonly ExcalidrawElement[]) {
+function mergeElements(base: readonly ExcalidrawElement[], updates: readonly ExcalidrawElement[], acceptLiveShape = false) {
   const map = new Map(base.map((element) => [element.id, element]));
   let changed = false;
   for (const element of updates) {
     const previous = map.get(element.id);
-    if (newer(element, previous)) { map.set(element.id, element); changed = true; }
+    const sameRevisionLiveUpdate = acceptLiveShape && previous
+      && Number((element as any).version) === Number((previous as any).version)
+      && Number((element as any).versionNonce) === Number((previous as any).versionNonce)
+      && JSON.stringify(element) !== JSON.stringify(previous);
+    if (newer(element, previous) || sameRevisionLiveUpdate) { map.set(element.id, element); changed = true; }
   }
   return { elements: Array.from(map.values()), changed };
 }
@@ -59,7 +63,7 @@ function readableEquation(latex: string): string {
   return result.replace(/[{}]/g, '').replace(/\\,/g, ' ').trim();
 }
 
-export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn, classroomBoardId, classroomShareToken, classroomCanEdit }) => {
+export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn, classroomBoardId, classroomShareToken, classroomCanEdit, classroomId, meetingId }) => {
   const [boards, setBoards] = useState<WhiteboardRecord[]>([]);
   const [localBoards, setLocalBoards] = useState<LocalSmartBoard[]>([]);
   const [localSelected, setLocalSelected] = useState<LocalSmartBoard | null>(null);
@@ -99,6 +103,7 @@ export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn, class
   const cursorTimerRef = useRef<number | undefined>(undefined);
   const cursorQueuedRef = useRef<{ x: number; y: number } | null>(null);
   const channelRef = useRef<ReturnType<typeof whiteboardService.joinRealtime> | null>(null);
+  const openBoardGenerationRef = useRef(0);
   const canvasStateRef = useRef<Record<string, unknown>>({});
   const localSaveTimerRef = useRef<number | undefined>(undefined);
   const pendingLocalSceneRef = useRef<LocalSmartBoard | null>(null);
@@ -182,6 +187,7 @@ export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn, class
   };
 
   const openBoard = useCallback(async (board: WhiteboardRecord, shareToken?: string, classroomEdit?: boolean) => {
+    const generation = ++openBoardGenerationRef.current;
     if (shareToken) await whiteboardService.acceptShare(shareToken);
     const fullBoard = await whiteboardService.getBoard(board.id);
     const access = await whiteboardService.getAccess(fullBoard.id, profile.id);
@@ -190,6 +196,8 @@ export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn, class
       whiteboardService.loadElements(fullBoard.id), smartBoardLocal.getCloudDraft(fullBoard.id)
     ]);
     const data = cachedDraft ? mergeElements(cloudElements, cachedDraft.elements).elements : cloudElements;
+    await whiteboardService.prepareRealtimeAuth(profile.id);
+    if (generation !== openBoardGenerationRef.current) return;
     channelRef.current?.close(); channelRef.current = null;
     setLocalSelected(null); setCloudDraft(cachedDraft || null); setSelected(fullBoard); setCanEdit(access.canEdit); setElements(data);
     canvasStateRef.current = cachedDraft && Date.parse(cachedDraft.updated_at) > Date.parse(fullBoard.updated_at)
@@ -208,7 +216,11 @@ export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn, class
     }, {
       onElements: (updates, senderId) => {
         if (senderId === profile.id) return;
-        const result = mergeElements(elementsRef.current, updates);
+        // Excalidraw can extend a free-draw element's points during an active
+        // gesture before bumping its version. Realtime order is serialized by
+        // the sender, so accept a changed shape at the same revision here.
+        const result = mergeElements(elementsRef.current, updates, true);
+        if (import.meta.env.DEV) console.info('[NEXORA Smart Board Realtime]', JSON.stringify({ event: 'render-apply', userId: profile.id, classroomId: classroomId || null, meetingId: meetingId || null, boardId: fullBoard.id, senderId, count: updates.length, operationIds: updates.map((element) => element.id), changed: result.changed }));
         if (!result.changed) return;
         elementsRef.current = result.elements;
         previousRef.current = new Map(result.elements.map((element) => [element.id, element]));
@@ -231,8 +243,15 @@ export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn, class
         const active = new Set(users.map((user) => user.userId));
         setCursors((current) => Object.fromEntries(Object.entries(current).filter(([userId]) => active.has(userId))));
       },
-      onStatus: (status) => {
+      onStatus: (status, detail) => {
         setNetwork(status);
+        if (status === 'connected') setError((current) => current.startsWith('Supabase Realtime is denying this private board channel.') ? '' : current);
+        if (status === 'error') {
+          const denied = detail?.toLowerCase().includes('unauthorized') && detail.toLowerCase().includes('permissions to read from this channel topic');
+          setError(denied
+            ? 'Supabase Realtime is denying this private board channel. The existing nexora_meet_private_realtime.sql migration must be applied to the configured Supabase project; RLS must remain enabled. A retry will work after that policy is installed.'
+            : `Smart Board realtime could not connect${detail?.toLowerCase().includes('timed out') ? ' before the subscription timeout' : ''}. Your changes are saved locally; use Reconnect to retry.`);
+        }
         if (status === 'connected') {
           void Promise.all([whiteboardService.loadElements(fullBoard.id), whiteboardService.getBoard(fullBoard.id), smartBoardLocal.getCloudDraft(fullBoard.id)]).then(async ([latest, currentBoard, draft]) => {
             const result = mergeElements(elementsRef.current, latest);
@@ -254,12 +273,13 @@ export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn, class
               ? draft.appState : currentBoard.canvas_state || {};
             setSelected({ ...currentBoard, canvas_state: canvasStateRef.current });
             apiRef.current?.updateScene({ appState: canvasStateRef.current as any });
+            if (import.meta.env.DEV) console.info('[NEXORA Smart Board Realtime]', JSON.stringify({ event: 'snapshot-sync-complete', userId: profile.id, classroomId: classroomId || null, meetingId: meetingId || null, boardId: fullBoard.id, elementCount: latest.length }));
           }).catch((cause) => setError(cause instanceof Error ? `Cloud sync paused; the local draft is preserved. ${cause.message}` : 'Could not recover the latest board state.'));
         }
       }
-    });
+    }, { classroomId, meetingId });
     channelRef.current = handle;
-  }, [profile.id, profile.displayName, profile.avatarUrl]);
+  }, [profile.id, profile.displayName, profile.avatarUrl, classroomId, meetingId]);
 
   useEffect(() => {
     if (!isSignedIn || !classroomBoardId) return;
@@ -269,7 +289,11 @@ export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn, class
       const board = await whiteboardService.getBoard(classroomBoardId);
       if (!cancelled) await openBoard(board, classroomShareToken, classroomCanEdit);
     })().catch((cause) => { if (!cancelled) setError(cause instanceof Error ? cause.message : 'Could not open the classroom Smart Board.'); });
-    return () => { cancelled = true; };
+    return () => {
+      cancelled = true;
+      openBoardGenerationRef.current++;
+      channelRef.current?.close(); channelRef.current = null;
+    };
   }, [isSignedIn, classroomBoardId, classroomShareToken, classroomCanEdit, openBoard]);
 
   useEffect(() => {
@@ -422,6 +446,7 @@ export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn, class
   sceneChangeHandlerRef.current = onSceneChange;
 
   const closeBoard = () => {
+    openBoardGenerationRef.current++;
     const pendingLocal = pendingLocalSceneRef.current;
     if (pendingLocal) { void smartBoardLocal.save(pendingLocal); pendingLocalSceneRef.current = null; }
     channelRef.current?.close(); channelRef.current = null;
@@ -588,7 +613,7 @@ export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn, class
       <div className="flex min-w-0 items-center gap-3">
         <button title="Back to board library" aria-label="Back to board library" onClick={closeBoard} className="rounded-lg p-2 text-slate-400 hover:bg-slate-800 hover:text-white"><ArrowLeft size={18} /></button>
         <div className="min-w-0"><div className="flex items-center gap-2"><h1 className="max-w-[45vw] truncate text-sm font-bold text-white sm:text-base">{selected.title}</h1>{!canEdit && <span className="flex items-center gap-1 rounded-full bg-slate-800 px-2 py-1 text-[10px] text-slate-300"><LockKeyhole size={11} /> Viewer</span>}</div>
-          <div className="mt-1 flex items-center gap-2 text-[11px] text-slate-400"><span className={`h-1.5 w-1.5 rounded-full ${network === 'connected' ? 'bg-emerald-400' : network === 'error' ? 'bg-rose-400' : 'bg-amber-400'}`} />{network === 'connected' ? 'Live sync · ~1.5s' : network === 'reconnecting' ? 'Reconnecting…' : network === 'error' ? 'Sync unavailable' : 'Connecting…'}<span className="text-slate-600">·</span><span>{saveLabel}</span></div>
+          <div className="mt-1 flex items-center gap-2 text-[11px] text-slate-400"><span className={`h-1.5 w-1.5 rounded-full ${network === 'connected' ? 'bg-emerald-400' : network === 'error' ? 'bg-rose-400' : 'bg-amber-400'}`} />{network === 'connected' ? 'Live sync · ~1.5s' : network === 'reconnecting' ? 'Reconnecting…' : network === 'error' ? 'Live sync unavailable · edits save locally until reconnected' : 'Connecting…'}<span className="text-slate-600">·</span><span>{saveLabel}</span>{network === 'error' && <button onClick={() => void openBoard(selected, classroomShareToken || undefined, classroomCanEdit)} className="rounded border border-rose-700/60 px-2 py-0.5 text-rose-200">Reconnect</button>}</div>
         </div>
       </div>
       <div className="flex flex-wrap items-center gap-1.5">
@@ -616,11 +641,19 @@ export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn, class
     <footer className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800 px-4 py-2 text-[10px] text-slate-500"><span>{canEdit ? 'Editable scene · changes autosave to your NEXORA account' : 'View only · ask the board owner for edit access'} · Images disabled until storage quota and access are reviewed</span><span>Equations, code snippets, and editable table shapes can be inserted from the toolbar.</span></footer>
   </section>;
 
+  if (classroomBoardId) return <section className="grid min-h-[45vh] place-items-center rounded-xl border border-slate-800 bg-slate-950 p-6 text-center">
+    <div><div className="text-sm font-semibold text-cyan-100">{!isSignedIn ? 'Sign in to open the classroom Smart Board' : error ? 'The classroom Smart Board could not connect' : 'Opening the shared classroom Smart Board…'}</div>
+      {error && <p role="alert" className="mx-auto mt-2 max-w-xl text-xs leading-5 text-amber-200">{error}</p>}
+      {!isSignedIn ? <button onClick={onSignIn} className="mt-4 rounded-lg bg-cyan-300 px-4 py-2 text-xs font-bold text-slate-950">Continue with your NEXORA account</button>
+        : error && <button onClick={() => { setError(''); void whiteboardService.getBoard(classroomBoardId).then((board) => openBoard(board, classroomShareToken, classroomCanEdit)).catch((cause) => setError(cause instanceof Error ? cause.message : 'Could not reconnect to the classroom Smart Board.')); }} className="mt-4 rounded-lg border border-cyan-800 px-4 py-2 text-xs font-semibold text-cyan-100">Retry shared board</button>}
+    </div>
+  </section>;
+
   return <section className="space-y-6">
     {actionDialog}
     <div className="relative overflow-hidden rounded-3xl border border-cyan-900/40 bg-gradient-to-br from-slate-900 via-slate-950 to-cyan-950/60 px-6 py-7 shadow-xl sm:px-9 sm:py-9">
       <div className="absolute -right-10 -top-16 h-64 w-64 rounded-full bg-cyan-400/10 blur-3xl" />
-    <div className="relative flex flex-wrap items-end justify-between gap-5"><div><div className="flex items-center gap-2 text-cyan-300"><Pencil size={15} /><span className="text-xs font-bold uppercase tracking-[0.24em]">NEXORA SMART BOARD</span></div><h1 className="mt-3 text-3xl font-black tracking-tight text-white sm:text-4xl">A classroom board, ready when you are.</h1><p className="mt-2 max-w-xl text-sm leading-6 text-slate-300">Open Smart Board as Guest for a fully local board without Google sign-in. Guest boards stay in this browser; sign-in is only needed to collaborate.</p></div><button disabled={busy} onClick={() => void createLocalBoard()} className="inline-flex items-center gap-2 rounded-xl bg-cyan-300 px-5 py-3 text-sm font-extrabold text-slate-950 shadow-lg shadow-cyan-950/30 hover:bg-cyan-200 disabled:opacity-60"><Plus size={17} />Open Smart Board as Guest</button></div>
+    <div className="relative flex flex-wrap items-end justify-between gap-5"><div><div className="flex items-center gap-2 text-cyan-300"><Pencil size={15} /><span className="text-xs font-bold uppercase tracking-[0.24em]">NEXORA SMART BOARD</span></div><h1 className="mt-3 text-3xl font-black tracking-tight text-white sm:text-4xl">A classroom board, ready when you are.</h1>{!classroomBoardId && <p className="mt-2 max-w-xl text-sm leading-6 text-slate-300">Open Smart Board as Guest for a fully local board without Google sign-in. Guest boards stay in this browser; sign-in is only needed to collaborate.</p>}</div>{!classroomBoardId && <button disabled={busy} onClick={() => void createLocalBoard()} className="inline-flex items-center gap-2 rounded-xl bg-cyan-300 px-5 py-3 text-sm font-extrabold text-slate-950 shadow-lg shadow-cyan-950/30 hover:bg-cyan-200 disabled:opacity-60"><Plus size={17} />Open Smart Board as Guest</button>}</div>
       <div className="relative mt-6 flex flex-wrap gap-2 text-[11px] text-slate-300"><span className="rounded-full border border-slate-700 bg-slate-950/50 px-3 py-1.5">No account needed</span><span className="rounded-full border border-slate-700 bg-slate-950/50 px-3 py-1.5">Local autosave · offline ready</span><span className="rounded-full border border-slate-700 bg-slate-950/50 px-3 py-1.5">Excalidraw tools and export</span></div>
     </div>
     {error && <div role="alert" className="flex items-start justify-between gap-3 rounded-xl border border-amber-700/50 bg-amber-950/40 px-4 py-3 text-xs leading-5 text-amber-200"><span>{error}</span><button onClick={() => setError('')} aria-label="Dismiss error"><X size={14} /></button></div>}

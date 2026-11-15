@@ -25,6 +25,10 @@ function client() {
   return supabase;
 }
 
+function realtimeDiagnostic(event: string, details: Record<string, unknown>) {
+  if (import.meta.env.DEV) console.info('[NEXORA Smart Board Realtime]', JSON.stringify({ event, time: new Date().toISOString(), ...details }));
+}
+
 function messageOf(error: unknown): string {
   if (error && typeof error === 'object' && 'message' in error) {
     const message = String(error.message);
@@ -38,6 +42,17 @@ function messageOf(error: unknown): string {
 }
 
 export const whiteboardService = {
+  async prepareRealtimeAuth(userId: string): Promise<void> {
+    const db = client();
+    const { data, error } = await db.auth.getSession();
+    if (error || !data.session?.access_token || data.session.user.id !== userId) {
+      throw new Error('Your NEXORA sign-in is not ready for Smart Board realtime. Sign in again, then retry.');
+    }
+    await db.realtime.setAuth(data.session.access_token);
+    let endpoint = 'configured-supabase-project';
+    try { endpoint = new URL((db.realtime as any).endPoint).host; } catch { /* Keep the non-secret fallback label. */ }
+    realtimeDiagnostic('auth-ready', { userId, provider: 'supabase-realtime', endpoint });
+  },
   async listBoards(): Promise<WhiteboardRecord[]> {
     const { data, error } = await client().from('nexora_whiteboards')
       .select('id,owner_id,title,created_at,updated_at,share_enabled,share_can_edit')
@@ -159,25 +174,45 @@ export const whiteboardService = {
     onCanvasState: (state: Record<string, unknown>, userId: string) => void;
     onCursor: (cursor: WhiteboardPresence) => void;
     onPresence: (users: WhiteboardPresence[]) => void;
-    onStatus: (status: 'connecting' | 'connected' | 'reconnecting' | 'disconnected' | 'error') => void;
-  }) {
+    onStatus: (status: 'connecting' | 'connected' | 'reconnecting' | 'disconnected' | 'error', detail?: string) => void;
+  }, context: { classroomId?: string; meetingId?: string } = {}) {
     const db = client();
     let closed = false;
     const topic = `nexora-whiteboard:${boardId}`;
+    const diagnosticContext = { userId: presence.userId, classroomId: context.classroomId || null, meetingId: context.meetingId || null, boardId, provider: 'supabase-realtime', topic };
+    realtimeDiagnostic('channel-initializing', diagnosticContext);
     const editChannel = db.channel(`${topic}:edit`, {
-      config: { private: true, broadcast: { ack: false, self: false } }
+      config: { private: true, broadcast: { ack: true, self: false } }
     });
     const presenceChannel = db.channel(`${topic}:presence`, {
-      config: { private: true, broadcast: { ack: false, self: false }, presence: { key: `${presence.userId}:${crypto.randomUUID()}` } }
+      config: { private: true, broadcast: { ack: true, self: false }, presence: { key: `${presence.userId}:${crypto.randomUUID()}` } }
     });
     let editReady = false;
     let presenceReady = false;
     let previousReady = false;
+    let lastChannelFailure: 'error' | 'disconnected' | null = null;
+    let lastChannelError = '';
+    let pendingElements: ExcalidrawElement[] = [];
+    let pendingCanvasState: Record<string, unknown> | null = null;
     let lastCursorBroadcast = 0;
     const publishStatus = () => {
-      const ready = editReady && presenceReady;
-      if (ready && !previousReady) handlers.onStatus('connected');
-      else if (!ready) handlers.onStatus(editReady || presenceReady ? 'reconnecting' : 'connecting');
+      // Presence is supplementary; live drawing is ready when the edit channel joins.
+      const ready = editReady;
+      if (ready && !previousReady) {
+        lastChannelFailure = null;
+        lastChannelError = '';
+        handlers.onStatus('connected');
+        if (pendingElements.length) {
+          const pending = pendingElements; pendingElements = [];
+          void editChannel.send({ type: 'broadcast', event: 'elements', payload: { senderId: presence.userId, elements: pending } })
+            .then((status) => { realtimeDiagnostic('publish-queued-elements', { ...diagnosticContext, count: pending.length, operationIds: pending.map((element) => element.id), status }); if (status !== 'ok') { pendingElements = pending; handlers.onStatus('reconnecting'); } });
+        }
+        if (pendingCanvasState) {
+          const state = pendingCanvasState; pendingCanvasState = null;
+          void editChannel.send({ type: 'broadcast', event: 'canvas_state', payload: { senderId: presence.userId, state } })
+            .then((status) => { if (status !== 'ok') { pendingCanvasState = state; handlers.onStatus('reconnecting'); } });
+        }
+      } else if (!ready) handlers.onStatus(lastChannelFailure || (editReady || presenceReady ? 'reconnecting' : 'connecting'), lastChannelError);
       previousReady = ready;
     };
     const syncPresence = () => {
@@ -194,19 +229,23 @@ export const whiteboardService = {
     handlers.onStatus('connecting');
     editChannel
       .on('broadcast', { event: 'elements' }, ({ payload }: any) => {
-        if (Array.isArray(payload?.elements) && typeof payload?.senderId === 'string') {
-          handlers.onElements(payload.elements as ExcalidrawElement[], payload.senderId);
-        }
+        const valid = typeof payload?.senderId === 'string' && Array.isArray(payload?.elements) && payload.elements.length <= 200
+          && payload.elements.every((element: any) => element && typeof element.id === 'string' && typeof element.type === 'string'
+            && Number.isFinite(element.version) && Number.isFinite(element.versionNonce));
+        realtimeDiagnostic(valid ? 'receive' : 'event-rejected', { ...diagnosticContext, eventName: 'elements', senderId: payload?.senderId || null, count: Array.isArray(payload?.elements) ? payload.elements.length : null, operationIds: Array.isArray(payload?.elements) ? payload.elements.map((element: any) => element?.id).filter(Boolean) : [], reason: valid ? null : 'Expected senderId and at most 200 Excalidraw elements with id, type, version, and versionNonce.' });
+        if (valid) handlers.onElements(payload.elements as ExcalidrawElement[], payload.senderId);
       })
       .on('broadcast', { event: 'canvas_state' }, ({ payload }: any) => {
+        realtimeDiagnostic('receive', { ...diagnosticContext, eventName: 'canvas_state', senderId: payload?.senderId, accepted: Boolean(payload?.state && typeof payload.state === 'object' && typeof payload.senderId === 'string') });
         if (payload?.state && typeof payload.state === 'object' && typeof payload.senderId === 'string') {
           handlers.onCanvasState(payload.state as Record<string, unknown>, payload.senderId);
         }
       })
-      .subscribe((status: string) => {
+      .subscribe((status: string, error?: any) => {
         editReady = status === 'SUBSCRIBED';
-        if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') handlers.onStatus('error');
-        if (status === 'CLOSED') handlers.onStatus('disconnected');
+        if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') { lastChannelFailure = 'error'; lastChannelError = String(error?.message || (status === 'TIMED_OUT' ? 'Realtime channel subscription timed out.' : 'Realtime channel authorization failed.')); }
+        if (status === 'CLOSED') { lastChannelFailure = 'disconnected'; lastChannelError = 'Realtime channel closed.'; }
+        realtimeDiagnostic('subscription-status', { ...diagnosticContext, channel: `${topic}:edit`, status, error: error ? { message: String(error.message || error), code: error.code || null, reason: error.reason || null } : null });
         publishStatus();
       });
     presenceChannel
@@ -217,33 +256,44 @@ export const whiteboardService = {
           handlers.onCursor({ ...payload.participant, cursor: { x: payload.cursor.x, y: payload.cursor.y } });
         }
       })
-      .subscribe((status: string) => {
+      .subscribe((status: string, error?: any) => {
         presenceReady = status === 'SUBSCRIBED';
         if (presenceReady) {
           void presenceChannel.track({
             userId: presence.userId, displayName: presence.displayName,
             avatarUrl: presence.avatarUrl, canEdit: presence.canEdit
-          }).then(syncPresence).catch(() => handlers.onStatus('reconnecting'));
+          }).then(syncPresence).catch((error) => { lastChannelFailure = 'error'; lastChannelError = String(error?.message || 'Realtime presence authorization failed.'); publishStatus(); });
         }
-        if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') handlers.onStatus('error');
-        if (status === 'CLOSED') handlers.onStatus('disconnected');
+        if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') { lastChannelFailure = 'error'; lastChannelError = String(error?.message || (status === 'TIMED_OUT' ? 'Realtime channel subscription timed out.' : 'Realtime channel authorization failed.')); }
+        if (status === 'CLOSED') { lastChannelFailure = 'disconnected'; lastChannelError = 'Realtime channel closed.'; }
+        realtimeDiagnostic('subscription-status', { ...diagnosticContext, channel: `${topic}:presence`, status, error: error ? { message: String(error.message || error), code: error.code || null, reason: error.reason || null } : null });
         publishStatus();
       });
 
     return {
       sendElements: async (elements: readonly ExcalidrawElement[]) => {
-        if (closed || !editReady || !elements.length) return;
+        if (closed || !elements.length) return;
+        realtimeDiagnostic('publish-attempt', { ...diagnosticContext, eventName: 'elements', count: elements.length, operationIds: elements.map((element) => element.id), editReady });
+        if (!editReady) {
+          const latest = new Map(pendingElements.map((element) => [element.id, element]));
+          for (const element of elements) latest.set(element.id, element);
+          pendingElements = Array.from(latest.values());
+          return;
+        }
         const status = await editChannel.send({
           type: 'broadcast', event: 'elements', payload: { senderId: presence.userId, elements }
         });
-        if (status !== 'ok') handlers.onStatus('reconnecting');
+        realtimeDiagnostic('publish-result', { ...diagnosticContext, eventName: 'elements', count: elements.length, operationIds: elements.map((element) => element.id), status });
+        if (status !== 'ok') { lastChannelFailure = 'error'; lastChannelError = `Realtime rejected the drawing broadcast (${status}).`; handlers.onStatus('error', lastChannelError); }
       },
       sendCanvasState: async (state: Record<string, unknown>) => {
-        if (closed || !editReady) return;
+        if (closed) return;
+        if (!editReady) { pendingCanvasState = state; return; }
         const status = await editChannel.send({
           type: 'broadcast', event: 'canvas_state', payload: { senderId: presence.userId, state }
         });
-        if (status !== 'ok') handlers.onStatus('reconnecting');
+        realtimeDiagnostic('publish-result', { ...diagnosticContext, eventName: 'canvas_state', status });
+        if (status !== 'ok') { lastChannelFailure = 'error'; lastChannelError = `Realtime rejected the board settings broadcast (${status}).`; handlers.onStatus('error', lastChannelError); }
       },
       sendCursor: (x: number, y: number) => {
         if (closed || !presenceReady || Date.now() - lastCursorBroadcast < 80) return;
@@ -251,7 +301,7 @@ export const whiteboardService = {
         void presenceChannel.send({ type: 'broadcast', event: 'cursor', payload: {
           senderId: presence.userId, cursor: { x, y },
           participant: { userId: presence.userId, displayName: presence.displayName, avatarUrl: presence.avatarUrl, canEdit: presence.canEdit }
-        } }).then((status) => { if (status !== 'ok') handlers.onStatus('reconnecting'); });
+        } }).then((status) => { if (status !== 'ok') { lastChannelFailure = 'error'; lastChannelError = `Realtime rejected the cursor broadcast (${status}).`; handlers.onStatus('error', lastChannelError); } });
       },
       close: () => {
         closed = true;

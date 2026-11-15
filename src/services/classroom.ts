@@ -78,6 +78,9 @@ export const classroomService = {
   setCodeAccess(id: string, userId: string, canEdit: boolean) {
     return request<{ userId: string; canEditCode: boolean }>(`/${encodeURIComponent(id)}/members/${encodeURIComponent(userId)}/code-access`, { method: 'PATCH', body: JSON.stringify({ canEdit }) });
   },
+  setBoardAccess(id: string, userId: string, canEdit: boolean) {
+    return request<{ userId: string; canEditBoard: boolean }>(`/${encodeURIComponent(id)}/members/${encodeURIComponent(userId)}/board-access`, { method: 'PATCH', body: JSON.stringify({ canEdit }) });
+  },
   saveAnnotations(id: string, annotations: ScreenAnnotation[], expectedVersion: number) {
     return request<{ annotations: ScreenAnnotation[]; version: number }>(`/${encodeURIComponent(id)}/annotations`, { method: 'PATCH', body: JSON.stringify({ annotations, expectedVersion }) });
   }

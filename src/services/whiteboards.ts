@@ -192,7 +192,51 @@ export const whiteboardService = {
     let previousReady = false;
     let lastChannelFailure: 'error' | 'disconnected' | null = null;
     let lastChannelError = '';
-    let pendingElements: ExcalidrawElement[] = [];
+    // Pointer movement can produce dozens of updates per second for the same
+    // Excalidraw element. Keep only its newest full scene value and serialize
+    // broadcasts so intermediate packets cannot outrun or replace the final path.
+    const pendingElements = new Map<string, ExcalidrawElement>();
+    let elementFlushTimer: number | null = null;
+    let elementFlushInFlight = false;
+    let elementRetryCount = 0;
+    const queueElements = (elements: readonly ExcalidrawElement[]) => {
+      for (const element of elements) pendingElements.set(element.id, element);
+      if (elementFlushTimer !== null || elementFlushInFlight || !editReady || closed) return;
+      // Coalesce high-frequency pointer samples into a smooth ~20fps stream.
+      elementFlushTimer = window.setTimeout(() => { elementFlushTimer = null; void flushElements(); }, 50);
+    };
+    const flushElements = async () => {
+      if (closed || !editReady || elementFlushInFlight || !pendingElements.size) return;
+      elementFlushInFlight = true;
+      const batch: ExcalidrawElement[] = [];
+      let bytes = 0;
+      for (const [id, element] of pendingElements) {
+        const size = new TextEncoder().encode(JSON.stringify(element)).length;
+        if (batch.length && bytes + size > 200_000) break;
+        batch.push(element); bytes += size; pendingElements.delete(id);
+      }
+      try {
+        const status = await editChannel.send({ type: 'broadcast', event: 'elements', payload: { senderId: presence.userId, elements: batch } });
+        realtimeDiagnostic('publish-result', { ...diagnosticContext, eventName: 'elements', count: batch.length, operationIds: batch.map((element) => element.id), status });
+        if (status !== 'ok') {
+          for (const element of batch) if (!pendingElements.has(element.id)) pendingElements.set(element.id, element);
+          elementRetryCount++;
+          lastChannelFailure = 'error'; lastChannelError = `Realtime rejected the drawing broadcast (${status}).`;
+          handlers.onStatus('error', lastChannelError);
+        } else { elementRetryCount = 0; lastChannelFailure = null; lastChannelError = ''; }
+      } catch (error) {
+        for (const element of batch) if (!pendingElements.has(element.id)) pendingElements.set(element.id, element);
+        elementRetryCount++;
+        lastChannelFailure = 'error'; lastChannelError = error instanceof Error ? error.message : 'Realtime drawing broadcast failed.';
+        handlers.onStatus('error', lastChannelError);
+      } finally {
+        elementFlushInFlight = false;
+        if (pendingElements.size && editReady && !closed) {
+          const delay = lastChannelFailure ? Math.min(2000, 250 * (2 ** Math.min(elementRetryCount - 1, 3))) : 0;
+          elementFlushTimer = window.setTimeout(() => { elementFlushTimer = null; void flushElements(); }, delay);
+        }
+      }
+    };
     let pendingCanvasState: Record<string, unknown> | null = null;
     let lastCursorBroadcast = 0;
     const publishStatus = () => {
@@ -202,11 +246,7 @@ export const whiteboardService = {
         lastChannelFailure = null;
         lastChannelError = '';
         handlers.onStatus('connected');
-        if (pendingElements.length) {
-          const pending = pendingElements; pendingElements = [];
-          void editChannel.send({ type: 'broadcast', event: 'elements', payload: { senderId: presence.userId, elements: pending } })
-            .then((status) => { realtimeDiagnostic('publish-queued-elements', { ...diagnosticContext, count: pending.length, operationIds: pending.map((element) => element.id), status }); if (status !== 'ok') { pendingElements = pending; handlers.onStatus('reconnecting'); } });
-        }
+        if (pendingElements.size) queueElements([]);
         if (pendingCanvasState) {
           const state = pendingCanvasState; pendingCanvasState = null;
           void editChannel.send({ type: 'broadcast', event: 'canvas_state', payload: { senderId: presence.userId, state } })
@@ -274,17 +314,7 @@ export const whiteboardService = {
       sendElements: async (elements: readonly ExcalidrawElement[]) => {
         if (closed || !elements.length) return;
         realtimeDiagnostic('publish-attempt', { ...diagnosticContext, eventName: 'elements', count: elements.length, operationIds: elements.map((element) => element.id), editReady });
-        if (!editReady) {
-          const latest = new Map(pendingElements.map((element) => [element.id, element]));
-          for (const element of elements) latest.set(element.id, element);
-          pendingElements = Array.from(latest.values());
-          return;
-        }
-        const status = await editChannel.send({
-          type: 'broadcast', event: 'elements', payload: { senderId: presence.userId, elements }
-        });
-        realtimeDiagnostic('publish-result', { ...diagnosticContext, eventName: 'elements', count: elements.length, operationIds: elements.map((element) => element.id), status });
-        if (status !== 'ok') { lastChannelFailure = 'error'; lastChannelError = `Realtime rejected the drawing broadcast (${status}).`; handlers.onStatus('error', lastChannelError); }
+        queueElements(elements);
       },
       sendCanvasState: async (state: Record<string, unknown>) => {
         if (closed) return;
@@ -305,6 +335,7 @@ export const whiteboardService = {
       },
       close: () => {
         closed = true;
+        if (elementFlushTimer !== null) window.clearTimeout(elementFlushTimer);
         void Promise.all([db.removeChannel(editChannel), db.removeChannel(presenceChannel)]);
         handlers.onPresence([]);
         handlers.onStatus('disconnected');

@@ -3,7 +3,7 @@ import { Excalidraw, convertToExcalidrawElements, exportToBlob, exportToSvg, ser
 import type { ExcalidrawImperativeAPI } from '@excalidraw/excalidraw/types';
 import type { ExcalidrawElement } from '@excalidraw/excalidraw/element/types';
 import '@excalidraw/excalidraw/index.css';
-import { ArrowLeft, Check, Clipboard, Code2, Copy, Download, ExternalLink, FileJson2, FileText, Image, Loader2, LockKeyhole, Pencil, Plus, Printer, Search, Share2, Table2, Trash2, Users, X } from 'lucide-react';
+import { ArrowLeft, Check, Clipboard, Code2, Copy, Download, ExternalLink, FileJson2, FileText, Image, Loader2, LockKeyhole, Pencil, Plus, Printer, Search, Share2, Table2, Trash2, Users, X, Eraser, MousePointer2 } from 'lucide-react';
 import type { UserProfile } from '../../types';
 import { supabase } from '../../services/supabase';
 import { whiteboardService, type WhiteboardPresence, type WhiteboardRecord } from '../../services/whiteboards';
@@ -15,6 +15,7 @@ type NetworkState = 'connecting' | 'connected' | 'reconnecting' | 'disconnected'
 type BoardInsertDialog = { kind: 'equation' | 'code' | 'table' | 'rename'; title?: string };
 const LOCAL_EXCALIDRAW_UI_OPTIONS = { tools: { image: true } };
 const CLOUD_EXCALIDRAW_UI_OPTIONS = { tools: { image: false } };
+const BOARD_COLORS = ['#111827', '#dc2626', '#ea580c', '#ca8a04', '#16a34a', '#0284c7', '#4f46e5', '#9333ea'];
 const StableExcalidraw = React.memo(Excalidraw);
 
 function newer(incoming: ExcalidrawElement, current?: ExcalidrawElement) {
@@ -91,12 +92,22 @@ export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn, class
   const [insertDialog, setInsertDialog] = useState<BoardInsertDialog | null>(null);
   const [dialogValue, setDialogValue] = useState('');
   const [tableSize, setTableSize] = useState({ rows: '3', columns: '3' });
+  const [boardColor, setBoardColor] = useState('#111827');
+  const [boardWidth, setBoardWidth] = useState(2);
   const apiRef = useRef<ExcalidrawImperativeAPI | null>(null);
   const sceneChangeHandlerRef = useRef<(next: readonly ExcalidrawElement[], appState: any, files?: Record<string, unknown>) => void>(() => {});
   const stableSceneChange = useCallback((next: readonly ExcalidrawElement[], appState: any, files?: Record<string, unknown>) => sceneChangeHandlerRef.current(next, appState, files), []);
   const bindExcalidrawApi = useCallback((api: ExcalidrawImperativeAPI) => { apiRef.current = api; }, []);
+  const setBoardTool = (type: 'freedraw' | 'eraser' | 'selection') => apiRef.current?.setActiveTool({ type } as any);
+  const setBoardStroke = (color: string, width = boardWidth) => {
+    setBoardColor(color); setBoardWidth(width);
+    apiRef.current?.updateScene({ appState: { currentItemStrokeColor: color, currentItemStrokeWidth: width } as any });
+  };
   const elementsRef = useRef<ExcalidrawElement[]>([]);
-  const previousRef = useRef<Map<string, ExcalidrawElement>>(new Map());
+  // Excalidraw can mutate a free-draw element's points in place while the
+  // pointer moves. Keep detached fingerprints so those changes remain visible
+  // to the diff and get broadcast after the first point.
+  const previousRef = useRef<Map<string, string>>(new Map());
   const applyingRemoteRef = useRef(false);
   const saveTimerRef = useRef<number | undefined>(undefined);
   const canvasTimerRef = useRef<number | undefined>(undefined);
@@ -139,7 +150,7 @@ export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn, class
     channelRef.current?.close(); channelRef.current = null;
     setSelected(null); setCloudDraft(null); setLocalSelected(board); setCanEdit(true); setElements(board.elements || []);
     elementsRef.current = board.elements || [];
-    previousRef.current = new Map(elementsRef.current.map((element) => [element.id, element]));
+    previousRef.current = new Map(elementsRef.current.map((element) => [element.id, JSON.stringify(element)]));
     canvasStateRef.current = board.appState || {};
     setPresence([]); setCursors({}); setNetwork('disconnected'); setSaveState('saved'); setError(''); setShareUrl('');
     const url = new URL(window.location.href);
@@ -202,7 +213,7 @@ export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn, class
     setLocalSelected(null); setCloudDraft(cachedDraft || null); setSelected(fullBoard); setCanEdit(access.canEdit); setElements(data);
     canvasStateRef.current = cachedDraft && Date.parse(cachedDraft.updated_at) > Date.parse(fullBoard.updated_at)
       ? cachedDraft.appState : fullBoard.canvas_state || {};
-    elementsRef.current = data; previousRef.current = new Map(data.map((element) => [element.id, element]));
+    elementsRef.current = data; previousRef.current = new Map(data.map((element) => [element.id, JSON.stringify(element)]));
     setPresence([]); setCursors({}); setNetwork('connecting'); setSaveState(cachedDraft ? 'unsaved' : 'saved'); setError(''); setShareUrl('');
     const url = new URL(window.location.href);
     url.searchParams.set('meetBoard', fullBoard.id);
@@ -223,7 +234,7 @@ export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn, class
         if (import.meta.env.DEV) console.info('[NEXORA Smart Board Realtime]', JSON.stringify({ event: 'render-apply', userId: profile.id, classroomId: classroomId || null, meetingId: meetingId || null, boardId: fullBoard.id, senderId, count: updates.length, operationIds: updates.map((element) => element.id), changed: result.changed }));
         if (!result.changed) return;
         elementsRef.current = result.elements;
-        previousRef.current = new Map(result.elements.map((element) => [element.id, element]));
+        previousRef.current = new Map(result.elements.map((element) => [element.id, JSON.stringify(element)]));
         setElements(result.elements);
         applyingRemoteRef.current = true;
         apiRef.current?.updateScene({ elements: result.elements });
@@ -256,7 +267,7 @@ export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn, class
           void Promise.all([whiteboardService.loadElements(fullBoard.id), whiteboardService.getBoard(fullBoard.id), smartBoardLocal.getCloudDraft(fullBoard.id)]).then(async ([latest, currentBoard, draft]) => {
             const result = mergeElements(elementsRef.current, latest);
             if (result.changed) {
-              elementsRef.current = result.elements; previousRef.current = new Map(result.elements.map((element) => [element.id, element]));
+              elementsRef.current = result.elements; previousRef.current = new Map(result.elements.map((element) => [element.id, JSON.stringify(element)]));
               setElements(result.elements); applyingRemoteRef.current = true; apiRef.current?.updateScene({ elements: result.elements });
               window.setTimeout(() => { applyingRemoteRef.current = false; }, 0);
             }
@@ -397,7 +408,7 @@ export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn, class
     const scene = [...next];
     if (applyingRemoteRef.current) {
       elementsRef.current = scene;
-      previousRef.current = new Map(scene.map((item) => [item.id, item]));
+      previousRef.current = new Map(scene.map((item) => [item.id, JSON.stringify(item)]));
       return;
     }
     const isLocalBoard = Boolean(localSelected);
@@ -418,9 +429,9 @@ export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn, class
       }, 750);
     }
     const previous = previousRef.current;
-    const changed = scene.filter((element) => JSON.stringify(element) !== JSON.stringify(previous.get(element.id)));
+    const changed = scene.filter((element) => JSON.stringify(element) !== previous.get(element.id));
     elementsRef.current = scene;
-    previousRef.current = new Map(scene.map((item) => [item.id, item]));
+    previousRef.current = new Map(scene.map((item) => [item.id, JSON.stringify(item)]));
     setElements(scene);
     if (isLocalBoard && localSelected) {
       const appSnapshot = {
@@ -626,6 +637,18 @@ export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn, class
     </header>
     {error && <div role="alert" className="mx-3 mt-3 flex items-start justify-between gap-2 rounded-xl border border-amber-700/50 bg-amber-950/40 px-3 py-2 text-xs text-amber-200"><span>{error}</span><button onClick={() => setError('')} aria-label="Dismiss error"><X size={14} /></button></div>}
     {shareUrl && <div className="mx-3 mt-3 flex items-center gap-2 rounded-xl border border-cyan-900/50 bg-cyan-950/30 px-3 py-2 text-xs text-cyan-100"><Check size={14} /><span className="min-w-0 flex-1 truncate">Sign-in protected link copied: {shareUrl}</span><button onClick={() => void navigator.clipboard.writeText(shareUrl)} aria-label="Copy share link" className="rounded p-1 hover:bg-slate-800"><Clipboard size={14} /></button></div>}
+    {classroomBoardId && <div className="sticky top-0 z-20 flex flex-wrap items-center gap-2 border-b border-slate-700 bg-slate-900/95 px-3 py-2 shadow backdrop-blur" aria-label="Smart Board drawing tools">
+      <span className="mr-1 text-[10px] font-bold uppercase tracking-wide text-slate-400">Board tools</span>
+      <button disabled={!canEdit} onClick={() => setBoardTool('freedraw')} title="Pen" aria-label="Pen" className="inline-flex items-center gap-1 rounded-lg border border-cyan-700 bg-cyan-950/60 px-3 py-2 text-xs font-semibold text-cyan-100 disabled:opacity-40"><Pencil size={14}/>Pen</button>
+      <button disabled={!canEdit} onClick={() => setBoardTool('eraser')} title="Eraser" aria-label="Eraser" className="inline-flex items-center gap-1 rounded-lg border border-slate-700 px-3 py-2 text-xs text-slate-200 disabled:opacity-40"><Eraser size={14}/>Erase</button>
+      <button disabled={!canEdit} onClick={() => setBoardTool('selection')} title="Select and move" aria-label="Select and move" className="inline-flex items-center gap-1 rounded-lg border border-slate-700 px-3 py-2 text-xs text-slate-200 disabled:opacity-40"><MousePointer2 size={14}/>Select</button>
+      <span className="mx-1 h-6 border-l border-slate-700" />
+      <span className="text-[10px] text-slate-400">Color</span>
+      {BOARD_COLORS.map((color) => <button key={color} disabled={!canEdit} onClick={() => setBoardStroke(color)} title={`Pen color ${color}`} aria-label={`Pen color ${color}`} aria-pressed={boardColor === color} className={`h-7 w-7 rounded-full border-2 disabled:opacity-40 ${boardColor === color ? 'border-white ring-2 ring-cyan-400' : 'border-slate-600'}`} style={{ backgroundColor: color }} />)}
+      <span className="mx-1 h-6 border-l border-slate-700" />
+      <span className="text-[10px] text-slate-400">Pen size</span>
+      {[2, 4, 8].map((width) => <button key={width} disabled={!canEdit} onClick={() => setBoardStroke(boardColor, width)} aria-label={`Pen size ${width}`} aria-pressed={boardWidth === width} className={`rounded-lg border px-2.5 py-1.5 text-xs disabled:opacity-40 ${boardWidth === width ? 'border-cyan-500 bg-cyan-950 text-cyan-100' : 'border-slate-700 text-slate-300'}`}>{width}px</button>)}
+    </div>}
     <div className="relative min-h-[560px] flex-1 bg-white [&_.excalidraw]:h-full [&_.excalidraw]:min-h-[560px] [&_.excalidraw__canvas]:touch-none" onPointerMove={(event) => {
       if (!channelRef.current) return;
       const box = event.currentTarget.getBoundingClientRect();

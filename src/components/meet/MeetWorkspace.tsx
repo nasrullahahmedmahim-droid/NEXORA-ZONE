@@ -110,6 +110,8 @@ export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn, class
   const previousRef = useRef<Map<string, string>>(new Map());
   const applyingRemoteRef = useRef(false);
   const saveTimerRef = useRef<number | undefined>(undefined);
+  const pendingCloudSaveRef = useRef<Map<string, Map<string, ExcalidrawElement>>>(new Map());
+  const activeCloudBoardIdRef = useRef<string | null>(null);
   const canvasTimerRef = useRef<number | undefined>(undefined);
   const cursorTimerRef = useRef<number | undefined>(undefined);
   const cursorQueuedRef = useRef<{ x: number; y: number } | null>(null);
@@ -141,13 +143,59 @@ export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn, class
     finally { setBusy(false); }
   }, [isSignedIn]);
 
+  const flushCloudSave = useCallback(async (boardId: string) => {
+    const pending = pendingCloudSaveRef.current.get(boardId);
+    if (!pending?.size) return;
+    window.clearTimeout(saveTimerRef.current);
+    saveTimerRef.current = undefined;
+    const batch = Array.from(pending.values());
+    if (import.meta.env.DEV) console.info('[NEXORA-BOARD-SAVE]', JSON.stringify({ event: 'start', userId: profile.id, classroomId: classroomId || null, liveSessionId: classroomId || null, boardId, elementCount: batch.length }));
+    if (activeCloudBoardIdRef.current === boardId) setSaveState('saving');
+    try {
+      for (let index = 0; index < batch.length; index += 100) {
+        await whiteboardService.saveElements(boardId, batch.slice(index, index + 100));
+      }
+      for (const element of batch) if (pending.get(element.id) === element) pending.delete(element.id);
+      if (!pending.size) pendingCloudSaveRef.current.delete(boardId);
+      if (activeCloudBoardIdRef.current === boardId) {
+        setSaveState('saved'); setSavedAt(new Date().toISOString());
+        setBoards((current) => current.map((board) => board.id === boardId ? { ...board, updated_at: new Date().toISOString() } : board));
+      }
+      if (import.meta.env.DEV) console.info('[NEXORA-BOARD-SAVE]', JSON.stringify({ event: 'complete', userId: profile.id, classroomId: classroomId || null, liveSessionId: classroomId || null, boardId, savedCount: batch.length, remainingCount: pending.size }));
+      if (pending.size && activeCloudBoardIdRef.current === boardId) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = window.setTimeout(() => void flushCloudSave(boardId), 0);
+      }
+    } catch (cause) {
+      if (import.meta.env.DEV) console.warn('[NEXORA-BOARD-SAVE]', JSON.stringify({ event: 'failed', userId: profile.id, classroomId: classroomId || null, liveSessionId: classroomId || null, boardId, message: cause instanceof Error ? cause.message : 'Cloud save failed.' }));
+      if (activeCloudBoardIdRef.current === boardId) {
+        setSaveState('error'); setError(cause instanceof Error ? cause.message : 'Cloud save failed. Your changes remain queued for retry.');
+      }
+    }
+  }, [profile.id, classroomId]);
+
+  const scheduleCloudSave = useCallback((boardId: string) => {
+    window.clearTimeout(saveTimerRef.current);
+    saveTimerRef.current = window.setTimeout(() => void flushCloudSave(boardId), 750);
+  }, [flushCloudSave]);
+
   useEffect(() => { void refreshLocalBoards(); }, [refreshLocalBoards]);
   useEffect(() => { if (isSignedIn && showCloudBoards) void refreshBoards(); }, [isSignedIn, showCloudBoards, refreshBoards]);
+  useEffect(() => {
+    if (!import.meta.env.DEV) return;
+    console.info('[NEXORA-BOARD]', JSON.stringify({ event: 'component-mounted', userId: profile.id, classroomId: classroomId || null, liveSessionId: classroomId || null, boardId: classroomBoardId || null }));
+    return () => console.info('[NEXORA-BOARD]', JSON.stringify({ event: 'component-unmounted', userId: profile.id, classroomId: classroomId || null, liveSessionId: classroomId || null, boardId: classroomBoardId || null }));
+  }, [profile.id, classroomId, classroomBoardId]);
 
   const openLocalBoard = useCallback(async (id: string) => {
+    const generation = ++openBoardGenerationRef.current;
+    const previousBoardId = activeCloudBoardIdRef.current;
+    if (previousBoardId) await flushCloudSave(previousBoardId);
     const board = await smartBoardLocal.get(id);
+    if (generation !== openBoardGenerationRef.current) return;
     if (!board) { setError('This local board could not be recovered from this browser.'); return; }
     channelRef.current?.close(); channelRef.current = null;
+    activeCloudBoardIdRef.current = null;
     setSelected(null); setCloudDraft(null); setLocalSelected(board); setCanEdit(true); setElements(board.elements || []);
     elementsRef.current = board.elements || [];
     previousRef.current = new Map(elementsRef.current.map((element) => [element.id, JSON.stringify(element)]));
@@ -156,7 +204,7 @@ export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn, class
     const url = new URL(window.location.href);
     url.searchParams.set('smartBoard', board.id); url.searchParams.delete('meetBoard'); url.searchParams.delete('meetShare');
     window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
-  }, []);
+  }, [flushCloudSave]);
 
   const createLocalBoard = async () => {
     setBusy(true); setError('');
@@ -199,6 +247,8 @@ export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn, class
 
   const openBoard = useCallback(async (board: WhiteboardRecord, shareToken?: string, classroomEdit?: boolean) => {
     const generation = ++openBoardGenerationRef.current;
+    const previousBoardId = activeCloudBoardIdRef.current;
+    if (previousBoardId) await flushCloudSave(previousBoardId);
     if (shareToken) await whiteboardService.acceptShare(shareToken);
     const fullBoard = await whiteboardService.getBoard(board.id);
     const access = await whiteboardService.getAccess(fullBoard.id, profile.id);
@@ -210,10 +260,13 @@ export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn, class
     await whiteboardService.prepareRealtimeAuth(profile.id);
     if (generation !== openBoardGenerationRef.current) return;
     channelRef.current?.close(); channelRef.current = null;
+    activeCloudBoardIdRef.current = fullBoard.id;
+    if (pendingCloudSaveRef.current.get(fullBoard.id)?.size) scheduleCloudSave(fullBoard.id);
     setLocalSelected(null); setCloudDraft(cachedDraft || null); setSelected(fullBoard); setCanEdit(access.canEdit); setElements(data);
     canvasStateRef.current = cachedDraft && Date.parse(cachedDraft.updated_at) > Date.parse(fullBoard.updated_at)
       ? cachedDraft.appState : fullBoard.canvas_state || {};
     elementsRef.current = data; previousRef.current = new Map(data.map((element) => [element.id, JSON.stringify(element)]));
+    if (import.meta.env.DEV) console.info('[NEXORA-SESSION]', JSON.stringify({ event: 'scene-restored', userId: profile.id, classroomId: classroomId || null, liveSessionId: classroomId || null, boardId: fullBoard.id, source: cachedDraft ? 'cloud-plus-local-draft' : 'cloud', elementCount: data.length }));
     setPresence([]); setCursors({}); setNetwork('connecting'); setSaveState(cachedDraft ? 'unsaved' : 'saved'); setError(''); setShareUrl('');
     const url = new URL(window.location.href);
     url.searchParams.set('meetBoard', fullBoard.id);
@@ -226,6 +279,7 @@ export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn, class
       userId: profile.id, displayName: profile.displayName || 'Student', avatarUrl: profile.avatarUrl || '', canEdit: access.canEdit
     }, {
       onElements: (updates, senderId) => {
+        if (generation !== openBoardGenerationRef.current || activeCloudBoardIdRef.current !== fullBoard.id) return;
         if (senderId === profile.id) return;
         // Excalidraw can extend a free-draw element's points during an active
         // gesture before bumping its version. Realtime order is serialized by
@@ -241,20 +295,23 @@ export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn, class
         window.setTimeout(() => { applyingRemoteRef.current = false; }, 0);
         setSaveState('saved');
       },
-      onCanvasState: (state) => {
+      onCanvasState: (state, senderId) => {
+        if (generation !== openBoardGenerationRef.current || activeCloudBoardIdRef.current !== fullBoard.id || senderId === profile.id) return;
         canvasStateRef.current = state;
         setSelected((current) => current ? { ...current, canvas_state: state } : current);
         applyingRemoteRef.current = true;
         apiRef.current?.updateScene({ appState: state as any });
         window.setTimeout(() => { applyingRemoteRef.current = false; }, 0);
       },
-      onCursor: (cursor) => setCursors((current) => ({ ...current, [cursor.userId]: cursor })),
+      onCursor: (cursor) => { if (generation === openBoardGenerationRef.current && activeCloudBoardIdRef.current === fullBoard.id) setCursors((current) => ({ ...current, [cursor.userId]: cursor })); },
       onPresence: (users) => {
+        if (generation !== openBoardGenerationRef.current || activeCloudBoardIdRef.current !== fullBoard.id) return;
         setPresence(users);
         const active = new Set(users.map((user) => user.userId));
         setCursors((current) => Object.fromEntries(Object.entries(current).filter(([userId]) => active.has(userId))));
       },
       onStatus: (status, detail) => {
+        if (generation !== openBoardGenerationRef.current || activeCloudBoardIdRef.current !== fullBoard.id) return;
         setNetwork(status);
         if (status === 'connected') setError((current) => current.startsWith('Supabase Realtime is denying this private board channel.') ? '' : current);
         if (status === 'error') {
@@ -265,6 +322,7 @@ export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn, class
         }
         if (status === 'connected') {
           void Promise.all([whiteboardService.loadElements(fullBoard.id), whiteboardService.getBoard(fullBoard.id), smartBoardLocal.getCloudDraft(fullBoard.id)]).then(async ([latest, currentBoard, draft]) => {
+            if (generation !== openBoardGenerationRef.current || activeCloudBoardIdRef.current !== fullBoard.id) return;
             const result = mergeElements(elementsRef.current, latest);
             if (result.changed) {
               elementsRef.current = result.elements; previousRef.current = new Map(result.elements.map((element) => [element.id, JSON.stringify(element)]));
@@ -274,12 +332,16 @@ export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn, class
             if (draft) {
               const cloudById = new Map(latest.map((element) => [element.id, element]));
               const pending = draft.elements.filter((element) => newer(element, cloudById.get(element.id)));
-              for (let index = 0; index < pending.length; index += 100) await whiteboardService.saveElements(fullBoard.id, pending.slice(index, index + 100));
+              for (let index = 0; index < pending.length; index += 100) {
+                if (generation !== openBoardGenerationRef.current || activeCloudBoardIdRef.current !== fullBoard.id) return;
+                await whiteboardService.saveElements(fullBoard.id, pending.slice(index, index + 100));
+              }
               const localCanvasIsNewer = Date.parse(draft.updated_at) > Date.parse(currentBoard.updated_at);
               if (localCanvasIsNewer) await whiteboardService.saveCanvasState(fullBoard.id, draft.appState);
               setCloudDraft(draft);
               if (pending.length || localCanvasIsNewer) { setSaveState('saved'); setSavedAt(new Date().toISOString()); }
             }
+            if (generation !== openBoardGenerationRef.current || activeCloudBoardIdRef.current !== fullBoard.id) return;
             canvasStateRef.current = draft && Date.parse(draft.updated_at) > Date.parse(currentBoard.updated_at)
               ? draft.appState : currentBoard.canvas_state || {};
             setSelected({ ...currentBoard, canvas_state: canvasStateRef.current });
@@ -290,7 +352,7 @@ export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn, class
       }
     }, { classroomId, meetingId });
     channelRef.current = handle;
-  }, [profile.id, profile.displayName, profile.avatarUrl, classroomId, meetingId]);
+  }, [profile.id, profile.displayName, profile.avatarUrl, classroomId, meetingId, flushCloudSave, scheduleCloudSave]);
 
   useEffect(() => {
     if (!isSignedIn || !classroomBoardId) return;
@@ -361,6 +423,9 @@ export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn, class
 
   const persist = useCallback((boardId: string, changed: ExcalidrawElement[]) => {
     if (!changed.length) return;
+    if (new TextEncoder().encode(JSON.stringify(elementsRef.current)).length > 900_000) {
+      setSaveState('error'); setError('This board is over the cloud scene limit. Remove large embedded content before saving.'); return;
+    }
     setSaveState('unsaved');
     let realtimeBatch: ExcalidrawElement[] = [];
     for (const element of changed) {
@@ -372,19 +437,12 @@ export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn, class
       } else realtimeBatch = nextBatch;
     }
     if (realtimeBatch.length) void channelRef.current?.sendElements(realtimeBatch);
-    window.clearTimeout(saveTimerRef.current);
-    saveTimerRef.current = window.setTimeout(async () => {
-      setSaveState('saving');
-      try {
-        const latest = elementsRef.current;
-        const encodedSize = new TextEncoder().encode(JSON.stringify(latest)).length;
-        if (encodedSize > 900_000) throw new Error('This board is over the cloud scene limit. Remove large embedded images before saving.');
-        for (let index = 0; index < changed.length; index += 100) await whiteboardService.saveElements(boardId, changed.slice(index, index + 100));
-        setSaveState('saved'); setSavedAt(new Date().toISOString());
-        setBoards((current) => current.map((board) => board.id === boardId ? { ...board, updated_at: new Date().toISOString() } : board));
-      } catch (cause) { setSaveState('error'); setError(cause instanceof Error ? cause.message : 'Cloud save failed. Your changes remain on this screen; reconnect and retry.'); }
-    }, 750);
-  }, []);
+    const queue = pendingCloudSaveRef.current.get(boardId) || new Map<string, ExcalidrawElement>();
+    for (const element of changed) queue.set(element.id, JSON.parse(JSON.stringify(element)) as ExcalidrawElement);
+    pendingCloudSaveRef.current.set(boardId, queue);
+    if (import.meta.env.DEV) console.info('[NEXORA-BOARD-SAVE]', JSON.stringify({ event: 'queue', userId: profile.id, classroomId: classroomId || null, liveSessionId: classroomId || null, boardId, changedCount: changed.length, queuedCount: queue.size }));
+    scheduleCloudSave(boardId);
+  }, [scheduleCloudSave, profile.id, classroomId]);
 
   const persistLocal = useCallback((board: LocalSmartBoard) => {
     const updated = { ...board, updated_at: new Date().toISOString() };
@@ -460,6 +518,9 @@ export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn, class
     openBoardGenerationRef.current++;
     const pendingLocal = pendingLocalSceneRef.current;
     if (pendingLocal) { void smartBoardLocal.save(pendingLocal); pendingLocalSceneRef.current = null; }
+    const closingBoardId = activeCloudBoardIdRef.current;
+    if (closingBoardId) void flushCloudSave(closingBoardId);
+    activeCloudBoardIdRef.current = null;
     channelRef.current?.close(); channelRef.current = null;
     window.clearTimeout(saveTimerRef.current);
     setSelected(null); setLocalSelected(null); setCloudDraft(null); setElements(null); setPresence([]); setCursors({}); setNetwork('disconnected'); setShareUrl(''); setError('');
@@ -562,6 +623,8 @@ export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn, class
       if (new TextEncoder().encode(JSON.stringify(scene)).length > 900_000) throw new Error('This board is over the cloud scene limit. Remove large embedded content before saving.');
       for (let index = 0; index < scene.length; index += 100) await whiteboardService.saveElements(selected.id, scene.slice(index, index + 100));
       await whiteboardService.saveCanvasState(selected.id, canvasStateRef.current);
+      pendingCloudSaveRef.current.delete(selected.id);
+      window.clearTimeout(saveTimerRef.current);
       setSaveState('saved'); setSavedAt(new Date().toISOString());
     } catch (cause) { setSaveState('error'); setError(cause instanceof Error ? cause.message : 'Cloud save failed.'); }
   };

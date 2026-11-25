@@ -26,7 +26,7 @@ function client() {
 }
 
 function realtimeDiagnostic(event: string, details: Record<string, unknown>) {
-  if (import.meta.env.DEV) console.info('[NEXORA Smart Board Realtime]', JSON.stringify({ event, time: new Date().toISOString(), ...details }));
+  if (import.meta.env.DEV) console.info('[NEXORA-REALTIME]', JSON.stringify({ event, time: new Date().toISOString(), ...details }));
 }
 
 function messageOf(error: unknown): string {
@@ -196,6 +196,7 @@ export const whiteboardService = {
     // Excalidraw element. Keep only its newest full scene value and serialize
     // broadcasts so intermediate packets cannot outrun or replace the final path.
     const pendingElements = new Map<string, ExcalidrawElement>();
+    const seenEventIds = new Set<string>();
     let elementFlushTimer: number | null = null;
     let elementFlushInFlight = false;
     let elementRetryCount = 0;
@@ -216,8 +217,9 @@ export const whiteboardService = {
         batch.push(element); bytes += size; pendingElements.delete(id);
       }
       try {
-        const status = await editChannel.send({ type: 'broadcast', event: 'elements', payload: { senderId: presence.userId, elements: batch } });
-        realtimeDiagnostic('publish-result', { ...diagnosticContext, eventName: 'elements', count: batch.length, operationIds: batch.map((element) => element.id), status });
+        const eventId = crypto.randomUUID();
+        const status = await editChannel.send({ type: 'broadcast', event: 'elements', payload: { eventId, boardId, senderId: presence.userId, elements: batch } });
+        realtimeDiagnostic('publish-result', { ...diagnosticContext, eventName: 'elements', eventId, count: batch.length, operationIds: batch.map((element) => element.id), status });
         if (status !== 'ok') {
           for (const element of batch) if (!pendingElements.has(element.id)) pendingElements.set(element.id, element);
           elementRetryCount++;
@@ -249,7 +251,7 @@ export const whiteboardService = {
         if (pendingElements.size) queueElements([]);
         if (pendingCanvasState) {
           const state = pendingCanvasState; pendingCanvasState = null;
-          void editChannel.send({ type: 'broadcast', event: 'canvas_state', payload: { senderId: presence.userId, state } })
+        void editChannel.send({ type: 'broadcast', event: 'canvas_state', payload: { eventId: crypto.randomUUID(), boardId, senderId: presence.userId, state } })
             .then((status) => { if (status !== 'ok') { pendingCanvasState = state; handlers.onStatus('reconnecting'); } });
         }
       } else if (!ready) handlers.onStatus(lastChannelFailure || (editReady || presenceReady ? 'reconnecting' : 'connecting'), lastChannelError);
@@ -269,15 +271,27 @@ export const whiteboardService = {
     handlers.onStatus('connecting');
     editChannel
       .on('broadcast', { event: 'elements' }, ({ payload }: any) => {
-        const valid = typeof payload?.senderId === 'string' && Array.isArray(payload?.elements) && payload.elements.length <= 200
+        const structurallyValid = typeof payload?.eventId === 'string' && payload?.boardId === boardId && typeof payload?.senderId === 'string' && Array.isArray(payload?.elements) && payload.elements.length <= 200
           && payload.elements.every((element: any) => element && typeof element.id === 'string' && typeof element.type === 'string'
             && Number.isFinite(element.version) && Number.isFinite(element.versionNonce));
-        realtimeDiagnostic(valid ? 'receive' : 'event-rejected', { ...diagnosticContext, eventName: 'elements', senderId: payload?.senderId || null, count: Array.isArray(payload?.elements) ? payload.elements.length : null, operationIds: Array.isArray(payload?.elements) ? payload.elements.map((element: any) => element?.id).filter(Boolean) : [], reason: valid ? null : 'Expected senderId and at most 200 Excalidraw elements with id, type, version, and versionNonce.' });
+        const duplicate = structurallyValid && seenEventIds.has(payload.eventId);
+        const valid = structurallyValid && !duplicate;
+        if (valid) {
+          seenEventIds.add(payload.eventId);
+          if (seenEventIds.size > 2000) seenEventIds.delete(seenEventIds.values().next().value!);
+        }
+        realtimeDiagnostic(valid ? 'receive' : 'event-rejected', { ...diagnosticContext, eventName: 'elements', eventId: payload?.eventId || null, senderId: payload?.senderId || null, count: Array.isArray(payload?.elements) ? payload.elements.length : null, operationIds: Array.isArray(payload?.elements) ? payload.elements.map((element: any) => element?.id).filter(Boolean) : [], reason: duplicate ? 'Duplicate event ID.' : valid ? null : 'Expected eventId, matching boardId, senderId, and at most 200 Excalidraw elements with id, type, version, and versionNonce.' });
         if (valid) handlers.onElements(payload.elements as ExcalidrawElement[], payload.senderId);
       })
       .on('broadcast', { event: 'canvas_state' }, ({ payload }: any) => {
-        realtimeDiagnostic('receive', { ...diagnosticContext, eventName: 'canvas_state', senderId: payload?.senderId, accepted: Boolean(payload?.state && typeof payload.state === 'object' && typeof payload.senderId === 'string') });
-        if (payload?.state && typeof payload.state === 'object' && typeof payload.senderId === 'string') {
+        const valid = typeof payload?.eventId === 'string' && payload?.boardId === boardId && payload?.state && typeof payload.state === 'object' && typeof payload.senderId === 'string';
+        const duplicate = valid && seenEventIds.has(payload.eventId);
+        if (valid && !duplicate) {
+          seenEventIds.add(payload.eventId);
+          if (seenEventIds.size > 2000) seenEventIds.delete(seenEventIds.values().next().value!);
+        }
+        realtimeDiagnostic(valid && !duplicate ? 'receive' : 'event-rejected', { ...diagnosticContext, eventName: 'canvas_state', eventId: payload?.eventId || null, senderId: payload?.senderId, accepted: Boolean(valid && !duplicate), reason: duplicate ? 'Duplicate event ID.' : valid ? null : 'Invalid event envelope.' });
+        if (valid && !duplicate) {
           handlers.onCanvasState(payload.state as Record<string, unknown>, payload.senderId);
         }
       })
@@ -291,9 +305,16 @@ export const whiteboardService = {
     presenceChannel
       .on('presence', { event: 'sync' }, syncPresence)
       .on('broadcast', { event: 'cursor' }, ({ payload }: any) => {
-        if (payload?.cursor && typeof payload.senderId === 'string' && payload.senderId !== presence.userId
-          && Number.isFinite(payload.cursor.x) && Number.isFinite(payload.cursor.y)) {
-          handlers.onCursor({ ...payload.participant, cursor: { x: payload.cursor.x, y: payload.cursor.y } });
+        const valid = typeof payload?.eventId === 'string' && payload?.boardId === boardId
+          && payload?.cursor && typeof payload.senderId === 'string' && payload.senderId !== presence.userId
+          && Number.isFinite(payload.cursor.x) && Number.isFinite(payload.cursor.y);
+        if (valid) {
+          const duplicate = seenEventIds.has(payload.eventId);
+          if (!duplicate) {
+            seenEventIds.add(payload.eventId);
+            if (seenEventIds.size > 2000) seenEventIds.delete(seenEventIds.values().next().value!);
+            handlers.onCursor({ ...payload.participant, cursor: { x: payload.cursor.x, y: payload.cursor.y } });
+          }
         }
       })
       .subscribe((status: string, error?: any) => {
@@ -320,7 +341,7 @@ export const whiteboardService = {
         if (closed) return;
         if (!editReady) { pendingCanvasState = state; return; }
         const status = await editChannel.send({
-          type: 'broadcast', event: 'canvas_state', payload: { senderId: presence.userId, state }
+          type: 'broadcast', event: 'canvas_state', payload: { eventId: crypto.randomUUID(), boardId, senderId: presence.userId, state }
         });
         realtimeDiagnostic('publish-result', { ...diagnosticContext, eventName: 'canvas_state', status });
         if (status !== 'ok') { lastChannelFailure = 'error'; lastChannelError = `Realtime rejected the board settings broadcast (${status}).`; handlers.onStatus('error', lastChannelError); }
@@ -329,7 +350,7 @@ export const whiteboardService = {
         if (closed || !presenceReady || Date.now() - lastCursorBroadcast < 80) return;
         lastCursorBroadcast = Date.now();
         void presenceChannel.send({ type: 'broadcast', event: 'cursor', payload: {
-          senderId: presence.userId, cursor: { x, y },
+          eventId: crypto.randomUUID(), boardId, senderId: presence.userId, cursor: { x, y },
           participant: { userId: presence.userId, displayName: presence.displayName, avatarUrl: presence.avatarUrl, canEdit: presence.canEdit }
         } }).then((status) => { if (status !== 'ok') { lastChannelFailure = 'error'; lastChannelError = `Realtime rejected the cursor broadcast (${status}).`; handlers.onStatus('error', lastChannelError); } });
       },

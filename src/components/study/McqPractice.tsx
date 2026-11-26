@@ -24,6 +24,7 @@ import confetti from 'canvas-confetti';
 import { learningIntelligence } from '../../services/learningIntelligence';
 import { getStudyAiContext } from '../../services/studyAiContext';
 import { MaterialSavePanel } from './MaterialSavePanel';
+import { formatExamExport, studyMaterialFilename } from '../../services/studyMaterialExport';
 
 export const McqPractice: React.FC = () => {
   const selectedSubject = 'Uploaded material';
@@ -307,7 +308,7 @@ export const McqPractice: React.FC = () => {
       {/* Active Exam Interface */}
       {isStarted && activeQuestions.length > 0 && (
         <div className="space-y-5">
-          <MaterialSavePanel key={generatedExamId} idempotencyKey={generatedExamId} title={`${topic.trim() || 'Practice'} Exam`} subject={selectedSubject} category="Exams" description={`Generated a ${activeQuestions.length}-question ${difficulty} practice exam for ${topic || 'the selected source'}.`} fileName={`${(topic.trim() || 'practice_exam').replace(/[^a-z0-9-_]+/gi, '_')}.json`} mimeType="application/json" content={JSON.stringify({ title: topic.trim() || 'Practice Exam', difficulty, questions: activeQuestions }, null, 2)} />
+          {isSubmitted && <MaterialSavePanel key={generatedExamId} idempotencyKey={generatedExamId} title={`${topic.trim() || 'Practice'} Exam`} subject={selectedSubject} category="Exams" description={`Generated a ${activeQuestions.length}-question ${difficulty} practice exam for ${topic || 'the selected source'}.`} fileName={studyMaterialFilename(topic.trim() || 'Practice_Exam', 'Exam')} mimeType="text/plain; charset=utf-8" content={formatExamExport({ title: topic.trim() || 'Practice Exam', subject: selectedSubject, difficulty, questions: activeQuestions })} />}
           
           {/* Top Progress & Timer Bar */}
           <div className="p-4 rounded-2xl bg-slate-900/90 border border-slate-800 flex flex-wrap items-center justify-between gap-4">
@@ -578,7 +579,7 @@ export const McqPractice: React.FC = () => {
       )}
 
       {/* Historical Exams Drawer */}
-      {remediationQuestions.length > 0 && <MaterialSavePanel key={`${generatedExamId}_remediation`} idempotencyKey={`${generatedExamId}_remediation`} title={`${topic.trim() || 'Exam'} Mistake Drill`} subject={selectedSubject} category="Exams" description={`AI generated ${remediationQuestions.length} follow-up questions based on mistakes in the ${topic || 'practice exam'}.`} fileName={`${(topic.trim() || 'mistake_drill').replace(/[^a-z0-9-_]+/gi, '_')}_drill.json`} mimeType="application/json" content={JSON.stringify({ sourceExam: topic, questions: remediationQuestions }, null, 2)} />}
+      {remediationQuestions.length > 0 && <MaterialSavePanel key={`${generatedExamId}_remediation`} idempotencyKey={`${generatedExamId}_remediation`} title={`${topic.trim() || 'Exam'} Mistake Drill`} subject={selectedSubject} category="Exams" description={`AI generated ${remediationQuestions.length} follow-up questions based on mistakes in the ${topic || 'practice exam'}.`} fileName={studyMaterialFilename(topic.trim() || 'Mistake_Drill', 'Mistake_Drill')} mimeType="text/plain; charset=utf-8" content={formatExamExport({ title: `${topic.trim() || 'Exam'} Mistake Drill`, subject: selectedSubject, difficulty, questions: remediationQuestions })} />}
       {examHistory.length > 0 && !isStarted && (
         <div className="p-6 rounded-3xl bg-slate-900/90 border border-slate-800 space-y-4">
           <div className="flex items-center gap-2 text-sm font-bold text-white">

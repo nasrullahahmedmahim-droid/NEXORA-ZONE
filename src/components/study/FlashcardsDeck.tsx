@@ -8,6 +8,7 @@ import { MathText } from './MathText';
 import { learningIntelligence } from '../../services/learningIntelligence';
 import { getStudyAiContext } from '../../services/studyAiContext';
 import { MaterialSavePanel } from './MaterialSavePanel';
+import { formatFlashcardExport, studyMaterialFilename } from '../../services/studyMaterialExport';
 import { scheduleSm2 } from '../../services/nali';
 import {
   Layers,
@@ -319,7 +320,7 @@ export const FlashcardsDeck: React.FC = () => {
         {isGenerating && <p role="status" className="text-xs text-cyan-200">{generationProgress || 'Preparing complete document coverage…'}</p>}
       </div>
 
-      {lastGeneratedDeck && <MaterialSavePanel key={lastGeneratedDeck.id} idempotencyKey={lastGeneratedDeck.id} title={lastGeneratedDeck.title} subject={topic || 'Uploaded material'} category="Flashcards" description={`Generated a ${lastGeneratedDeck.cards.length}-card flashcard deck for ${topic || 'the selected source'}.`} fileName={`${lastGeneratedDeck.title.replace(/[^a-z0-9-_]+/gi, '_')}.json`} mimeType="application/json" content={JSON.stringify({ title: lastGeneratedDeck.title, cards: lastGeneratedDeck.cards }, null, 2)} />}
+      {lastGeneratedDeck && <MaterialSavePanel key={lastGeneratedDeck.id} idempotencyKey={lastGeneratedDeck.id} title={lastGeneratedDeck.title} subject={topic || 'Uploaded material'} category="Flashcards" description={`Generated a ${lastGeneratedDeck.cards.length}-card flashcard deck for ${topic || 'the selected source'}.`} fileName={studyMaterialFilename(lastGeneratedDeck.title, 'Flashcards')} mimeType="text/plain; charset=utf-8" content={formatFlashcardExport({ title: lastGeneratedDeck.title, subject: topic || 'Uploaded material', cards: lastGeneratedDeck.cards })} />}
 
       {/* Filter Tabs & Shuffle Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3">

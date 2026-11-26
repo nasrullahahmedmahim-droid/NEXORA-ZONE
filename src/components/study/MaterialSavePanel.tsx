@@ -6,7 +6,8 @@ interface Props { title: string; subject?: string; category: string; description
 export const MaterialSavePanel: React.FC<Props> = (props) => {
   const [status, setStatus] = useState<'ready'|'saving'|'saved'|'full'|'failed'|'history'>('ready');
   const [message, setMessage] = useState('');
-  const [id] = useState(() => props.idempotencyKey || crypto.randomUUID());
+  const contentHash = Array.from(props.content).reduce((hash, character) => Math.imul(hash ^ character.charCodeAt(0), 16777619), 2166136261).toString(36);
+  const id = `${props.idempotencyKey || crypto.randomUUID()}_${contentHash}`;
   const save = async (allowHistoryRetry = false) => {
     setStatus('saving'); setMessage('Saving to your Google Drive…');
     for (let attempt = 0; attempt < 3; attempt++) {

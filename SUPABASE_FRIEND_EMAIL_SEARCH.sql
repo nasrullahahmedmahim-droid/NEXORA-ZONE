@@ -1,7 +1,8 @@
 -- Exact, case-insensitive lookup of a verified account email.
--- Returns only the NEXORA user id and display name; never returns the email.
+-- Returns the NEXORA user id, display name, and profile photo; never returns the email.
+drop function if exists public.nexora_find_student_by_email(text);
 create or replace function public.nexora_find_student_by_email(search_email text)
-returns table(user_id uuid, display_name text)
+returns table(user_id uuid, display_name text, avatar_url text)
 language sql
 stable
 security definer
@@ -15,7 +16,8 @@ as $$
       nullif(trim(u.raw_user_meta_data ->> 'name'), ''),
       nullif(split_part(u.email, '@', 1), ''),
       'Student'
-    ), 100) as display_name
+    ), 100) as display_name,
+    coalesce(nullif(p.avatar_url, ''), nullif(u.raw_user_meta_data ->> 'avatar_url', ''), nullif(u.raw_user_meta_data ->> 'picture', ''), '') as avatar_url
   from auth.users as u
   left join public.nexora_messaging_profiles as p on p.user_id = u.id
   where auth.uid() is not null

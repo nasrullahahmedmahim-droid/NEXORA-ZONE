@@ -1,7 +1,7 @@
 import { Conversation, MessageItem, UserProfile } from '../types';
 import { supabase } from './supabase';
 
-export interface DiscoveredStudent { userId: string; displayName: string }
+export interface DiscoveredStudent { userId: string; displayName: string; avatarUrl?: string }
 
 function requireSupabase() {
   if (!supabase) throw new Error('Messaging needs the Supabase project configured.');
@@ -26,11 +26,12 @@ async function authUserId(): Promise<string> {
   return data.user.id;
 }
 
-const toMessage = (row: any, senderName = 'Student'): MessageItem => ({
+const toMessage = (row: any, senderName = 'Student', senderAvatar = ''): MessageItem => ({
   id: row.id,
   conversationId: row.conversation_id,
   senderId: row.sender_id,
   senderName,
+  senderAvatar,
   content: row.content,
   timestamp: row.created_at,
   isRead: false
@@ -43,7 +44,11 @@ export const messagingService = {
     if (profile.id !== userId) throw new Error('The signed-in account does not match the active profile.');
     const displayName = profile.displayName.trim().slice(0, 100);
     if (!displayName || displayName.toLowerCase() === 'guest student') throw new Error('Set your real display name before using Messages.');
-    const { error } = await client.from('nexora_messaging_profiles').upsert({ user_id: userId, display_name: displayName, updated_at: new Date().toISOString() });
+    let { error } = await client.from('nexora_messaging_profiles').upsert({ user_id: userId, display_name: displayName, avatar_url: profile.avatarUrl || null, updated_at: new Date().toISOString() });
+    if (error && /avatar_url|column/i.test(error.message || '')) {
+      const fallback = await client.from('nexora_messaging_profiles').upsert({ user_id: userId, display_name: displayName, updated_at: new Date().toISOString() });
+      error = fallback.error;
+    }
     if (error) throw error;
   },
 
@@ -60,14 +65,23 @@ export const messagingService = {
         }
         throw error;
       }
-      return (data || []).map((row: any) => ({ userId: row.user_id, displayName: row.display_name }));
+      const students = data || [];
+      const missingAvatars = students.filter((row: any) => !row.avatar_url).map((row: any) => row.user_id);
+      let avatarRows: any[] = [];
+      if (missingAvatars.length) {
+        const profiles = await client.from('nexora_messaging_profiles').select('user_id,avatar_url').in('user_id', missingAvatars);
+        if (!profiles.error) avatarRows = profiles.data || [];
+      }
+      const avatarById = new Map(avatarRows.map((row: any) => [row.user_id, row.avatar_url || '']));
+      return students.map((row: any) => ({ userId: row.user_id, displayName: row.display_name, avatarUrl: row.avatar_url || avatarById.get(row.user_id) || '' }));
     }
     if (normalized.length < 2) return [];
-    const { data, error } = await client.from('nexora_messaging_profiles').select('user_id,display_name')
+    let { data, error }: { data: any[] | null; error: any } = await client.from('nexora_messaging_profiles').select('user_id,display_name,avatar_url')
       .ilike('display_name', `%${normalized.replace(/[%_]/g, '')}%`).neq('user_id', userId)
       .order('display_name').limit(20);
+    if (error && /avatar_url|column/i.test(error.message || '')) ({ data, error } = await client.from('nexora_messaging_profiles').select('user_id,display_name').ilike('display_name', `%${normalized.replace(/[%_]/g, '')}%`).neq('user_id', userId).order('display_name').limit(20));
     if (error) throw error;
-    return (data || []).map((row: any) => ({ userId: row.user_id, displayName: row.display_name }));
+    return (data || []).map((row: any) => ({ userId: row.user_id, displayName: row.display_name, avatarUrl: row.avatar_url || '' }));
   },
 
   async startDirectConversation(targetUserId: string): Promise<string> {
@@ -110,9 +124,18 @@ export const messagingService = {
       if (latestError) throw latestError;
       if (unreadError) throw unreadError;
       const otherIds = (participants || []).map((row: any) => row.user_id).filter((id: string) => id !== userId);
-      const { data: profiles, error: profileError } = otherIds.length
-        ? await client.from('nexora_messaging_profiles').select('user_id,display_name').in('user_id', otherIds)
-        : { data: [], error: null };
+      let profiles: any[] | null = [];
+      let profileError: any = null;
+      if (otherIds.length) {
+        const withAvatars = await client.from('nexora_messaging_profiles').select('user_id,display_name,avatar_url').in('user_id', otherIds);
+        profiles = withAvatars.data;
+        profileError = withAvatars.error;
+        if (profileError && /avatar_url|column/i.test(profileError.message || '')) {
+          const fallback = await client.from('nexora_messaging_profiles').select('user_id,display_name').in('user_id', otherIds);
+          profiles = fallback.data;
+          profileError = fallback.error;
+        }
+      }
       if (profileError) throw profileError;
       const names = (profiles || []).map((row: any) => row.display_name).filter(Boolean);
       const latestMessage = latest as any;
@@ -120,6 +143,8 @@ export const messagingService = {
         id: conversation.id,
         participantId: otherIds.join(','),
         participantName: conversation.title || names.join(', ') || 'Conversation',
+        participantAvatar: profiles?.[0]?.avatar_url || '',
+        participantAvatars: (profiles || []).map((row: any) => row.avatar_url || '').filter(Boolean),
         lastMessage: latestMessage?.content || '',
         lastTimestamp: latestMessage?.created_at || conversation.updated_at,
         unreadCount: count || 0,
@@ -137,12 +162,14 @@ export const messagingService = {
     if (error) throw error;
     const rows = (data || []).reverse();
     const senderIds = Array.from(new Set(rows.map((row: any) => row.sender_id)));
-    const { data: profiles, error: profileError } = senderIds.length
-      ? await client.from('nexora_messaging_profiles').select('user_id,display_name').in('user_id', senderIds)
+    let { data: profiles, error: profileError }: { data: any[] | null; error: any } = senderIds.length
+      ? await client.from('nexora_messaging_profiles').select('user_id,display_name,avatar_url').in('user_id', senderIds)
       : { data: [], error: null };
+    if (profileError && /avatar_url|column/i.test(profileError.message || '')) ({ data: profiles, error: profileError } = await client.from('nexora_messaging_profiles').select('user_id,display_name').in('user_id', senderIds));
     if (profileError) throw profileError;
     const names = new Map((profiles || []).map((row: any) => [row.user_id, row.display_name]));
-    return rows.map((row: any) => toMessage(row, names.get(row.sender_id) || 'Student'));
+    const avatars = new Map((profiles || []).map((row: any) => [row.user_id, row.avatar_url || '']));
+    return rows.map((row: any) => toMessage(row, names.get(row.sender_id) || 'Student', avatars.get(row.sender_id) || ''));
   },
 
   async sendMessage(conversationId: string, content: string): Promise<MessageItem> {
@@ -153,8 +180,9 @@ export const messagingService = {
     const { data, error } = await client.from('nexora_messages').insert({ conversation_id: conversationId, sender_id: userId, content: safeContent, message_type: 'text' })
       .select('id,conversation_id,sender_id,content,created_at').single();
     if (error) throw error;
-    const { data: profile } = await client.from('nexora_messaging_profiles').select('display_name').eq('user_id', userId).maybeSingle();
-    return toMessage(data, profile?.display_name || 'Student');
+    let { data: profile, error: profileError } = await client.from('nexora_messaging_profiles').select('display_name,avatar_url').eq('user_id', userId).maybeSingle();
+    if (profileError && /avatar_url|column/i.test(profileError.message || '')) ({ data: profile, error: profileError } = await client.from('nexora_messaging_profiles').select('display_name').eq('user_id', userId).maybeSingle());
+    return toMessage(data, profile?.display_name || 'Student', profile?.avatar_url || '');
   },
 
   async markRead(conversationId: string): Promise<void> {
@@ -170,8 +198,9 @@ export const messagingService = {
     const channel = client.channel(`nexora-message-${conversationId}-${crypto.randomUUID()}`)
       .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'nexora_messages', filter: `conversation_id=eq.${conversationId}` }, async (payload: any) => {
         const row = payload.new;
-        const { data } = await client.from('nexora_messaging_profiles').select('display_name').eq('user_id', row.sender_id).maybeSingle();
-        onInsert(toMessage(row, data?.display_name || 'Student'));
+        let { data, error } = await client.from('nexora_messaging_profiles').select('display_name,avatar_url').eq('user_id', row.sender_id).maybeSingle();
+        if (error && /avatar_url|column/i.test(error.message || '')) ({ data, error } = await client.from('nexora_messaging_profiles').select('display_name').eq('user_id', row.sender_id).maybeSingle());
+        onInsert(toMessage(row, data?.display_name || 'Student', data?.avatar_url || ''));
       }).subscribe();
     return () => { void client.removeChannel(channel); };
   }

@@ -29,6 +29,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const [department, setDepartment] = useState<string>(profile.department);
   const [batch, setBatch] = useState<string>(profile.batch);
   const [university, setUniversity] = useState<string>(profile.university);
+  const [avatarUrl, setAvatarUrl] = useState<string>(profile.avatarUrl);
 
   const enrolledCourses = courses.filter((c) => c.isEnrolled);
   const totalStudyHours = (profile.stats.totalStudyMinutes / 60).toFixed(1);
@@ -39,6 +40,11 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       window.alert('Enter a DIU ID in the format 253-15-774 (the last digit of the first group must be 0–3), or leave it blank.');
       return;
     }
+    const imageUrl = avatarUrl.trim();
+    if (imageUrl && (!/^https:\/\//i.test(imageUrl) || imageUrl.length > 2048)) {
+      window.alert('Use a secure HTTPS image URL no longer than 2,048 characters, or leave it blank to use your Google profile photo.');
+      return;
+    }
     const updated: UserProfile = {
       ...profile,
       displayName: displayName.trim() || profile.displayName,
@@ -46,7 +52,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       studentId: normalizedStudentId,
       department: department.trim(),
       batch: batch.trim(),
-      university: university.trim()
+      university: university.trim(),
+      avatarUrl: imageUrl
     };
     onUpdateProfile(updated);
     storageService.saveProfile(updated);
@@ -155,6 +162,10 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 onChange={(e) => setDepartment(e.target.value)}
                 className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-white"
               />
+            </div>
+            <div className="sm:col-span-2">
+              <label className="text-slate-400 block mb-1">Profile image URL</label>
+              <input type="url" value={avatarUrl} onChange={(event) => setAvatarUrl(event.target.value)} placeholder="https://… (blank uses your Google account photo)" className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-white" />
             </div>
             <div>
               <label className="text-slate-400 block mb-1">Batch</label>

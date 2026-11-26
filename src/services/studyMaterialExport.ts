@@ -79,15 +79,28 @@ export function studyMaterialFilename(title: string, suffix: string): string {
   return `${base}_${cleanSuffix}_${new Date().toISOString().slice(0, 10)}.txt`;
 }
 
+export function studyMaterialMarkdownFilename(title: string, suffix: string): string {
+  return studyMaterialFilename(title, suffix).replace(/\.txt$/i, '.md');
+}
+
+/** Keep headings, lists, equations, and tables intact in a Drive-readable export. */
+export function formatStudyNoteExport(input: { title: string; subject?: string; topic?: string; content: string }): string {
+  const metadata = [
+    input.subject ? `**Course or subject:** ${input.subject}` : '',
+    input.topic ? `**Topic:** ${input.topic}` : ''
+  ].filter(Boolean);
+  return [`# ${input.title}`, ...metadata, '', input.content.trim(), ''].join('\n');
+}
+
 export function formatFlashcardExport(input: { title: string; subject?: string; cards: Array<Record<string, any>> }): string {
-  const sections = [input.title, input.subject ? `Course or subject: ${input.subject}` : '', `Generated: ${new Date().toISOString().slice(0, 10)}`].filter(Boolean);
+  const sections = [`# ${input.title}`, input.subject ? `**Course or subject:** ${input.subject}` : '', `**Generated:** ${new Date().toISOString().slice(0, 10)}`].filter(Boolean);
   input.cards.forEach((card, index) => {
-    sections.push('', `Card ${index + 1}`, `Question: ${String(card.front || card.question || '').trim()}`, `Answer: ${String(card.back || card.answer || '').trim()}`);
-    if (card.explanation) sections.push(`Explanation: ${String(card.explanation).trim()}`);
-    if (card.topic) sections.push(`Topic: ${String(card.topic).trim()}`);
-    if (card.difficulty) sections.push(`Difficulty: ${String(card.difficulty).trim()}`);
+    sections.push('', `## Card ${index + 1}`, `**Question**  \n${String(card.front || card.question || '').trim()}`, `**Answer**  \n${String(card.back || card.answer || '').trim()}`);
+    if (card.explanation) sections.push(`**Explanation:** ${String(card.explanation).trim()}`);
+    if (card.topic) sections.push(`**Topic:** ${String(card.topic).trim()}`);
+    if (card.difficulty) sections.push(`**Difficulty:** ${String(card.difficulty).trim()}`);
     const refs = card.sourceReferences || card.sourceReference;
-    if (refs?.length) sections.push(`Source: ${Array.isArray(refs) ? refs.join('; ') : String(refs)}`);
+    if (refs?.length) sections.push(`**Source:** ${Array.isArray(refs) ? refs.join('; ') : String(refs)}`);
   });
   return sections.join('\n') + '\n';
 }

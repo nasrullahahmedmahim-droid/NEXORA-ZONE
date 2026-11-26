@@ -6,6 +6,10 @@ export interface FriendChessGame {
   host_id: string;
   guest_id: string;
   status: 'invited' | 'active' | 'declined' | 'finished';
+  time_control_seconds?: number;
+  white_time_ms?: number;
+  black_time_ms?: number;
+  clock_started_at?: string | null;
   fen: string;
   pgn: string;
   turn: 'w' | 'b';
@@ -26,12 +30,17 @@ export const chessMultiplayer = {
     if (error) throw error;
     return (data || []) as FriendChessGame[];
   },
-  async invite(friendId: string): Promise<FriendChessGame> {
+  async invite(friendId: string, timeControlSeconds = 0): Promise<FriendChessGame> {
     const db = client();
     const { data: auth, error: authError } = await db.auth.getUser();
     if (authError || !auth.user) throw new Error('Sign in to challenge a friend.');
-    const { data, error } = await db.from('nexora_chess_games').insert({ host_id: auth.user.id, guest_id: friendId })
+    const milliseconds = Math.max(0, timeControlSeconds) * 1000;
+    let { data, error } = await db.from('nexora_chess_games').insert({ host_id: auth.user.id, guest_id: friendId, time_control_seconds: timeControlSeconds, white_time_ms: milliseconds, black_time_ms: milliseconds })
       .select('*').single();
+    if (error && /time_control_seconds|white_time_ms|black_time_ms|column/i.test(error.message || '')) {
+      const fallback = await db.from('nexora_chess_games').insert({ host_id: auth.user.id, guest_id: friendId }).select('*').single();
+      data = fallback.data; error = fallback.error;
+    }
     if (error) throw error;
     return data as FriendChessGame;
   },

@@ -217,6 +217,7 @@ export interface Conversation {
   participantId: string;
   participantName: string;
   participantAvatar?: string;
+  participantAvatars?: string[];
   participantStudentId?: string;
   lastMessage: string;
   lastTimestamp: string;

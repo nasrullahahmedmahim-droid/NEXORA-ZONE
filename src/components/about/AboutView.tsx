@@ -113,9 +113,11 @@ export const AboutView: React.FC<AboutViewProps> = ({ onReplayIntro, onPreviewWe
           {/* Project Manager: Mehedi Hasan Rifat */}
           <div className="p-6 rounded-2xl bg-slate-900/90 border border-slate-800 hover:border-indigo-500/40 transition-all shadow-lg flex flex-col sm:flex-row gap-5 items-center sm:items-start text-center sm:text-left">
             <div className="relative shrink-0">
-              <div className="w-24 h-24 sm:w-28 sm:h-28 rounded-2xl bg-indigo-500/15 ring-2 ring-indigo-400/40 shadow-md flex items-center justify-center text-2xl font-black text-indigo-200">
-                MR
-              </div>
+              <img
+                src="/assets/aistudio/mehedi_hasan_rifat.jpeg"
+                alt="Mehedi Hasan Rifat, Project Manager"
+                className="w-24 h-24 sm:w-28 sm:h-28 rounded-2xl object-cover object-top ring-2 ring-indigo-400/40 shadow-md"
+              />
               <span className="absolute -bottom-1 -right-1 px-2 py-0.5 rounded-full bg-indigo-400 text-[10px] font-bold text-slate-950 font-mono">
                 MANAGER
               </span>

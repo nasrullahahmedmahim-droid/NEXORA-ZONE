@@ -3,12 +3,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { lazy, Suspense, useState, useEffect, useRef } from 'react';
+import React, { lazy, Suspense, useState, useEffect, useRef, useCallback } from 'react';
 import type { User } from '@supabase/supabase-js';
 import { UserProfile, Course, StudySession, DocumentItem, AcademicCourseSelection } from './types';
 import { DEFAULT_PROFILE, storageService } from './services/storage';
 import { supabase, syncAccountData, startAccountDataSync, flushAccountData, clearSignedInAccountData } from './services/supabase';
 import { appPathForTab, resolveAppRoute } from './services/appRouting';
+import { messagingService } from './services/messaging';
 
 // Layout & Branding
 import { Navbar } from './components/layout/Navbar';
@@ -24,9 +25,6 @@ import { CurriculumImportModal } from './components/modals/CurriculumImportModal
 import { SettingsModal } from './components/modals/SettingsModal';
 import { driveBackupService } from './services/driveBackup';
 import { PdfReaderModal } from './components/study/PdfReaderModal';
-
-// Audio & Ambience
-import { WhiteMusicPlayer } from './components/audio/WhiteMusicPlayer';
 
 // Home Section Components
 import { LiveClockWidget } from './components/home/LiveClockWidget';
@@ -48,6 +46,7 @@ import { FlashcardsDeck } from './components/study/FlashcardsDeck';
 import { McqPractice } from './components/study/McqPractice';
 import { DocumentWorkspace } from './components/study/DocumentWorkspace';
 import { StudyLibrary } from './components/study/StudyLibrary';
+import { StudyAISidebar, type StudyToolId } from './components/study/StudyAISidebar';
 
 // Integrations (Canva & ONLYOFFICE Document Editor)
 import { CanvaIntegration } from './components/integrations/CanvaIntegration';
@@ -81,11 +80,8 @@ import {
   Sparkles,
   Bot,
   FileText,
-  Layers,
-  HelpCircle,
   FolderOpen,
   ArrowLeft,
-  BookOpen,
   ChevronRight,
   Clock,
   Quote,
@@ -93,8 +89,6 @@ import {
   Award,
   Sliders,
   Compass,
-  Presentation,
-  FileCode,
   Layout
 } from 'lucide-react';
 
@@ -106,6 +100,18 @@ export default function App() {
     studentId: '',
     displayName: 'Guest Student'
   }));
+  const [unreadMessages, setUnreadMessages] = useState(0);
+  useEffect(() => {
+    if (profile.id === 'guest') { setUnreadMessages(0); return; }
+    let active = true;
+    const refresh = async () => {
+      try { const conversations = await messagingService.listConversations(); if (active) setUnreadMessages(conversations.reduce((total, item) => total + item.unreadCount, 0)); }
+      catch { if (active) setUnreadMessages(0); }
+    };
+    void refresh();
+    const timer = window.setInterval(() => void refresh(), 15000);
+    return () => { active = false; window.clearInterval(timer); };
+  }, [profile.id]);
   const [courses, setCourses] = useState<Course[]>(storageService.getCourses());
   const [sessions, setSessions] = useState<StudySession[]>(storageService.getStudySessions());
   const [flashcards, setFlashcards] = useState(storageService.getFlashcards());
@@ -133,12 +139,29 @@ export default function App() {
   const [currentTab, setCurrentTab] = useState<string>(() => {
     return resolveAppRoute(window.location.pathname, window.location.search).tab;
   });
+  const [sidebarExpanded, setSidebarExpanded] = useState(() => {
+    try { return window.localStorage.getItem('nexora_sidebar_pinned') !== 'false'; } catch { return true; }
+  });
+  const handleSidebarExpandedChange = useCallback((expanded: boolean) => setSidebarExpanded(expanded), []);
+  const [studySidebarWidth, setStudySidebarWidth] = useState<0 | 64 | 256>(() => {
+    try {
+      const visible = window.localStorage.getItem('nexora_study_sidebar_visible') !== 'false';
+      const pinned = window.localStorage.getItem('nexora_study_sidebar_pinned') !== 'false';
+      return visible ? pinned ? 256 : 64 : 0;
+    } catch { return 256; }
+  });
+  const [studyToolsMobileOpen, setStudyToolsMobileOpen] = useState(false);
+  const handleStudySidebarWidthChange = useCallback((width: 0 | 64 | 256) => setStudySidebarWidth(width), []);
   const [studySubTab, setStudySubTab] = useState<
     'tutor' | 'document' | 'flashcards' | 'notes' | 'mcq' | 'library' | 'editor' | 'canva'
   >(() => {
     const tool = new URLSearchParams(window.location.search).get('tool');
     return ['tutor', 'document', 'flashcards', 'notes', 'mcq', 'library', 'editor', 'canva'].includes(tool || '') ? tool as any : 'tutor';
   });
+  const handleSelectStudyTool = useCallback((tool: StudyToolId) => {
+    setStudySubTab(tool);
+    setStudyToolsMobileOpen(false);
+  }, []);
   const [activeGameId, setActiveGameId] = useState<string | null>(() => {
     const game = new URLSearchParams(window.location.search).get('game');
     return ['chess', 'quiz-battle', 'memory-match', 'typing-speed'].includes(game || '') ? game : null;
@@ -227,7 +250,7 @@ export default function App() {
         id: user.id,
         email,
         displayName: googleName || email.split('@')[0] || 'Student',
-        avatarUrl: user.user_metadata?.avatar_url || base.avatarUrl,
+        avatarUrl: user.user_metadata?.avatar_url || user.user_metadata?.picture || base.avatarUrl,
         studentId
       };
       storageService.saveProfile(updated);
@@ -516,7 +539,7 @@ export default function App() {
   }, []);
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans transition-colors duration-200 relative selection:bg-cyan-500 selection:text-slate-950">
+    <div className={`min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans transition-[padding,color] duration-300 motion-reduce:transition-none relative selection:bg-cyan-500 selection:text-slate-950 ${sidebarExpanded ? 'md:pl-64' : 'md:pl-[4.5rem]'} ${currentTab === 'study' && studySidebarWidth === 256 ? 'lg:pr-64' : currentTab === 'study' && studySidebarWidth === 64 ? 'lg:pr-16' : 'lg:pr-0'}`}>
       <LiquidMotionLayer />
       
       {/* Dynamic Background: Ambient Glow & Particles Layer */}
@@ -556,6 +579,9 @@ export default function App() {
         onToggleTheme={toggleTheme}
         onOpenAuthModal={() => setIsAuthModalOpen(true)}
         onOpenSettings={() => setIsSettingsModalOpen(true)}
+        onSignOut={handleSignOut}
+        unreadMessages={unreadMessages}
+        onExpandedChange={handleSidebarExpandedChange}
       />
 
       {accountSyncError && <div role="alert" className="relative z-20 mx-auto mt-3 flex w-[min(94%,80rem)] flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-950/50 px-4 py-3 text-xs text-amber-200">
@@ -758,55 +784,21 @@ export default function App() {
 
         {/* ==================== 3. STUDY AI TAB ==================== */}
         {currentTab === 'study' && (
-          <div className="space-y-6 animate-in fade-in duration-300">
-            
-            {/* Sub-navigation bar for Study AI Tools & Integrations */}
-            <div className="flex items-center gap-2 overflow-x-auto pb-1 border-b border-slate-800/80 text-xs font-semibold scrollbar-none">
-              {[
-                { id: 'tutor', label: 'AI Study Assistant', icon: Bot },
-                { id: 'document', label: 'Docling & RAG Engine', icon: FolderOpen },
-                { id: 'flashcards', label: 'SM-2 Flashcards Studio', icon: Layers },
-                { id: 'notes', label: 'AI Notes & Cheat Sheets', icon: FileText },
-                { id: 'mcq', label: 'Exam Arena & Mistake Drill', icon: HelpCircle },
-                { id: 'library', label: 'Study Library', icon: BookOpen },
-                { id: 'editor', label: 'ONLYOFFICE & Document Suite', icon: FileCode },
-                { id: 'canva', label: 'Canva Design Studio', icon: Presentation }
-              ].map((tool) => {
-                const Icon = tool.icon;
-                const isActive = studySubTab === tool.id;
-                return (
-                  <button
-                    key={tool.id}
-                    onClick={() => setStudySubTab(tool.id as any)}
-                    className={`flex items-center gap-2 px-4 py-2.5 rounded-xl whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-                      isActive
-                        ? 'bg-cyan-500/10 text-cyan-400 border border-cyan-500/30 font-bold'
-                        : 'text-slate-400 hover:text-white hover:bg-slate-900'
-                    }`}
-                  >
-                    <Icon className="w-4 h-4" />
-                    <span>{tool.label}</span>
-                  </button>
-                );
-              })}
+          <div className="min-w-0 animate-in fade-in duration-300">
+            <StudyAISidebar activeTool={studySubTab} onSelectTool={handleSelectStudyTool} mobileOpen={studyToolsMobileOpen} onMobileOpenChange={setStudyToolsMobileOpen} onLayoutWidthChange={handleStudySidebarWidthChange} />
+            <div className="mb-4 flex min-w-0 items-center justify-between gap-3 border-b border-slate-800/80 pb-3">
+              <div className="min-w-0"><h1 className="truncate text-base font-bold text-slate-100">Study AI Workspace</h1><p className="mt-0.5 hidden text-xs text-slate-500 sm:block">AI study tools, documents, notes, and practice</p></div>
+              <button type="button" onClick={() => setStudyToolsMobileOpen(true)} className="inline-flex shrink-0 items-center gap-2 rounded-xl border border-violet-300/20 bg-violet-500/10 px-3 py-2 text-xs font-semibold text-violet-100 transition-colors hover:bg-violet-500/20 focus-visible:outline focus-visible:outline-2 focus-visible:outline-violet-300 lg:hidden" aria-label="Open Study AI tools"><Sparkles className="h-4 w-4"/>Tools</button>
             </div>
-
-            {/* Active Study Tool View */}
-            {studySubTab === 'tutor' && <AiTutor />}
-            {studySubTab === 'document' && (
-              <DocumentWorkspace
-                onNavigateToFlashcards={() => setStudySubTab('flashcards')}
-                onNavigateToExam={() => setStudySubTab('mcq')}
-                onNavigateToNotes={() => setStudySubTab('notes')}
-              />
-            )}
-            {studySubTab === 'flashcards' && <FlashcardsDeck />}
-            {studySubTab === 'notes' && <NotesGenerator />}
-            {studySubTab === 'mcq' && <McqPractice />}
-            {studySubTab === 'library' && <StudyLibrary />}
-            {studySubTab === 'editor' && <DocumentEditor />}
-            {studySubTab === 'canva' && <CanvaIntegration />}
-
+            <div className="min-w-0">{studySubTab === 'tutor' && <AiTutor />}
+              {studySubTab === 'document' && <DocumentWorkspace onNavigateToFlashcards={() => setStudySubTab('flashcards')} onNavigateToExam={() => setStudySubTab('mcq')} onNavigateToNotes={() => setStudySubTab('notes')} />}
+              {studySubTab === 'flashcards' && <FlashcardsDeck />}
+              {studySubTab === 'notes' && <NotesGenerator />}
+              {studySubTab === 'mcq' && <McqPractice />}
+              {studySubTab === 'library' && <StudyLibrary />}
+              {studySubTab === 'editor' && <DocumentEditor />}
+              {studySubTab === 'canva' && <CanvaIntegration />}
+            </div>
           </div>
         )}
 
@@ -909,9 +901,6 @@ export default function App() {
         )}
 
       </main>
-
-      {/* Persistent White Music & Cozy Ambient Soundscape Player */}
-      <WhiteMusicPlayer />
 
       {/* Mozilla PDF.js Reader Modal */}
       <PdfReaderModal

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Chess } from 'chess.js';
 import { ChessMoveError, validateAndApplyChessMove } from '../src/server/chessRules';
+import { orientChessBoard, squareAtDisplayCoordinate } from '../src/services/chessPresentation';
 
 const game = {
   id: 'game-1', host_id: 'white-user', guest_id: 'black-user', status: 'active',
@@ -37,4 +38,14 @@ test('rejects illegal moves without changing stored game state', () => {
 test('rejects moves after completion', () => {
   assert.throws(() => validateAndApplyChessMove({ ...game, status: 'finished' }, 'white-user', { from: 'e2', to: 'e4' }),
     (error) => error instanceof ChessMoveError && error.status === 409);
+});
+
+test('black online perspective rotates the position and square coordinates together', () => {
+  const board = new Chess().board();
+  const blackView = orientChessBoard(board, true);
+  assert.equal(blackView[0][0]?.square, 'h1');
+  assert.equal(blackView[7][0]?.square, 'h8');
+  assert.equal(squareAtDisplayCoordinate(0, 0, true), 'h1');
+  assert.equal(squareAtDisplayCoordinate(7, 7, true), 'a8');
+  assert.equal(squareAtDisplayCoordinate(0, 0, false), 'a8');
 });

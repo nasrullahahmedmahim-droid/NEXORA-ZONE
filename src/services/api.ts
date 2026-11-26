@@ -92,6 +92,10 @@ async function persistentJob<T>(module: PersistentStudyJob['module'], input: Rec
     body: JSON.stringify({ module, input, idempotencyKey: crypto.randomUUID() })
   });
   const created = await createdResponse.json().catch(() => ({}));
+  // The persistent queue migration is not installed on every configured
+  // Supabase project yet. Keep generation available through the synchronous
+  // endpoints until that schema is applied.
+  if (!createdResponse.ok && isMissingStudyJobsSchema(created)) return null;
   if (!createdResponse.ok || !created.jobId) throw new Error(created.error || `Could not start persistent ${module} generation (${createdResponse.status}).`);
   let delay = 900;
   while (true) {
@@ -110,6 +114,12 @@ async function persistentJob<T>(module: PersistentStudyJob['module'], input: Rec
   }
 }
 
+export function isMissingStudyJobsSchema(payload: unknown): boolean {
+  const value = payload && typeof payload === 'object' ? payload as { code?: unknown; error?: unknown; message?: unknown } : {};
+  const detail = `${String(value.error || '')} ${String(value.message || '')}`;
+  return value.code === 'STUDY_JOBS_SCHEMA_MISSING' || value.code === 'PGRST205' || /PGRST205|could not find the table ['"]?public\.study_ai_jobs/i.test(detail);
+}
+
 export const studyJobService = {
   async list(module?: PersistentStudyJob['module']): Promise<PersistentStudyJob[]> {
     if (!supabase) return [];
@@ -118,6 +128,9 @@ export const studyJobService = {
     const query = module ? `?module=${encodeURIComponent(module)}` : '';
     const response = await fetch(`/api/study-ai/jobs${query}`, { headers: { Authorization: `Bearer ${session.access_token}` } });
     const payload = await response.json().catch(() => ({}));
+    // No activity history is available until the queue migration is applied;
+    // don't repeat the same schema error in every Study AI subsection.
+    if (!response.ok && isMissingStudyJobsSchema(payload)) return [];
     if (!response.ok) throw new Error(payload.error || 'Study AI job history could not be retrieved.');
     return Array.isArray(payload.jobs) ? payload.jobs : [];
   },
@@ -607,11 +620,11 @@ export const apiService = {
   },
 
   // 10. Multiplayer Chess & Quiz Rooms
-  async createChessRoom(hostId: string, hostName: string, customCode?: string) {
+  async createChessRoom(hostId: string, hostName: string, customCode?: string, timeControlSeconds = 0) {
     void hostId; void hostName; void customCode;
     const session = (await supabase?.auth.getSession())?.data.session;
     if (!session?.access_token) throw new Error('Sign in to create an online chess room.');
-    const res = await fetch('/api/chess/rooms', { method: 'POST', headers: { Authorization: `Bearer ${session.access_token}` } });
+    const res = await fetch('/api/chess/rooms', { method: 'POST', headers: { Authorization: `Bearer ${session.access_token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ timeControlSeconds }) });
     const payload = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(payload.error || 'Chess room could not be created.');
     return { ...payload, room: { ...payload.room, code: payload.room?.room_code } };

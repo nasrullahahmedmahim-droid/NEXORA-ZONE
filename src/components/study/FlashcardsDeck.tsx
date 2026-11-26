@@ -8,7 +8,7 @@ import { MathText } from './MathText';
 import { learningIntelligence } from '../../services/learningIntelligence';
 import { getStudyAiContext } from '../../services/studyAiContext';
 import { MaterialSavePanel } from './MaterialSavePanel';
-import { formatFlashcardExport, studyMaterialFilename } from '../../services/studyMaterialExport';
+import { formatFlashcardExport, studyMaterialMarkdownFilename } from '../../services/studyMaterialExport';
 import { StudyJobActivity, useStudyJobs } from '../../services/useStudyJobs';
 import type { PersistentStudyJob } from '../../services/api';
 import { scheduleSm2 } from '../../services/nali';
@@ -31,6 +31,12 @@ import {
   Flame,
   FileText
 } from 'lucide-react';
+
+const LAST_GENERATED_DECK_KEY = 'nexora:last-generated-flashcard-deck';
+
+function rememberGeneratedDeck(deck: { id: string; title: string; cards: Flashcard[] }) {
+  try { localStorage.setItem(LAST_GENERATED_DECK_KEY, JSON.stringify({ id: deck.id, title: deck.title, cardIds: deck.cards.map((card) => card.id) })); } catch { /* The deck itself is already stored through storageService. */ }
+}
 
 export const FlashcardsDeck: React.FC = () => {
   const [cards, setCards] = useState<Flashcard[]>(storageService.getFlashcards());
@@ -56,11 +62,27 @@ export const FlashcardsDeck: React.FC = () => {
 
   const [documents, setDocuments] = useState<DocumentItem[]>(storageService.getDocuments());
   const [generationError, setGenerationError] = useState('');
-  const [lastGeneratedDeck, setLastGeneratedDeck] = useState<{ id: string; title: string; cards: Flashcard[] } | null>(null);
+  const [lastGeneratedDeck, setLastGeneratedDeck] = useState<{ id: string; title: string; cards: Flashcard[] } | null>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(LAST_GENERATED_DECK_KEY) || 'null');
+      if (!saved?.id || !Array.isArray(saved.cardIds)) return null;
+      const cardIds = new Set(saved.cardIds);
+      const generatedCards = cards.filter((card) => cardIds.has(card.id));
+      return generatedCards.length ? { id: saved.id, title: String(saved.title || 'Study Flashcards'), cards: generatedCards } : null;
+    } catch { return null; }
+  });
   const studyJobs = useStudyJobs('flashcards', (job: PersistentStudyJob) => {
     const generated = job.result_data?.cards;
     if (!Array.isArray(generated) || !generated.length) return;
-    const restored = generated as Flashcard[];
+    const deckName = String(job.input_data?.deckName || job.input_data?.subject || 'Study');
+    const restored = generated.map((card: any, index): Flashcard => ({
+      id: card.id || `${job.id}_${index}`, front: card.front, back: card.back,
+      subject: deckName, topic: card.topic || String(job.input_data?.topic || 'General'),
+      difficulty: card.difficulty || 'medium', status: 'new', repetitions: 0,
+      intervalDays: 1, easinessFactor: 2.5, deckName,
+      sourceDocumentId: Array.isArray(job.document_ids) ? job.document_ids[0] : undefined,
+      sourceReferences: Array.isArray(card.sourceReferences) ? card.sourceReferences : []
+    }));
     setCards((current) => {
       const existing = new Set(current.map((card) => card.id));
       const additions = restored.filter((card) => !existing.has(card.id));
@@ -69,7 +91,9 @@ export const FlashcardsDeck: React.FC = () => {
       storageService.saveFlashcards(next);
       return next;
     });
-    setLastGeneratedDeck({ id: job.id, title: `${String(job.input_data?.topic || job.input_data?.deckName || 'Study')} Flashcards`, cards: restored });
+    const deck = { id: job.id, title: `${String(job.input_data?.topic || job.input_data?.deckName || 'Study')} Flashcards`, cards: restored };
+    setLastGeneratedDeck(deck);
+    rememberGeneratedDeck(deck);
   });
 
   // Filter cards by deck and SM-2 status
@@ -193,7 +217,9 @@ export const FlashcardsDeck: React.FC = () => {
       if (newCards.length !== cardCount) throw new Error(`Requested ${cardCount} cards, but the AI produced ${newCards.length}. Please retry or choose a smaller deck.`);
       const combined = [...newCards, ...cards];
       setCards(combined);
-      setLastGeneratedDeck({ id: `deck_${Date.now()}`, title: `${topic.trim() || sourceDoc?.name.replace(/\.[^.]+$/, '') || 'Study'} Flashcards`, cards: newCards });
+      const deck = { id: `deck_${Date.now()}`, title: `${topic.trim() || sourceDoc?.name.replace(/\.[^.]+$/, '') || 'Study'} Flashcards`, cards: newCards };
+      setLastGeneratedDeck(deck);
+      rememberGeneratedDeck(deck);
       storageService.saveFlashcards(combined);
       setCurrentIndex(0);
       setIsFlipped(false);
@@ -337,7 +363,7 @@ export const FlashcardsDeck: React.FC = () => {
         <StudyJobActivity jobs={studyJobs.jobs} error={studyJobs.error} retry={studyJobs.retry} cancel={studyJobs.cancel} />
       </div>
 
-      {lastGeneratedDeck && <MaterialSavePanel key={lastGeneratedDeck.id} idempotencyKey={lastGeneratedDeck.id} title={lastGeneratedDeck.title} subject={topic || 'Uploaded material'} category="Flashcards" description={`Generated a ${lastGeneratedDeck.cards.length}-card flashcard deck for ${topic || 'the selected source'}.`} fileName={studyMaterialFilename(lastGeneratedDeck.title, 'Flashcards')} mimeType="text/plain; charset=utf-8" content={formatFlashcardExport({ title: lastGeneratedDeck.title, subject: topic || 'Uploaded material', cards: lastGeneratedDeck.cards })} />}
+      {lastGeneratedDeck && <MaterialSavePanel key={lastGeneratedDeck.id} idempotencyKey={lastGeneratedDeck.id} title={lastGeneratedDeck.title} subject={lastGeneratedDeck.cards[0]?.subject || topic || 'Uploaded material'} category="Flashcards" description={`Generated a ${lastGeneratedDeck.cards.length}-card flashcard deck for ${topic || 'the selected source'}.`} fileName={studyMaterialMarkdownFilename(lastGeneratedDeck.title, 'Flashcards')} mimeType="text/markdown; charset=utf-8" content={formatFlashcardExport({ title: lastGeneratedDeck.title, subject: lastGeneratedDeck.cards[0]?.subject || topic || 'Uploaded material', cards: lastGeneratedDeck.cards })} />}
 
       {/* Filter Tabs & Shuffle Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3">

@@ -528,7 +528,9 @@ app.post('/api/ai/flashcards', async (req: Request, res: Response) => {
         const end = Math.max(start, boundaries[part + 1]);
         let remaining = targetPerPart + (part < remainder ? 1 : 0);
         while (remaining > 0) {
-          const batch = Math.min(10, remaining);
+          // Keep one provider round-trip per max-sized endpoint batch. The
+          // previous ten-card split doubled sequential latency for larger decks.
+          const batch = Math.min(20, remaining);
           jobs.push({ source: source.slice(start, end), part, total: parts, count: batch });
           remaining -= batch;
         }

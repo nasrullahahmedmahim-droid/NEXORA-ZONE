@@ -7,7 +7,7 @@ import { StudyNoteRenderer } from './StudyNoteRenderer';
 import { learningIntelligence } from '../../services/learningIntelligence';
 import { getStudyAiContext } from '../../services/studyAiContext';
 import { MaterialSavePanel } from './MaterialSavePanel';
-import { markdownToReadableText, studyMaterialFilename } from '../../services/studyMaterialExport';
+import { formatStudyNoteExport, studyMaterialMarkdownFilename } from '../../services/studyMaterialExport';
 import { StudyJobActivity, useStudyJobs } from '../../services/useStudyJobs';
 import type { PersistentStudyJob } from '../../services/api';
 import {
@@ -314,7 +314,7 @@ export const NotesGenerator: React.FC = () => {
         </div>
       </div>
 
-      {selectedNote && <MaterialSavePanel key={selectedNote.id} idempotencyKey={`note_${selectedNote.id}`} title={selectedNote.title} subject={selectedNote.subject} category={selectedNote.format === 'formula' ? 'Cheat Sheets' : 'Notes'} description={`Created ${selectedNote.format} notes for ${selectedNote.topic}.`} fileName={studyMaterialFilename(selectedNote.title, selectedNote.format === 'formula' ? 'Cheat_Sheet' : 'AI_Notes')} mimeType="text/plain; charset=utf-8" content={markdownToReadableText(selectedNote.content)} />}
+      {selectedNote && <MaterialSavePanel key={selectedNote.id} idempotencyKey={`note_${selectedNote.id}`} title={selectedNote.title} subject={selectedNote.subject} category={selectedNote.format === 'formula' ? 'Cheat Sheets' : 'Notes'} description={`Created ${selectedNote.format} notes for ${selectedNote.topic}.`} fileName={studyMaterialMarkdownFilename(selectedNote.title, selectedNote.format === 'formula' ? 'Cheat_Sheet' : 'AI_Notes')} mimeType="text/markdown; charset=utf-8" content={formatStudyNoteExport({ title: selectedNote.title, subject: selectedNote.subject, topic: selectedNote.topic, content: selectedNote.content })} />}
 
       {/* Split Grid: Left Notes Library / Right Editor & Reader */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">

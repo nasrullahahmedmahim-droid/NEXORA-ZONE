@@ -44,7 +44,7 @@ export const DEFAULT_PROFILE: UserProfile = {
   university: 'Daffodil International University',
   batch: '',
   bio: '',
-  avatarUrl: '/src/assets/images/avatar_student_diu_1793898201980.jpg',
+  avatarUrl: '',
   theme: 'dark',
   createdAt: new Date().toISOString(),
   stats: {

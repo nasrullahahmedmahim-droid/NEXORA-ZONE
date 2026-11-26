@@ -1,11 +1,12 @@
 import React, { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Camera, CameraOff, Code2, Copy, Hand, Loader2, Maximize2, MessageCircle, Mic, MicOff, MonitorUp, Plus, Presentation, Send, Users, Video, X } from 'lucide-react';
+import { AlertTriangle, Camera, CameraOff, Code2, Copy, Download, HardDrive, Hand, Loader2, Maximize2, MessageCircle, Mic, MicOff, MonitorUp, Pause, Pencil, Play, Plus, Presentation, Send, Square, Trash2, Users, Video, X } from 'lucide-react';
 import { LocalParticipant, Participant, Room, RoomEvent, Track, VideoQuality } from 'livekit-client';
 import type { UserProfile } from '../../types';
 import { canEditPresentedBoard, classroomService, DEFAULT_CLASSROOM_CODE, type ClassroomBoardPermissionMode, type ClassroomCodeState, type ClassroomDetails, type ClassroomMember, type ClassroomMessage, type ClassroomRecord, type ScreenAnnotation } from '../../services/classroom';
 import { whiteboardService, type WhiteboardRecord } from '../../services/whiteboards';
 import { containedMediaRect, normalizedMediaPoint, shouldApplyAnnotationSnapshot } from '../../services/screenAnnotationGeometry';
 import { codingExecutionService, type CodingLanguage } from '../../services/codingExecution';
+import { ClassroomRecordingEngine, deleteClassroomRecording, listClassroomRecordings, markInterruptedClassroomRecordings, readRecordingBlob, renameClassroomRecording, saveRecordingToDevice, type ClassroomRecording } from '../../services/classroomRecording';
 
 const EmbeddedMeetWorkspace = lazy(() => import('../meet/MeetWorkspace').then((module) => ({ default: module.MeetWorkspace })));
 const ClassroomCodePresentation = lazy(() => import('../coding/CodingLab').then((module) => ({ default: module.ClassroomCodePresentation })));
@@ -163,6 +164,32 @@ export const LiveClassroom: React.FC<Props> = ({ profile, theme, onSignIn }) => 
   const codeQueueRef = useRef<Promise<void>>(Promise.resolve());
   const presentationRequestRef = useRef(Promise.resolve());
   const [codeConflict, setCodeConflict] = useState(false);
+  const [recordOnStart, setRecordOnStart] = useState(false);
+  const [includeTeacherMic, setIncludeTeacherMic] = useState(false);
+  const [includeDisplayAudio, setIncludeDisplayAudio] = useState(false);
+  const [recording, setRecording] = useState<ClassroomRecording | null>(null);
+  const recordingEngineRef = useRef<ClassroomRecordingEngine | null>(null);
+  const [recordingList, setRecordingList] = useState<ClassroomRecording[]>([]);
+  const [recordingChoice, setRecordingChoice] = useState<ClassroomRecording | null>(null);
+  const [recordingWorking, setRecordingWorking] = useState(false);
+  const [recordingPreview, setRecordingPreview] = useState<{ id: string; url: string } | null>(null);
+  const [remoteRecording, setRemoteRecording] = useState(false);
+
+  const refreshRecordingList = useCallback(async () => {
+    if (!signedIn) return;
+    try { setRecordingList(await listClassroomRecordings(profile.id)); }
+    catch (cause) { setError(`Local recording storage could not be opened. ${apiMessage(cause)}`); }
+  }, [profile.id, signedIn]);
+
+  useEffect(() => {
+    let alive = true;
+    if (signedIn) void markInterruptedClassroomRecordings(profile.id).then((rows) => { if (alive && rows.length) setError(`${rows.length} classroom recording${rows.length === 1 ? '' : 's'} recovered after an unexpected reload. Find them in the local recording library.`); }).catch((cause) => { if (alive) setError(`Local recording recovery could not run. ${apiMessage(cause)}`); }).finally(() => { if (alive) void refreshRecordingList(); });
+    return () => { alive = false; };
+  }, [profile.id, signedIn, refreshRecordingList]);
+
+  const recordingPreviewUrlRef = useRef<string | null>(null);
+  useEffect(() => { recordingPreviewUrlRef.current = recordingPreview?.url || null; }, [recordingPreview?.url]);
+  useEffect(() => () => { recordingEngineRef.current?.close(); if (recordingPreviewUrlRef.current) URL.revokeObjectURL(recordingPreviewUrlRef.current); }, []);
 
   const mediaPreferenceKey = (classroomId: string) => `nexora_classroom_media:${classroomId}:${profile.id}`;
   const saveMediaPreference = (classroomId: string, media: 'camera' | 'microphone', enabled: boolean) => {
@@ -273,7 +300,10 @@ export const LiveClassroom: React.FC<Props> = ({ profile, theme, onSignIn }) => 
         if (cancelled) return;
         current = new Room({ adaptiveStream: true, dynacast: true });
         const update = () => { setRoom((existing) => { if (current && existing !== current) return current; return existing; }); setRoomRevision((value) => value + 1); };
-        current.on(RoomEvent.ParticipantConnected, update)
+        current.on(RoomEvent.ParticipantConnected, (participant) => {
+          update();
+          if (canManageClassroomMember(active.membership) && recordingEngineRef.current) void current?.localParticipant.publishData(new TextEncoder().encode(JSON.stringify({ active: true })), { reliable: true, topic: 'nexora-classroom-recording', destinationIdentities: [participant.identity] });
+        })
           .on(RoomEvent.ParticipantDisconnected, update)
           .on(RoomEvent.TrackSubscribed, update)
           .on(RoomEvent.TrackUnsubscribed, update)
@@ -287,6 +317,10 @@ export const LiveClassroom: React.FC<Props> = ({ profile, theme, onSignIn }) => 
             }
           })
           .on(RoomEvent.DataReceived, (payload, sender, _kind, topic) => {
+            if (topic === 'nexora-classroom-recording' && sender) {
+              try { const message = JSON.parse(new TextDecoder().decode(payload)); if (typeof message.active === 'boolean') setRemoteRecording(message.active); } catch { /* Ignore malformed status notices. */ }
+              return;
+            }
             if (!sender || sender.identity !== presentationRef.current?.presenter_id) return;
             try {
               const message = JSON.parse(new TextDecoder().decode(payload));
@@ -367,6 +401,11 @@ export const LiveClassroom: React.FC<Props> = ({ profile, theme, onSignIn }) => 
   }, [signedIn, recoveryCode]);
   const closeRoom = async (endForEveryone = false) => {
     if (!active) return;
+    if (recordingEngineRef.current) {
+      try { const finished = await recordingEngineRef.current.stop(); recordingEngineRef.current = null; setRecording(finished); setRecordingChoice(finished); await refreshRecordingList(); }
+      catch (cause) { setError(`Recording could not be finalized; it remains in local recovery storage. ${apiMessage(cause)}`); }
+      return;
+    }
     setBusy(true); setError('');
     try {
       if (endForEveryone && active.membership.role === 'host') await classroomService.end(active.classroom.id);
@@ -378,6 +417,62 @@ export const LiveClassroom: React.FC<Props> = ({ profile, theme, onSignIn }) => 
       window.history.replaceState({}, '', '/classroom');
     } catch (cause) { setError(apiMessage(cause)); }
     finally { setBusy(false); }
+  };
+  const startClassroomRecording = async () => {
+    if (!active || !room || !canManageClassroomMember(active.membership) || recordingEngineRef.current || recordingWorking) return;
+    setRecordingWorking(true); setError('');
+    try {
+      const engine = await ClassroomRecordingEngine.start({ room, classroomId: active.classroom.id, classroomTitle: active.classroom.title, ownerId: profile.id, includeTeacherMicrophone: includeTeacherMic, includeDisplayAudio }, (snapshot) => {
+        setRecording(snapshot);
+        setRecordingList((current) => [snapshot, ...current.filter((item) => item.id !== snapshot.id)].sort((a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt)));
+        if (snapshot.status === 'ready') { recordingEngineRef.current = null; setRecordingChoice(snapshot); void refreshRecordingList(); }
+      }, (cause) => setError(cause.message));
+      recordingEngineRef.current = engine; setRecording(engine.snapshot);
+      await refreshRecordingList();
+      await room.localParticipant.publishData(new TextEncoder().encode(JSON.stringify({ active: true })), { reliable: true, topic: 'nexora-classroom-recording' });
+    } catch (cause) { setError(`Classroom recording could not start. ${apiMessage(cause)}`); }
+    finally { setRecordingWorking(false); }
+  };
+  const finishClassroomRecording = async () => {
+    const engine = recordingEngineRef.current;
+    if (!engine) return;
+    setRecordingWorking(true);
+    try {
+      const finished = await engine.stop(); recordingEngineRef.current = null; setRecording(finished); setRecordingChoice(finished); await refreshRecordingList();
+      await room?.localParticipant.publishData(new TextEncoder().encode(JSON.stringify({ active: false })), { reliable: true, topic: 'nexora-classroom-recording' });
+    } catch (cause) { setError(`Recording could not be finalized. Its saved chunks remain in local recovery storage. ${apiMessage(cause)}`); }
+    finally { setRecordingWorking(false); }
+  };
+  const saveRecordingChoice = async () => {
+    if (!recordingChoice) return;
+    setRecordingWorking(true);
+    try { await saveRecordingToDevice(recordingChoice); setRecordingChoice(null); setRecording((current) => current?.id === recordingChoice.id ? { ...current, status: 'saved' } : current); await refreshRecordingList(); setError(''); }
+    catch (cause) { if (cause instanceof DOMException && cause.name === 'AbortError') return; setError(`Could not save the classroom recording. It remains in your local recording library. ${apiMessage(cause)}`); }
+    finally { setRecordingWorking(false); }
+  };
+  const keepRecordingLocal = async () => {
+    if (!recordingChoice) return;
+    if (!window.confirm(`Discard “${recordingChoice.classroomTitle}” and permanently delete its local recording chunks?`)) return;
+    setRecordingWorking(true);
+    try { await deleteClassroomRecording(recordingChoice.id); setRecordingChoice(null); setRecording((current) => current?.id === recordingChoice.id ? null : current); await refreshRecordingList(); }
+    finally { setRecordingWorking(false); }
+  };
+  const renameRecording = async (item: ClassroomRecording) => {
+    const title = window.prompt('Recording title', item.classroomTitle);
+    if (title === null || !title.trim()) return;
+    try { const renamed = await renameClassroomRecording(item, title); setRecordingList((current) => current.map((entry) => entry.id === item.id ? renamed : entry)); }
+    catch (cause) { setError(`Recording could not be renamed. ${apiMessage(cause)}`); }
+  };
+  const previewClassroomRecording = async (item: ClassroomRecording) => {
+    try {
+      if (recordingPreview) URL.revokeObjectURL(recordingPreview.url);
+      const blob = await readRecordingBlob(item.id, item.mimeType); setRecordingPreview({ id: item.id, url: URL.createObjectURL(blob) });
+    } catch (cause) { setError(`This recording preview could not be opened. ${apiMessage(cause)}`); }
+  };
+  const discardClassroomRecording = async (item: ClassroomRecording) => {
+    if (!window.confirm(`Permanently delete the local recording “${item.classroomTitle}” from this browser?`)) return;
+    try { await deleteClassroomRecording(item.id); if (recordingPreview?.id === item.id) { URL.revokeObjectURL(recordingPreview.url); setRecordingPreview(null); } await refreshRecordingList(); }
+    catch (cause) { setError(`Recording could not be deleted. ${apiMessage(cause)}`); }
   };
   const toggleCamera = async () => {
     if (!room) return;
@@ -570,10 +665,14 @@ export const LiveClassroom: React.FC<Props> = ({ profile, theme, onSignIn }) => 
 
   if (!active) return <section className="mx-auto max-w-5xl space-y-6 text-white">
     <header className="rounded-3xl border border-slate-800 bg-gradient-to-br from-slate-900 to-slate-950 p-6 sm:p-9"><div className="flex items-center gap-2 text-xs font-bold uppercase tracking-[0.2em] text-cyan-300"><Video size={16} />NEXORA Live Classroom</div><h1 className="mt-3 text-3xl font-black tracking-tight sm:text-4xl">Teach together, live.</h1><p className="mt-3 max-w-2xl text-sm leading-6 text-slate-300">Create a private classroom or join with an invitation code. Camera and microphone stay off until you turn them on.</p></header>
-    <div className="grid gap-5 lg:grid-cols-2"><form onSubmit={(event) => { event.preventDefault(); void createRoom(); }} className="rounded-2xl border border-slate-800 bg-slate-900 p-6"><div className="grid h-11 w-11 place-items-center rounded-xl bg-cyan-400/10 text-cyan-300"><Plus /></div><h2 className="mt-4 text-xl font-bold">Create a classroom</h2><p className="mt-1 text-sm text-slate-400">You’ll be the host. Share the code to invite students.</p><label className="mt-5 block text-xs font-semibold text-slate-300">Classroom name<input value={title} onChange={(event) => setTitle(event.target.value)} maxLength={100} className="mt-2 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-3 text-sm text-white outline-none focus:border-cyan-400" /></label><button disabled={busy || !title.trim()} className="mt-4 inline-flex items-center gap-2 rounded-xl bg-cyan-300 px-4 py-3 text-sm font-bold text-slate-950 disabled:opacity-50">{busy ? <Loader2 className="animate-spin" size={16} /> : <Plus size={16} />}Create classroom</button></form>
+    <div className="grid gap-5 lg:grid-cols-2"><form onSubmit={(event) => { event.preventDefault(); void createRoom(); }} className="rounded-2xl border border-slate-800 bg-slate-900 p-6"><div className="grid h-11 w-11 place-items-center rounded-xl bg-cyan-400/10 text-cyan-300"><Plus /></div><h2 className="mt-4 text-xl font-bold">Create a classroom</h2><p className="mt-1 text-sm text-slate-400">You’ll be the host. Share the code to invite students.</p><label className="mt-5 block text-xs font-semibold text-slate-300">Classroom name<input value={title} onChange={(event) => setTitle(event.target.value)} maxLength={100} className="mt-2 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-3 text-sm text-white outline-none focus:border-cyan-400" /></label><label className="mt-4 flex items-start gap-3 rounded-xl border border-slate-800 bg-slate-950 p-3 text-xs text-slate-300"><input type="checkbox" checked={recordOnStart} onChange={(event) => setRecordOnStart(event.target.checked)} className="mt-0.5 accent-cyan-400" /><span><strong className="text-white">Enable classroom recording</strong><span className="mt-1 block text-slate-400">Off by default. After entering, choose a screen/window and start recording. Nothing is sent to cloud storage.</span></span></label><button disabled={busy || !title.trim()} className="mt-4 inline-flex items-center gap-2 rounded-xl bg-cyan-300 px-4 py-3 text-sm font-bold text-slate-950 disabled:opacity-50">{busy ? <Loader2 className="animate-spin" size={16} /> : <Plus size={16} />}Create classroom</button></form>
       <form onSubmit={(event) => { event.preventDefault(); void joinRoom(); }} className="rounded-2xl border border-slate-800 bg-slate-900 p-6"><div className="grid h-11 w-11 place-items-center rounded-xl bg-violet-400/10 text-violet-300"><Users /></div><h2 className="mt-4 text-xl font-bold">Join a classroom</h2><p className="mt-1 text-sm text-slate-400">Enter the 8-character code shared by your teacher.</p><label className="mt-5 block text-xs font-semibold text-slate-300">Meeting code<input autoComplete="off" value={code} onChange={(event) => setCode(event.target.value.toUpperCase().replace(/[^A-HJ-NP-Z2-9]/g, '').slice(0, 8))} maxLength={8} placeholder="ABCD2345" className="mt-2 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-3 font-mono text-lg uppercase tracking-[0.25em] text-white outline-none focus:border-violet-400" /></label><button disabled={busy || code.length !== 8} className="mt-4 inline-flex items-center gap-2 rounded-xl bg-violet-300 px-4 py-3 text-sm font-bold text-slate-950 disabled:opacity-50">{busy ? <Loader2 className="animate-spin" size={16} /> : <Users size={16} />}Join classroom</button></form></div>
     {error && <p role="alert" className="rounded-xl border border-rose-500/30 bg-rose-950/30 p-4 text-sm text-rose-200">{error}</p>}
     <p className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 text-xs leading-5 text-slate-400">Classroom creation, invitations, and joining work independently of audio/video. LiveKit media status is checked after you enter the room.</p>
+    <RecoveredRecordingNotice recordings={recordingList} onSave={(item) => setRecordingChoice(item)} onDelete={(item) => void discardClassroomRecording(item)} />
+    <ClassroomRecordingLibrary recordings={recordingList} onRefresh={() => void refreshRecordingList()} onPreview={(item) => void previewClassroomRecording(item)} onSave={(item) => { setRecordingChoice(item); }} onRename={(item) => void renameRecording(item)} onDelete={(item) => void discardClassroomRecording(item)} />
+    {recordingPreview && <RecordingPreview url={recordingPreview.url} onClose={() => { URL.revokeObjectURL(recordingPreview.url); setRecordingPreview(null); }} />}
+    {recordingChoice && <RecordingDecision recording={recordingChoice} busy={recordingWorking} onSave={() => void saveRecordingChoice()} onKeep={() => void keepRecordingLocal()} />}
   </section>;
 
   const isHost = active.membership.role === 'host';
@@ -589,9 +688,13 @@ export const LiveClassroom: React.FC<Props> = ({ profile, theme, onSignIn }) => 
   const codeState = presentation?.code_state || DEFAULT_CLASSROOM_CODE;
   const isTeacher = canManageClassroomMember(active.membership);
   return <section className="mx-auto max-w-[1500px] space-y-4 text-white">
-    <header className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-950 px-4 py-3"><div className="min-w-0"><div className="flex items-center gap-2 text-xs text-cyan-300"><span className={`h-2 w-2 rounded-full ${connection === 'connected' ? 'bg-emerald-400' : connection === 'reconnecting' ? 'bg-amber-400' : 'bg-rose-400'}`} />{connection === 'connected' ? 'Live' : connection === 'reconnecting' ? 'Reconnecting' : connection === 'connecting' ? 'Connecting' : 'Media unavailable'}<span className="text-slate-500">· {Math.floor(Math.max(0, now - Date.parse(active.classroom.created_at)) / 60000)} min</span></div><h1 className="mt-1 truncate text-lg font-bold">{active.classroom.title}</h1></div><div className="flex items-center gap-2">{isHost && <button onClick={() => void toggleRoomLock()} title={details?.classroom.is_locked ? 'Unlock room' : 'Lock room to new students'} className="rounded-lg border border-slate-700 px-3 py-2 text-xs text-slate-300">{details?.classroom.is_locked ? 'Unlock' : 'Lock room'}</button>}<span className="rounded-lg border border-slate-700 px-3 py-2 font-mono text-xs tracking-widest">{active.classroom.meeting_code}</span><button onClick={() => void copyInvite()} title="Copy invitation link" className="rounded-lg border border-slate-700 p-2 text-slate-300 hover:bg-slate-800"><Copy size={16} /></button><button onClick={() => void closeRoom(isHost)} disabled={busy} className="rounded-lg border border-rose-500/40 px-3 py-2 text-xs font-semibold text-rose-200 hover:bg-rose-950/50">{isHost ? 'End for everyone' : 'Leave'}</button></div></header>
+    <header className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-950 px-4 py-3"><div className="min-w-0"><div className="flex items-center gap-2 text-xs text-cyan-300"><span className={`h-2 w-2 rounded-full ${connection === 'connected' ? 'bg-emerald-400' : connection === 'reconnecting' ? 'bg-amber-400' : 'bg-rose-400'}`} />{connection === 'connected' ? 'Live' : connection === 'reconnecting' ? 'Reconnecting' : connection === 'connecting' ? 'Connecting' : 'Media unavailable'}<span className="text-slate-500">· {Math.floor(Math.max(0, now - Date.parse(active.classroom.created_at)) / 60000)} min</span></div><h1 className="mt-1 truncate text-lg font-bold">{active.classroom.title}</h1></div><div className="flex items-center gap-2">{isHost && <button onClick={() => void toggleRoomLock()} title={details?.classroom.is_locked ? 'Unlock room' : 'Lock room to new students'} className="rounded-lg border border-slate-700 px-3 py-2 text-xs text-slate-300">{details?.classroom.is_locked ? 'Unlock' : 'Lock'}</button>}<span className="rounded-lg border border-slate-700 px-3 py-2 font-mono text-xs tracking-widest">{active.classroom.meeting_code}</span><button onClick={() => void copyInvite()} title="Copy invitation link" className="rounded-lg border border-slate-700 p-2 text-slate-300 hover:bg-slate-800"><Copy size={16} /></button><button onClick={() => void closeRoom(isHost)} disabled={busy} className="rounded-lg border border-rose-500/40 px-3 py-2 text-xs font-semibold text-rose-200 hover:bg-rose-950/50">{recordingEngineRef.current ? 'Stop & leave' : isHost ? 'End for everyone' : 'Leave'}</button></div></header>
     {error && <p role="alert" className="flex items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-950/30 px-4 py-3 text-sm text-amber-100"><span>{error}</span><button onClick={() => setError('')} aria-label="Dismiss" className="shrink-0"><X size={15} /></button></p>}
     {mediaMessage && <p role="status" className="rounded-xl border border-amber-500/30 bg-amber-950/20 px-4 py-3 text-sm text-amber-100">{mediaMessage} The meeting code, invitation, chat, and room information remain available.</p>}
+    {remoteRecording && !isTeacher && <p role="status" className="flex items-center gap-2 rounded-xl border border-rose-500/30 bg-rose-950/30 px-4 py-3 text-xs text-rose-100"><span className="h-2 w-2 animate-pulse rounded-full bg-rose-400" />The teacher is recording this classroom locally on their device.</p>}
+    {isTeacher && <section className="rounded-2xl border border-slate-800 bg-slate-950 p-4"><div className="flex flex-wrap items-center justify-between gap-3"><div><h2 className="flex items-center gap-2 text-sm font-bold"><HardDrive size={16} className="text-cyan-300" />Classroom recording <span className="rounded-full bg-slate-800 px-2 py-0.5 text-[9px] font-semibold text-slate-300">LOCAL ONLY</span></h2><p className="mt-1 text-[11px] text-slate-400">Records the selected screen and each subscribed LiveKit student microphone track. Teacher microphone is an explicit opt-in. Nothing is uploaded.</p>{recordingEngineRef.current && <div className="mt-2 flex flex-wrap items-center gap-3 text-[10px] text-slate-400"><span>{recordingEngineRef.current.mimeType || 'Browser codec'} · {recordingEngineRef.current.videoSize.width}×{recordingEngineRef.current.videoSize.height}</span><span>{recordingEngineRef.current.remoteSourceCount} remote mic source{recordingEngineRef.current.remoteSourceCount === 1 ? '' : 's'}</span><span>Teacher mic {includeTeacherMic ? 'enabled by your choice' : 'off'}</span><span className="flex items-center gap-1">Mixer <span className="h-1.5 w-16 overflow-hidden rounded-full bg-slate-800"><span className="block h-full bg-cyan-300 transition-[width]" style={{ width: `${Math.round(recordingEngineRef.current.audioLevel * 100)}%` }} /></span></span></div>}</div><div className="flex flex-wrap items-center gap-2">{!recordingEngineRef.current ? <button disabled={!room || recordingWorking} onClick={() => void startClassroomRecording()} className="inline-flex items-center gap-2 rounded-xl bg-rose-500 px-3 py-2 text-xs font-bold text-white disabled:opacity-50">{recordingWorking ? <Loader2 size={14} className="animate-spin" /> : <Play size={14} />}Start recording</button> : <><span className="inline-flex items-center gap-2 rounded-lg border border-rose-500/30 bg-rose-950/30 px-3 py-2 font-mono text-xs text-rose-100"><span className="h-2 w-2 animate-pulse rounded-full bg-rose-400" />REC {formatRecordingDuration(recordingEngineRef.current.durationMs)} · {recordingEngineRef.current.sourceCount} audio source{recordingEngineRef.current.sourceCount === 1 ? '' : 's'}</span><button onClick={() => recordingEngineRef.current?.isPaused ? recordingEngineRef.current.resume() : recordingEngineRef.current?.pause()} className="inline-flex items-center gap-1 rounded-lg border border-slate-700 px-3 py-2 text-xs">{recordingEngineRef.current.isPaused ? <Play size={13} /> : <Pause size={13} />}{recordingEngineRef.current.isPaused ? 'Resume' : 'Pause'}</button><button onClick={() => void finishClassroomRecording()} disabled={recordingWorking} className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 px-3 py-2 text-xs text-rose-100"><Square size={12} />Stop</button></>}</div></div>{!recordingEngineRef.current && <div className="mt-3 flex flex-wrap items-center gap-4 border-t border-slate-800 pt-3"><label className="flex items-center gap-2 text-xs text-slate-300"><input type="checkbox" checked={includeTeacherMic} onChange={(event) => setIncludeTeacherMic(event.target.checked)} className="accent-cyan-400" />Include teacher microphone (permission asked only after Start)</label><label className="flex items-center gap-2 text-xs text-slate-300"><input type="checkbox" checked={includeDisplayAudio} onChange={(event) => setIncludeDisplayAudio(event.target.checked)} className="accent-cyan-400" />Include selected screen/tab audio</label><span className="text-[10px] text-slate-500">Display audio may duplicate call audio; it is off by default. Participants see a recording notice.</span></div>}{recordOnStart && !recording && <p className="mt-3 rounded-lg bg-cyan-950/30 p-2 text-[11px] text-cyan-100">You enabled recording for this classroom. Start recording above when ready; it remains off until you click Start.</p>}</section>}
+    {recordingPreview && <RecordingPreview url={recordingPreview.url} onClose={() => { URL.revokeObjectURL(recordingPreview.url); setRecordingPreview(null); }} />}
+    {recordingChoice && <RecordingDecision recording={recordingChoice} busy={recordingWorking} onSave={() => void saveRecordingChoice()} onKeep={() => void keepRecordingLocal()} />}
     <div className={`grid items-start gap-4 ${sidebarOpen ? 'xl:grid-cols-[minmax(0,1fr)_minmax(260px,0.85fr)_minmax(220px,0.7fr)]' : 'xl:grid-cols-[minmax(0,1fr)_340px]'}`}>
       <div className={`min-w-0 space-y-3 ${expandedStage ? 'xl:col-span-full' : ''}`}>
         {boardForClass && <div className={presentationBoard && !spotlightParticipant ? 'relative rounded-2xl border border-cyan-800/60 bg-slate-950 p-3' : 'hidden'} aria-hidden={!presentationBoard || Boolean(spotlightParticipant)}><div className="mb-2 flex items-center justify-between gap-3 px-1"><div><div className="text-sm font-bold text-cyan-100">{isTeacher ? 'Presenting Smart Board' : 'Teacher is presenting the Smart Board'}</div><div className="mt-1 text-xs text-slate-400">Classroom media · {connection}</div></div>{presentationBoard && <div className="flex gap-2"><button onClick={() => setExpandedStage((value) => !value)} aria-label={expandedStage ? 'Restore layout' : 'Expand presentation'} className="rounded-lg border border-slate-700 p-2 text-slate-300"><Maximize2 size={15}/></button>{isHost && <button onClick={() => void setPresentationMode('meeting').catch((cause) => setError(apiMessage(cause)))} className="rounded-lg border border-slate-700 px-3 py-2 text-xs text-slate-300">Stop presenting</button>}</div>}</div>{presentationBoard && isHost && <label className="mb-2 flex items-center gap-2 px-1 text-xs text-slate-400">Board access<select aria-label="Board access mode" value={presentation?.board_permission_mode || 'teacher_only'} onChange={(event) => void setBoardPermissionMode(event.target.value as ClassroomBoardPermissionMode)} className="rounded border border-slate-700 bg-slate-900 px-2 py-1 text-slate-100"><option value="teacher_only">Teacher only</option><option value="view_only">View only</option><option value="collaborative">Collaborative</option></select></label>}{presentationBoard && isHost && presentation?.board_permission_mode === 'collaborative' && <p className="mb-2 px-1 text-xs text-slate-400">Grant editing to individual participants below.</p>}<Suspense fallback={<div className="grid min-h-[50vh] place-items-center text-sm text-slate-400"><Loader2 className="mr-2 inline animate-spin" size={16} />Opening the shared board…</div>}><EmbeddedMeetWorkspace key={active.classroom.id} profile={profile} theme={theme} onSignIn={onSignIn} classroomBoardId={boardForClass.boardId} classroomShareToken={boardForClass.shareToken} classroomCanEdit={canEditPresentedBoard(presentation?.board_permission_mode || 'teacher_only', active.membership.role, active.membership.can_edit_board)} classroomId={active.classroom.id} meetingId={active.classroom.meeting_code} /></Suspense></div>}
@@ -610,6 +713,8 @@ export const LiveClassroom: React.FC<Props> = ({ profile, theme, onSignIn }) => 
           <button onClick={() => setParticipantsOpen((value) => !value)} className="inline-flex items-center gap-2 rounded-xl bg-slate-800 px-4 py-3 text-sm font-semibold text-white"><Users size={17} />{details?.members.length || 0}</button>
           <button onClick={() => setChatOpen((value) => !value)} className="inline-flex items-center gap-2 rounded-xl bg-slate-800 px-4 py-3 text-sm font-semibold text-white"><MessageCircle size={17} />Chat</button>
         </div>
+        <RecoveredRecordingNotice recordings={recordingList} onSave={(item) => setRecordingChoice(item)} onDelete={(item) => void discardClassroomRecording(item)} />
+        <ClassroomRecordingLibrary recordings={recordingList} onRefresh={() => void refreshRecordingList()} onPreview={(item) => void previewClassroomRecording(item)} onSave={(item) => setRecordingChoice(item)} onRename={(item) => void renameRecording(item)} onDelete={(item) => void discardClassroomRecording(item)} />
         {participantsOpen && <div className="rounded-2xl border border-slate-800 bg-slate-950 p-4"><h2 className="mb-3 text-sm font-bold">Participants · {details?.members.length || 0}</h2><div className="space-y-2">{visibleMembers.map((member) => <div key={member.user_id} className="flex items-center justify-between gap-3 rounded-lg bg-slate-900 px-3 py-2 text-xs"><span className="truncate">{member.user_id === profile.id ? `${profile.displayName} (you)` : room?.remoteParticipants.get(member.user_id)?.name || member.user_id}</span><span className="ml-2 shrink-0 text-slate-400">{member.hand_raised ? '✋ ' : ''}{member.role}</span>{isHost && member.user_id !== profile.id && <div className="flex gap-1"><button onClick={() => void changeMemberRole(member)} className="rounded-md bg-slate-800 px-2 py-1 text-[10px] text-cyan-200">Make {member.role === 'teacher' ? 'student' : 'teacher'}</button>{presentation?.mode === 'code' && member.role !== 'host' && <button onClick={() => void changeCodeAccess(member)} className="rounded-md bg-slate-800 px-2 py-1 text-[10px] text-violet-200">{member.can_edit_code ? 'Revoke code edit' : 'Allow code edit'}</button>}{presentation?.mode === 'smartboard' && presentation.board_permission_mode === 'collaborative' && member.role !== 'host' && <button onClick={() => void changeBoardAccess(member)} className="rounded-md bg-slate-800 px-2 py-1 text-[10px] text-violet-200">{member.can_edit_board ? 'Revoke board edit' : 'Allow board edit'}</button>}</div>}</div>)}</div>{(details?.members.length || 0) > participantPageSize && <div className="mt-3 flex items-center justify-center gap-3"><button disabled={!participantPage} onClick={() => setParticipantPage((page) => page - 1)} className="rounded-md border border-slate-700 px-2 py-1 text-xs disabled:opacity-40">Previous</button><span className="text-[10px] text-slate-500">{participantPage + 1}/{Math.ceil((details?.members.length || 0) / participantPageSize)}</span><button disabled={(participantPage + 1) * participantPageSize >= (details?.members.length || 0)} onClick={() => setParticipantPage((page) => page + 1)} className="rounded-md border border-slate-700 px-2 py-1 text-xs disabled:opacity-40">Next</button></div>}</div>}
       </div>
       {sidebarOpen && <aside className="flex max-h-[78vh] min-h-[320px] flex-col gap-3 overflow-hidden rounded-2xl border border-slate-800 bg-slate-950 p-3"><header className="flex items-center justify-between"><div><h2 className="text-sm font-bold">Class participants</h2><p className="text-[10px] text-slate-500">{participants.length} in this room</p></div><button onClick={() => setSidebarOpen(false)} aria-label="Collapse participant sidebar" className="rounded-lg p-2 text-slate-400 hover:bg-slate-800"><X size={14}/></button></header>{presentingParticipant && <div><div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-cyan-300">Teacher · {activeSpeakers.has(presentingParticipant.identity) ? 'Speaking' : 'Pinned'}</div><button className="w-full text-left" onClick={() => setSpotlightId(presentingParticipant.identity)}><VideoTile participant={presentingParticipant} local={presentingParticipant.identity === profile.id} active={activeSpeakers.has(presentingParticipant.identity)} compact source="camera"/></button></div>}<div className="min-h-0 flex-1 overflow-y-auto"><div className="mb-2 text-[10px] font-bold uppercase tracking-wider text-slate-400">Students</div><div className="grid grid-cols-2 gap-2">{visibleParticipants.filter((participant) => participant.identity !== presentation?.presenter_id).map((participant) => <button key={participant.identity} onClick={() => setSpotlightId(participant.identity)} className="min-w-0 text-left"><VideoTile participant={participant} local={participant.identity === profile.id} active={activeSpeakers.has(participant.identity)} compact source="camera"/><span className="mt-1 block truncate text-[10px] text-slate-300">{details?.members.find((member) => member.user_id === participant.identity)?.hand_raised ? '✋ ' : ''}{participant.name || participant.identity}</span></button>)}</div>{!participants.length && <p className="py-4 text-center text-xs text-slate-500">No connected video participants.</p>}</div><footer className="flex items-center justify-between gap-2 border-t border-slate-800 pt-2"><button disabled={!participantPage} onClick={() => setParticipantPage((page) => page - 1)} className="rounded-md border border-slate-700 px-2 py-1 text-[10px] disabled:opacity-40">Previous</button><span className="text-[10px] text-slate-500">Page {participantPage + 1} · {Math.ceil(participants.length / participantPageSize)}</span><button disabled={(participantPage + 1) * participantPageSize >= participants.length} onClick={() => setParticipantPage((page) => page + 1)} className="rounded-md border border-slate-700 px-2 py-1 text-[10px] disabled:opacity-40">Next</button></footer></aside>}
@@ -619,3 +724,28 @@ export const LiveClassroom: React.FC<Props> = ({ profile, theme, onSignIn }) => 
     <div className="sr-only" aria-live="polite">{connection} · {participants.length} connected</div>
   </section>;
 };
+
+function formatRecordingDuration(milliseconds: number): string {
+  const totalSeconds = Math.floor(Math.max(0, milliseconds) / 1000);
+  return `${String(Math.floor(totalSeconds / 60)).padStart(2, '0')}:${String(totalSeconds % 60).padStart(2, '0')}`;
+}
+
+function ClassroomRecordingLibrary({ recordings, onRefresh, onPreview, onSave, onRename, onDelete }: { recordings: ClassroomRecording[]; onRefresh: () => void; onPreview: (recording: ClassroomRecording) => void; onSave: (recording: ClassroomRecording) => void; onRename: (recording: ClassroomRecording) => void; onDelete: (recording: ClassroomRecording) => void }) {
+  return <section className="rounded-2xl border border-slate-800 bg-slate-950 p-4"><div className="flex items-center justify-between gap-3"><div><h2 className="flex items-center gap-2 text-sm font-bold"><HardDrive size={15} className="text-cyan-300" />Local classroom recordings</h2><p className="mt-1 text-[10px] text-slate-500">Private to this browser profile. Exports do not delete the local recovery copy.</p></div><button onClick={onRefresh} className="rounded-lg border border-slate-700 px-2.5 py-1.5 text-[10px] text-slate-300">Refresh library</button></div>
+    {!recordings.length ? <p className="mt-3 rounded-lg bg-slate-900 px-3 py-4 text-center text-xs text-slate-500">No local recordings yet.</p> : <div className="mt-3 space-y-2">{recordings.map((item) => <article key={item.id} className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-slate-900/70 p-3"><div className="min-w-0"><div className="truncate text-xs font-semibold text-white">{item.classroomTitle}</div><div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-[10px] text-slate-400"><span>{new Date(item.startedAt).toLocaleString()}</span><span>{formatRecordingDuration(item.durationMs)}</span><span>{item.width && item.height ? `${item.width}×${item.height}` : 'Screen capture'}</span><span>{(item.bytes / 1024 / 1024).toFixed(1)} MB</span><span>{item.mimeType || 'Browser codec'}</span><span className={item.status === 'interrupted' ? 'text-amber-300' : item.status === 'recording' ? 'text-rose-300' : 'text-emerald-300'}>{item.status === 'interrupted' ? 'Recovered after reload' : item.status}</span></div></div><div className="flex shrink-0 items-center gap-1"><button onClick={() => onPreview(item)} disabled={!item.chunkCount} title="Preview" className="rounded-lg border border-slate-700 p-2 text-slate-300 disabled:opacity-40"><Play size={13}/></button><button onClick={() => onSave(item)} disabled={!item.chunkCount || item.status === 'recording' || item.status === 'paused'} title="Save a copy to your device" className="rounded-lg border border-cyan-700/50 p-2 text-cyan-200 disabled:opacity-40"><Download size={13}/></button><button onClick={() => onRename(item)} title="Rename recording" className="rounded-lg border border-slate-700 p-2 text-slate-300"><Pencil size={13}/></button><button onClick={() => onDelete(item)} disabled={item.status === 'recording' || item.status === 'paused'} title="Delete recording from this browser" className="rounded-lg border border-rose-900/60 p-2 text-rose-200 disabled:opacity-40"><Trash2 size={13}/></button></div></article>)}</div>}
+  </section>;
+}
+
+function RecoveredRecordingNotice({ recordings, onSave, onDelete }: { recordings: ClassroomRecording[]; onSave: (recording: ClassroomRecording) => void; onDelete: (recording: ClassroomRecording) => void }) {
+  const recovered = recordings.filter((item) => item.status === 'interrupted' && item.chunkCount > 0);
+  if (!recovered.length) return null;
+  return <section role="status" className="rounded-xl border border-amber-500/30 bg-amber-950/25 p-4"><h2 className="text-sm font-bold text-amber-100">An unfinished classroom recording was found.</h2><p className="mt-1 text-xs text-amber-100/70">The last saved chunks are recoverable. The final media segment may be incomplete because the browser ended unexpectedly.</p><div className="mt-3 space-y-2">{recovered.map((item) => <div key={item.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-slate-950/60 p-2"><span className="text-xs text-white">{item.classroomTitle} · {formatRecordingDuration(item.durationMs)} · {(item.bytes / 1024 / 1024).toFixed(1)} MB</span><span className="flex gap-2"><button onClick={() => onSave(item)} className="rounded-md bg-amber-300 px-3 py-1.5 text-[10px] font-bold text-slate-950">Recover and save</button><button onClick={() => onDelete(item)} className="rounded-md border border-rose-700 px-3 py-1.5 text-[10px] text-rose-200">Delete</button></span></div>)}</div></section>;
+}
+
+function RecordingDecision({ recording, busy, onSave, onKeep }: { recording: ClassroomRecording; busy: boolean; onSave: () => void; onKeep: () => void }) {
+  return <div className="fixed inset-0 z-[120] grid place-items-center bg-black/75 p-4" role="presentation"><section role="dialog" aria-modal="true" aria-labelledby="recording-decision-title" className="w-full max-w-lg rounded-2xl border border-slate-700 bg-slate-950 p-5 shadow-2xl"><div className="flex items-start gap-3"><div className="rounded-xl bg-amber-400/10 p-2 text-amber-300"><AlertTriangle size={20}/></div><div><h2 id="recording-decision-title" className="text-base font-bold text-white">Your classroom recording is ready!</h2><p className="mt-1 text-sm text-slate-300">{recording.classroomTitle} · {formatRecordingDuration(recording.durationMs)} · {recording.width && recording.height ? `${recording.width}×${recording.height}` : 'Screen capture'} · {(recording.bytes / 1024 / 1024).toFixed(1)} MB</p><p className="mt-2 text-xs leading-5 text-slate-400">Would you like to save the complete recording to your device?</p></div></div><div className="mt-5 flex flex-wrap justify-end gap-2"><button disabled={busy} onClick={onKeep} className="rounded-xl border border-slate-700 px-4 py-2.5 text-xs font-semibold text-slate-200">NO — Discard recording</button><button disabled={busy || !recording.chunkCount} onClick={onSave} className="inline-flex items-center gap-2 rounded-xl bg-cyan-300 px-4 py-2.5 text-xs font-bold text-slate-950 disabled:opacity-50">{busy ? <Loader2 size={14} className="animate-spin"/> : <Download size={14}/>}YES — Save to my device</button></div></section></div>;
+}
+
+function RecordingPreview({ url, onClose }: { url: string; onClose: () => void }) {
+  return <div className="fixed inset-0 z-[110] grid place-items-center bg-black/80 p-4" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}><section role="dialog" aria-modal="true" aria-label="Classroom recording preview" className="w-full max-w-5xl rounded-2xl border border-slate-700 bg-slate-950 p-3"><div className="mb-2 flex items-center justify-between px-1"><h2 className="text-sm font-bold text-white">Local recording preview</h2><button onClick={onClose} aria-label="Close preview" className="rounded-lg p-2 text-slate-300 hover:bg-slate-800"><X size={16}/></button></div><video src={url} controls playsInline className="max-h-[78vh] w-full rounded-xl bg-black" /></section></div>;
+}

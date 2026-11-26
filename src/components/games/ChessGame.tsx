@@ -5,8 +5,9 @@ import { storageService } from '../../services/storage';
 import { apiService } from '../../services/api';
 import { messagingService } from '../../services/messaging';
 import { chessMultiplayer, FriendChessGame } from '../../services/chessMultiplayer';
+import { orientChessBoard, squareAtDisplayCoordinate } from '../../services/chessPresentation';
 import { UserProfile } from '../../types';
-import { RotateCcw, Undo2, Award, Users, Bot, Swords, RefreshCw, Copy, Check, Globe, UserPlus, Mail, Clock3 } from 'lucide-react';
+import { RotateCcw, Undo2, Award, Users, Bot, Swords, RefreshCw, Copy, Check, Globe, UserPlus, Mail, Clock3, MessageCircle, ExternalLink } from 'lucide-react';
 import confetti from 'canvas-confetti';
 
 interface ChessGameProps {
@@ -43,16 +44,41 @@ export const ChessGame: React.FC<ChessGameProps> = ({ onBackToGames, currentUser
   const [opponentName, setOpponentName] = useState<string>('Waiting for opponent...');
   const [copiedCode, setCopiedCode] = useState<boolean>(false);
   const [friendGames, setFriendGames] = useState<FriendChessGame[]>([]);
-  const [friendContacts, setFriendContacts] = useState<Array<{ userId: string; displayName: string }>>([]);
+  const [friendContacts, setFriendContacts] = useState<Array<{ userId: string; displayName: string; avatarUrl?: string }>>([]);
   const [selectedFriendId, setSelectedFriendId] = useState('');
   const [activeFriendGameId, setActiveFriendGameId] = useState('');
   const [friendBusy, setFriendBusy] = useState(false);
   const [friendError, setFriendError] = useState('');
   const [onlineError, setOnlineError] = useState('');
+  const [timeControlSeconds, setTimeControlSeconds] = useState(300);
+  const [clockNow, setClockNow] = useState(Date.now());
+  const [onlineRoom, setOnlineRoom] = useState<any>(null);
+  const [chatOpen, setChatOpen] = useState(false);
+  const [chatConversationId, setChatConversationId] = useState('');
+  const [chatMessages, setChatMessages] = useState<any[]>([]);
+  const [chatDraft, setChatDraft] = useState('');
+  const [chatError, setChatError] = useState('');
   const pollTimerRef = useRef<any>(null);
 
   const profile = storageService.getProfile();
   const activeFriendGame = friendGames.find((item) => item.id === activeFriendGameId) || null;
+  const activeOpponentId = mode === 'friends' && activeFriendGame
+    ? (activeFriendGame.host_id === currentUser.id ? activeFriendGame.guest_id : activeFriendGame.host_id)
+    : mode === 'online_mp' && onlineRoom
+      ? (onlineRoom.host_id === currentUser.id ? onlineRoom.guest_id : onlineRoom.host_id)
+      : '';
+  const opponentContact = friendContacts.find((item) => item.userId === activeOpponentId);
+  const opponentAvatarUrl = mode === 'friends'
+    ? opponentContact?.avatarUrl
+    : myColor === 'w' ? onlineRoom?.guestAvatar : onlineRoom?.hostAvatar;
+  const matchRow: any = mode === 'friends' ? activeFriendGame : onlineRoom;
+  const configuredSeconds = Number(matchRow?.time_control_seconds || 0);
+  const clockBaseWhite = Number(matchRow?.white_time_ms ?? configuredSeconds * 1000);
+  const clockBaseBlack = Number(matchRow?.black_time_ms ?? configuredSeconds * 1000);
+  const clockElapsed = matchRow?.clock_started_at && matchRow?.status === 'active' ? Math.max(0, clockNow - Date.parse(matchRow.clock_started_at)) : 0;
+  const whiteClockMs = Math.max(0, clockBaseWhite - (game.turn() === 'w' ? clockElapsed : 0));
+  const blackClockMs = Math.max(0, clockBaseBlack - (game.turn() === 'b' ? clockElapsed : 0));
+  const formatClock = (milliseconds: number) => `${Math.floor(milliseconds / 60000)}:${String(Math.floor(milliseconds / 1000) % 60).padStart(2, '0')}`;
 
   const refreshFriendGames = async () => {
     if (!currentUser.id || currentUser.id === 'guest') return;
@@ -76,7 +102,7 @@ export const ChessGame: React.FC<ChessGameProps> = ({ onBackToGames, currentUser
         ]);
         if (!mounted) return;
         const contacts = conversations.filter((item) => item.participantId && !item.participantId.includes(','))
-          .map((item) => ({ userId: item.participantId, displayName: item.participantName }));
+          .map((item) => ({ userId: item.participantId, displayName: item.participantName, avatarUrl: item.participantAvatar }));
         setFriendContacts(contacts);
         setFriendGames(games);
         setSelectedFriendId((old) => old && contacts.some((contact) => contact.userId === old) ? old : contacts[0]?.userId || '');
@@ -94,7 +120,7 @@ export const ChessGame: React.FC<ChessGameProps> = ({ onBackToGames, currentUser
     if (!activeFriendGame || mode !== 'friends') return;
     setMyColor(activeFriendGame.host_id === currentUser.id ? 'w' : 'b');
     const opponentId = activeFriendGame.host_id === currentUser.id ? activeFriendGame.guest_id : activeFriendGame.host_id;
-    setOpponentName(friendContacts.find((item) => item.userId === opponentId)?.displayName || 'Friend');
+    setOpponentName(friendContacts.find((item) => item.userId === opponentId)?.displayName || 'Your opponent');
     if (game.fen() !== activeFriendGame.fen) {
       const restored = new Chess(activeFriendGame.fen);
       setGame(restored);
@@ -105,12 +131,50 @@ export const ChessGame: React.FC<ChessGameProps> = ({ onBackToGames, currentUser
         if (activeFriendGame.pgn) historyGame.loadPgn(activeFriendGame.pgn);
         setMoveHistory(historyGame.history());
       } catch { setMoveHistory([]); }
-      setGameStatus(activeFriendGame.status === 'invited' ? 'Challenge waiting for a response' : restored.isGameOver() ? 'Game finished' : `${restored.turn() === 'w' ? 'White' : 'Black'} to move`);
+      setGameStatus(activeFriendGame.status === 'invited' ? 'Challenge waiting for a response' : restored.isGameOver() || activeFriendGame.status === 'finished' ? 'Game finished' : `Match is live · ${restored.turn() === myColor ? 'Your turn' : 'Opponent’s turn'}`);
     }
-  }, [activeFriendGame?.id, activeFriendGame?.fen, activeFriendGame?.status, mode, currentUser.id, friendContacts]);
+    if (activeFriendGame.status === 'active' && !game.isGameOver()) setGameStatus(`Match is live · ${activeFriendGame.turn === myColor ? 'Your turn' : 'Opponent’s turn'}`);
+  }, [activeFriendGame?.id, activeFriendGame?.fen, activeFriendGame?.status, activeFriendGame?.turn, mode, currentUser.id, friendContacts, myColor]);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setClockNow(Date.now()), 250);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const openOpponentChat = async () => {
+    if (!activeOpponentId) { setChatError('The opponent must join the room before chat is available.'); return; }
+    setChatError('');
+    try {
+      await messagingService.publishMyProfile(currentUser);
+      const id = await messagingService.startDirectConversation(activeOpponentId);
+      setChatConversationId(id);
+      setChatOpen(true);
+    } catch (error) { setChatError(error instanceof Error ? error.message : 'Opponent chat could not be opened.'); }
+  };
+
+  useEffect(() => {
+    if (!chatConversationId) { setChatMessages([]); return; }
+    let active = true;
+    const unsubscribe = messagingService.subscribe(chatConversationId, (message) => {
+      if (active) setChatMessages((items) => items.some((item) => item.id === message.id) ? items : [...items, message]);
+    });
+    void messagingService.listMessages(chatConversationId).then((items) => { if (active) setChatMessages(items); })
+      .catch((error) => { if (active) setChatError(error instanceof Error ? error.message : 'Chat messages could not be loaded.'); });
+    return () => { active = false; unsubscribe(); };
+  }, [chatConversationId]);
+
+  const sendOpponentMessage = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!chatConversationId || !chatDraft.trim()) return;
+    try {
+      const message = await messagingService.sendMessage(chatConversationId, chatDraft.trim());
+      setChatMessages((items) => items.some((item) => item.id === message.id) ? items : [...items, message]);
+      setChatDraft(''); setChatError('');
+    } catch (error) { setChatError(error instanceof Error ? error.message : 'Message could not be sent.'); }
+  };
 
   // Update status messages
-  const refreshGameState = (currentChess: Chess) => {
+  const refreshGameState = (currentChess: Chess, savedPgn?: string) => {
     if (currentChess.isCheckmate()) {
       const winner = currentChess.turn() === 'w' ? 'Black' : 'White';
       setGameStatus(`Checkmate! ${winner} wins.`);
@@ -128,7 +192,14 @@ export const ChessGame: React.FC<ChessGameProps> = ({ onBackToGames, currentUser
       setGameStatus(`${currentChess.turn() === 'w' ? 'White' : 'Black'} to move`);
     }
 
-    setMoveHistory(currentChess.history());
+    if (savedPgn === undefined) setMoveHistory(currentChess.history());
+    else {
+      try {
+        const replay = new Chess();
+        if (savedPgn) replay.loadPgn(savedPgn);
+        setMoveHistory(replay.history());
+      } catch { setMoveHistory([]); }
+    }
   };
 
   // Poll online room state
@@ -143,15 +214,18 @@ export const ChessGame: React.FC<ChessGameProps> = ({ onBackToGames, currentUser
         const res = await apiService.getChessRoom(roomCode);
         if (res && res.room) {
           const r = res.room;
-          if (r.guestName && r.guestName !== opponentName) {
-            setOpponentName(myColor === 'w' ? r.guestName : r.hostName);
-          }
+          setOnlineRoom(r);
+          const remoteName = myColor === 'w' ? r.guestName : r.hostName;
+          setOpponentName(remoteName || (myColor === 'w' ? 'Waiting for opponent to join...' : 'White player'));
+          if (r.status === 'invited') setGameStatus('Room ready · Waiting for an opponent to join');
+          else if (r.status === 'active') setGameStatus(`Match is live · ${game.turn() === myColor ? 'Your turn' : 'Opponent’s turn'}`);
+          else if (r.status === 'finished') setGameStatus('Game finished');
 
           // If FEN on server changed, update local board
           if (r.fen !== game.fen()) {
             const nextGame = new Chess(r.fen);
             setGame(nextGame);
-            refreshGameState(nextGame);
+            refreshGameState(nextGame, r.pgn || '');
           }
         }
       } catch (e) {
@@ -210,7 +284,7 @@ export const ChessGame: React.FC<ChessGameProps> = ({ onBackToGames, currentUser
               const saved = await apiService.sendChessMove(roomCode, selectedSquare, square, 'q');
               const authoritative = new Chess(saved.game.fen);
               setGame(authoritative);
-              refreshGameState(authoritative);
+              refreshGameState(authoritative, saved.game.pgn || '');
               setOnlineError('');
             } catch (error) {
               const restored = new Chess(previousFen);
@@ -268,13 +342,15 @@ export const ChessGame: React.FC<ChessGameProps> = ({ onBackToGames, currentUser
   const handleCreateRoom = async () => {
     setOnlineError('');
     try {
-      const res = await apiService.createChessRoom(profile.id, `${profile.displayName} (White)`);
+      const res = await apiService.createChessRoom(profile.id, `${profile.displayName} (White)`, undefined, timeControlSeconds);
       if (res?.room) {
         setRoomCode(res.room.code);
+        setOnlineRoom(res.room);
         setMyColor('w');
         setIsRoomJoined(true);
         localStorage.setItem('nexora_online_chess_room', JSON.stringify({ code: res.room.code, color: 'w' }));
         setOpponentName('Waiting for opponent to join...');
+        setGameStatus('Room created · Waiting for an opponent to join');
         restartGame();
       }
     } catch (error) { setOnlineError(error instanceof Error ? error.message : 'Chess room could not be created.'); }
@@ -288,10 +364,12 @@ export const ChessGame: React.FC<ChessGameProps> = ({ onBackToGames, currentUser
       const res = await apiService.joinChessRoom(code, profile.id, `${profile.displayName} (Black)`);
       if (res?.room) {
         setRoomCode(res.room.code);
+        setOnlineRoom(res.room);
         setMyColor('b');
         setIsRoomJoined(true);
         localStorage.setItem('nexora_online_chess_room', JSON.stringify({ code: res.room.code, color: 'b' }));
         setOpponentName(res.room.hostName || 'White Host');
+        setGameStatus('Match started · You are Black · White moves first');
         const g = new Chess(res.room.fen);
         setGame(g);
         refreshGameState(g);
@@ -303,12 +381,12 @@ export const ChessGame: React.FC<ChessGameProps> = ({ onBackToGames, currentUser
     if (!selectedFriendId) return;
     setFriendBusy(true); setFriendError('');
     try {
-      const created = await chessMultiplayer.invite(selectedFriendId);
+      const created = await chessMultiplayer.invite(selectedFriendId, timeControlSeconds);
       setFriendGames((items) => [created, ...items.filter((item) => item.id !== created.id)]);
       setActiveFriendGameId(created.id);
       setMyColor('w');
       setGame(new Chess());
-      setGameStatus('Challenge sent. Waiting for your friend to accept.');
+      setGameStatus(`Challenge sent · ${timeControlSeconds ? `${timeControlSeconds / 60} min` : 'No clock'} · Waiting for your friend to accept`);
     } catch (error) { setFriendError(error instanceof Error ? error.message : 'Could not send chess challenge.'); }
     finally { setFriendBusy(false); }
   };
@@ -362,6 +440,16 @@ export const ChessGame: React.FC<ChessGameProps> = ({ onBackToGames, currentUser
   };
 
   const board = game.board();
+  const isBoardFlipped = (mode === 'online_mp' || mode === 'friends') && myColor === 'b';
+  const displayBoard = orientChessBoard(board, isBoardFlipped);
+  const topCapturedPieces = isBoardFlipped ? capturedBlack : capturedWhite;
+  const bottomCapturedPieces = isBoardFlipped ? capturedWhite : capturedBlack;
+  const ownSideName = `${profile.displayName} (${myColor === 'w' ? 'White' : 'Black'})`;
+  const initials = (name: string) => name.split(/\s+/).filter(Boolean).slice(0, 2).map((part) => part[0]).join('').toUpperCase() || '?';
+  const avatar = (url: string | undefined, name: string, size = 'h-9 w-9') => url
+    ? <img src={url} alt={`${name} profile`} referrerPolicy="no-referrer" className={`${size} shrink-0 rounded-full border border-slate-600 object-cover`} />
+    : <span aria-label={`${name} profile picture`} className={`${size} shrink-0 rounded-full border border-slate-600 bg-gradient-to-br from-indigo-500/80 to-cyan-500/80 grid place-items-center text-[10px] font-bold text-white`}>{initials(name)}</span>;
+  const timeChoices = [{ value: 0, label: 'No clock' }, { value: 180, label: '3 minutes' }, { value: 300, label: '5 minutes' }, { value: 600, label: '10 minutes' }];
 
   return (
     <div className="bg-slate-900/90 border border-slate-800 rounded-2xl p-6 shadow-sm">
@@ -423,8 +511,10 @@ export const ChessGame: React.FC<ChessGameProps> = ({ onBackToGames, currentUser
             <select value={selectedFriendId} onChange={(event) => setSelectedFriendId(event.target.value)} className="min-w-48 flex-1 rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-white">
               {friendContacts.map((contact) => <option key={contact.userId} value={contact.userId}>{contact.displayName}</option>)}
             </select>
+            <select aria-label="Chess time control" value={timeControlSeconds} onChange={(event) => setTimeControlSeconds(Number(event.target.value))} className="rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-white">{timeChoices.map((choice) => <option key={choice.value} value={choice.value}>{choice.label}</option>)}</select>
             <button type="button" disabled={!selectedFriendId || friendBusy} onClick={() => void challengeFriend()} className="inline-flex items-center gap-2 rounded-xl bg-violet-500 px-4 py-2 text-sm font-bold text-white disabled:opacity-50"><UserPlus className="h-4 w-4"/>Challenge</button>
           </div> : <p className="text-sm text-slate-400">Start a direct conversation in Messages first. Your chat contacts will appear here.</p>}
+          {!friendContacts.length && currentUser.id !== 'guest' && <a href="/messages" onClick={(event) => { event.preventDefault(); window.history.pushState({}, '', '/messages'); window.dispatchEvent(new PopStateEvent('popstate')); }} className="mt-3 inline-flex items-center gap-1 text-xs font-semibold text-violet-300 hover:text-violet-200">Find a friend in Messages <ExternalLink className="h-3 w-3"/></a>}
           {friendError && <p role="alert" className="mt-3 rounded-lg border border-rose-500/30 bg-rose-950/40 p-2 text-xs text-rose-200">{friendError}</p>}
         </div>
         <div className="rounded-2xl border border-slate-800 bg-slate-950/70 p-4">
@@ -464,6 +554,7 @@ export const ChessGame: React.FC<ChessGameProps> = ({ onBackToGames, currentUser
           </div>
 
           <div className="flex items-center gap-2">
+            <label className="flex items-center gap-2 text-slate-400">Time<select aria-label="Chess time control" value={timeControlSeconds} onChange={(event) => setTimeControlSeconds(Number(event.target.value))} className="rounded border border-slate-800 bg-slate-900 px-2 py-1 text-white">{timeChoices.map((choice) => <option key={choice.value} value={choice.value}>{choice.label}</option>)}</select></label>
             <input
               type="text"
               placeholder="Enter Room Code..."
@@ -497,24 +588,24 @@ export const ChessGame: React.FC<ChessGameProps> = ({ onBackToGames, currentUser
           {/* Top Player Info */}
           <div className="w-full max-w-[480px] flex items-center justify-between py-2 text-xs text-slate-300">
             <div className="flex items-center gap-2">
-              <span className="w-3 h-3 rounded-full bg-slate-900 border border-slate-600 inline-block" />
+              {avatar(mode === 'ai' ? undefined : opponentAvatarUrl, mode === 'ai' ? `Tactical AI ${aiLevel}` : mode === 'online_mp' || mode === 'friends' ? opponentName : 'Player 2')}
               <span className="font-semibold">
-                {mode === 'ai' ? `Tactical AI (Depth ${aiLevel})` : mode === 'online_mp' ? opponentName : 'Player 2 (Black)'}
+                {mode === 'ai' ? `Tactical AI (Depth ${aiLevel})` : mode === 'online_mp' || mode === 'friends' ? opponentName : 'Player 2 (Black)'}
               </span>
             </div>
             <div className="flex items-center gap-1 text-sm font-mono">
-              {capturedWhite.map((p, i) => (
-                <span key={i} className="text-slate-200">{getPieceSymbol(p, 'w')}</span>
+              {topCapturedPieces.map((p, i) => (
+                <span key={i} className="text-slate-200">{getPieceSymbol(p, isBoardFlipped ? 'b' : 'w')}</span>
               ))}
             </div>
           </div>
 
           {/* 8x8 Chess Grid */}
           <div className="w-full max-w-[480px] aspect-square rounded-xl overflow-hidden border-2 border-slate-700 shadow-2xl grid grid-rows-8 bg-slate-950">
-            {board.map((row, rIdx) => (
+            {displayBoard.map((row, rIdx) => (
               <div key={rIdx} className="grid grid-cols-8">
                 {row.map((cell, cIdx) => {
-                  const squareName = `${String.fromCharCode(97 + cIdx)}${8 - rIdx}` as Square;
+                  const squareName = squareAtDisplayCoordinate(rIdx, cIdx, isBoardFlipped);
                   const isDark = (rIdx + cIdx) % 2 === 1;
                   const isSelected = selectedSquare === squareName;
                   const isLegalTarget = possibleMoves.includes(squareName);
@@ -539,11 +630,16 @@ export const ChessGame: React.FC<ChessGameProps> = ({ onBackToGames, currentUser
 
                       {cell && (
                         <span
-                          className={`text-3xl md:text-4xl drop-shadow-sm font-sans ${
+                          aria-label={`${cell.color === 'w' ? 'White' : 'Black'} ${cell.type}`}
+                          className={`grid h-[84%] w-[84%] place-items-center rounded-full border text-3xl font-sans shadow-md md:text-4xl ${
                             cell.color === 'w'
-                              ? 'text-white drop-shadow-[0_2px_3px_rgba(0,0,0,0.8)]'
-                              : 'text-slate-950 drop-shadow-[0_1px_1px_rgba(255,255,255,0.4)]'
+                              ? 'border-slate-600 bg-gradient-to-br from-white via-[#fffdf5] to-[#e6e0d2] text-[#fffdf5] shadow-black/50'
+                              : 'border-slate-300 bg-gradient-to-br from-slate-500 via-slate-800 to-[#101722] text-[#121820] shadow-black/70'
                           }`}
+                          style={{
+                            WebkitTextStroke: cell.color === 'w' ? '0.7px #263343' : '0.7px #e2e8f0',
+                            textShadow: cell.color === 'w' ? '0 2px 2px rgba(15,23,42,.85)' : '0 1px 2px rgba(255,255,255,.72)'
+                          }}
                         >
                           {getPieceSymbol(cell.type, cell.color)}
                         </span>
@@ -569,14 +665,14 @@ export const ChessGame: React.FC<ChessGameProps> = ({ onBackToGames, currentUser
           {/* Bottom Player Info */}
           <div className="w-full max-w-[480px] flex items-center justify-between py-2 text-xs text-slate-300">
             <div className="flex items-center gap-2">
-              <span className="w-3 h-3 rounded-full bg-white inline-block" />
+                {avatar(currentUser.avatarUrl || profile.avatarUrl, currentUser.displayName || profile.displayName)}
               <span className="font-semibold">
-                {profile.displayName} {mode === 'online_mp' ? `(${myColor === 'w' ? 'White' : 'Black'})` : '(White)'}
+                {mode === 'online_mp' || mode === 'friends' ? ownSideName : `${profile.displayName} (White)`}
               </span>
             </div>
             <div className="flex items-center gap-1 text-sm font-mono">
-              {capturedBlack.map((p, i) => (
-                <span key={i} className="text-slate-200">{getPieceSymbol(p, 'b')}</span>
+              {bottomCapturedPieces.map((p, i) => (
+                <span key={i} className="text-slate-200">{getPieceSymbol(p, isBoardFlipped ? 'w' : 'b')}</span>
               ))}
             </div>
           </div>
@@ -603,7 +699,27 @@ export const ChessGame: React.FC<ChessGameProps> = ({ onBackToGames, currentUser
                 {game.turn() === myColor ? '⚡ Your Turn to Move' : '⏳ Opponent is Thinking...'}
               </div>
             )}
+            {(mode === 'online_mp' || mode === 'friends') && configuredSeconds > 0 && <div className="grid grid-cols-2 gap-2 pt-2">
+              <div className={`rounded-lg border px-3 py-2 text-center font-mono text-lg font-bold ${game.turn() === 'w' ? 'border-cyan-400/50 bg-cyan-500/10 text-cyan-200' : 'border-slate-800 text-slate-300'}`}>White {formatClock(whiteClockMs)}</div>
+              <div className={`rounded-lg border px-3 py-2 text-center font-mono text-lg font-bold ${game.turn() === 'b' ? 'border-cyan-400/50 bg-cyan-500/10 text-cyan-200' : 'border-slate-800 text-slate-300'}`}>Black {formatClock(blackClockMs)}</div>
+            </div>}
           </div>
+
+          {(mode === 'online_mp' || mode === 'friends') && <section className="overflow-hidden rounded-xl border border-indigo-400/25 bg-slate-950/70">
+            <button type="button" onClick={() => { if (chatOpen) setChatOpen(false); else void openOpponentChat(); }} disabled={!activeOpponentId} className="flex w-full items-center justify-between px-4 py-3 text-left text-sm font-semibold text-white disabled:cursor-not-allowed disabled:opacity-50">
+              <span className="flex items-center gap-2"><MessageCircle className="h-4 w-4 text-indigo-300"/>Opponent chat <span className="text-xs font-normal text-slate-400">· {opponentName}</span></span><span className="text-xs text-indigo-200">{chatOpen ? 'Close' : 'Message'}</span>
+            </button>
+            {chatOpen && <div className="border-t border-slate-800 p-3">
+              <div className="max-h-48 space-y-2 overflow-y-auto" aria-live="polite">
+                {!chatMessages.length && <p className="py-3 text-center text-xs text-slate-500">Private match chat with {opponentName}.</p>}
+                {chatMessages.map((message) => <div key={message.id} className={`flex ${message.senderId === currentUser.id ? 'justify-end' : 'justify-start'}`}><p className={`max-w-[85%] rounded-xl px-3 py-2 text-xs ${message.senderId === currentUser.id ? 'bg-indigo-500 text-white' : 'bg-slate-800 text-slate-100'}`}>{message.content}</p></div>)}
+              </div>
+              <form onSubmit={sendOpponentMessage} className="mt-3 flex gap-2"><input value={chatDraft} onChange={(event) => setChatDraft(event.target.value)} maxLength={2000} placeholder={`Message ${opponentName}`} className="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white outline-none focus:border-indigo-400"/><button type="submit" disabled={!chatDraft.trim()} className="rounded-lg bg-indigo-500 px-3 py-2 text-xs font-bold text-white disabled:opacity-40">Send</button></form>
+              <a href="/messages" onClick={(event) => { event.preventDefault(); window.history.pushState({}, '', '/messages'); window.dispatchEvent(new PopStateEvent('popstate')); }} className="mt-2 inline-flex items-center gap-1 text-[10px] text-indigo-300 hover:text-white">Open full Messages <ExternalLink className="h-3 w-3"/></a>
+              {chatError && <p role="alert" className="mt-2 text-xs text-rose-300">{chatError}</p>}
+            </div>}
+            {chatError && !chatOpen && <p role="alert" className="px-4 pb-3 text-xs text-rose-300">{chatError}</p>}
+          </section>}
 
           {/* AI Difficulty Selector */}
           {mode === 'ai' && (
@@ -634,7 +750,7 @@ export const ChessGame: React.FC<ChessGameProps> = ({ onBackToGames, currentUser
           {/* Move History Table */}
           <div className="p-4 bg-slate-950/70 border border-slate-800 rounded-xl">
             <span className="text-xs font-semibold text-slate-400 block mb-2">Move History (PGN)</span>
-            <div className="max-h-48 overflow-y-auto font-mono text-xs text-slate-300 divide-y divide-slate-800/60 pr-1">
+            <div className="max-h-64 overflow-y-auto font-mono text-xs text-slate-300 divide-y divide-slate-800/60 pr-1">
               {moveHistory.length > 0 ? (
                 <div className="grid grid-cols-2 gap-x-4 gap-y-1">
                   {moveHistory.map((m, idx) => (

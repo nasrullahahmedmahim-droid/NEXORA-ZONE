@@ -131,3 +131,73 @@ html.light ::-webkit-scrollbar-thumb {
 html.light ::-webkit-scrollbar-thumb:hover {
   background: rgba(71, 85, 105, 0.5);
 }
+
+/* Lightweight liquid motion: short-lived ripples and composited transforms only. */
+:root {
+  --nexora-liquid-ease: cubic-bezier(0.2, 0.75, 0.25, 1.15);
+  --nexora-liquid-accent: rgba(56, 189, 248, 0.28);
+}
+
+.nexora-liquid-ripple-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  overflow: hidden;
+  pointer-events: none;
+  contain: strict;
+}
+
+.nexora-liquid-ripple {
+  position: absolute;
+  width: 14px;
+  height: 14px;
+  margin: -7px 0 0 -7px;
+  border: 1px solid var(--nexora-liquid-accent);
+  border-radius: 50%;
+  background: radial-gradient(circle, rgba(34, 211, 238, 0.14), transparent 72%);
+  box-shadow: 0 0 14px rgba(34, 211, 238, 0.11), inset 0 0 6px rgba(125, 211, 252, 0.1);
+  animation: nexora-water-ripple 620ms var(--nexora-liquid-ease) both;
+  will-change: transform, opacity;
+}
+
+@keyframes nexora-water-ripple {
+  0% { opacity: 0.72; transform: scale(0.35); }
+  65% { opacity: 0.28; }
+  100% { opacity: 0; transform: scale(5.5); }
+}
+
+@media (hover: hover) and (prefers-reduced-motion: no-preference) {
+  button:not(:disabled):active,
+  a[href]:active,
+  [role="button"]:active {
+    transform: scale(0.985);
+    transition: transform 140ms var(--nexora-liquid-ease);
+  }
+
+  button:not(:disabled):hover > svg,
+  a[href]:hover > svg,
+  [role="tab"]:hover > svg {
+    animation: nexora-liquid-icon 380ms var(--nexora-liquid-ease) both;
+  }
+
+  .nexora-liquid-surface {
+    transition: box-shadow 220ms ease-out;
+  }
+
+  .nexora-liquid-surface:hover {
+    box-shadow: 0 8px 22px rgba(34, 211, 238, 0.07);
+  }
+
+  [role="tab"] { transition: color 240ms ease, background-color 240ms ease, border-color 240ms ease; }
+}
+
+@keyframes nexora-liquid-icon {
+  0% { transform: translateY(0) scale(1); }
+  45% { transform: translateY(-1px) scale(1.08, 0.94); }
+  100% { transform: translateY(0) scale(1); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .nexora-liquid-ripple { display: none; animation: none; }
+  button:not(:disabled):active, a[href]:active, [role="button"]:active { transform: none; transition: none; }
+}

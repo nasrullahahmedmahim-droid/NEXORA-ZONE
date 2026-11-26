@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { DocumentItem } from '../../types';
 import { apiService } from '../../services/api';
+import { buildReaderPageRagRequest } from '../../services/documentRag';
 import { getStudyAiContext } from '../../services/studyAiContext';
 import {
   X,
@@ -58,13 +59,7 @@ export const PdfReaderModal: React.FC<PdfReaderModalProps> = ({
     setIsAiLoading(true);
 
     try {
-      const res = await apiService.queryDocumentRag({
-        query: promptToSend,
-        docId: doc.id,
-        targetPage: currentPage,
-        mode: 'qa',
-        academicContext: getStudyAiContext()
-      });
+      const res = await apiService.queryDocumentRag(buildReaderPageRagRequest(doc, currentPage, promptToSend, getStudyAiContext()));
 
       setChatMessages((prev) => [
         ...prev,

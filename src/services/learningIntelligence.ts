@@ -1,13 +1,14 @@
 import { StudySession } from '../types';
 import { supabase } from './supabase';
-import { updateBkt, recommendNext, ConceptState, ConceptLink, NaliRecommendation } from './nali';
+import { updateBkt, recommendNext, rankLearningMemories, normalizeNaliModule, ConceptState, ConceptLink, NaliRecommendation } from './nali';
 import { storageService } from './storage';
 
 export type LearningEventType =
   | 'topic_started' | 'topic_completed' | 'topic_self_reported' | 'course_self_reported_complete' | 'document_opened' | 'document_studied'
   | 'question_attempted' | 'question_answered' | 'question_correct' | 'question_incorrect' | 'paper_solved'
   | 'flashcard_reviewed' | 'flashcard_deck_generated' | 'note_generated' | 'ai_tutor_interaction' | 'study_session_started'
-  | 'study_session_paused' | 'study_session_resumed' | 'study_session_completed' | 'module_visit';
+  | 'study_session_paused' | 'study_session_resumed' | 'study_session_completed' | 'module_visit' | 'answer_feedback'
+  | 'coding_attempt' | 'coding_test_result';
 
 export interface LearningEvent {
   id: string;
@@ -19,6 +20,24 @@ export interface LearningEvent {
   module: string;
   relatedResourceId?: string;
   metadata?: Record<string, string | number | boolean | null>;
+  idempotencyKey?: string;
+  eventVersion?: number;
+  source?: string;
+  difficulty?: number;
+  result?: boolean;
+  confidence?: number;
+}
+
+export interface PersistentStudentMemory {
+  id: string;
+  memory_type: 'episodic' | 'semantic' | 'procedural' | 'temporal';
+  content: string;
+  confidence: number;
+  created_at: string;
+  updated_at: string;
+  course_id?: string | null;
+  topic_id?: string | null;
+  importance?: number;
 }
 
 export interface TopicMasteryState {
@@ -57,6 +76,7 @@ const EVENTS_KEY = 'nexora_learning_events';
 const MASTERY_KEY = 'nexora_topic_mastery';
 const ENGAGEMENT_KEY = 'nexora_website_engagement';
 const STUDY_RECORDS_KEY = 'nexora_intentional_study_sessions';
+const EVENT_OUTBOX_PREFIX = 'nexora_learning_event_outbox:';
 const MASTERY_MIN_EVIDENCE = 5;
 function scopedKey(key: string): string {
   try { const id = storageService.getProfile().id; return `${key}:${id || 'guest'}`; }
@@ -71,6 +91,17 @@ const safeRead = <T,>(key: string, fallback: T): T => {
 };
 const clamp01 = (value: number) => Math.max(0, Math.min(1, Number.isFinite(value) ? value : 0));
 
+function stableEventId(value: string): string {
+  let a = 0x811c9dc5;
+  let b = 0x9e3779b9;
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    a = Math.imul(a ^ code, 0x01000193);
+    b = Math.imul(b ^ (code + index), 0x85ebca6b);
+  }
+  return `evt_${(a >>> 0).toString(16).padStart(8, '0')}${(b >>> 0).toString(16).padStart(8, '0')}`;
+}
+
 async function currentOwner(studentId: string): Promise<string | null> {
   if (!supabase) return null;
   const { data } = await supabase.auth.getSession();
@@ -82,6 +113,63 @@ async function currentSignedInOwner(): Promise<string | null> {
   if (!supabase) return null;
   const { data } = await supabase.auth.getSession();
   return data.session?.user.id || null;
+}
+
+function eventOutboxKey(studentId: string): string { return `${EVENT_OUTBOX_PREFIX}${studentId}`; }
+
+function readEventOutbox(studentId: string): LearningEvent[] {
+  return safeRead<LearningEvent[]>(eventOutboxKey(studentId), []);
+}
+
+function queueEventForSync(event: LearningEvent): void {
+  if (!event.studentId || event.studentId === 'guest') return;
+  const queue = readEventOutbox(event.studentId);
+  if (queue.some((item) => item.id === event.id)) return;
+  queue.push(event);
+  try { localStorage.setItem(eventOutboxKey(event.studentId), JSON.stringify(queue.slice(-5000))); }
+  catch (error) { console.warn('[NEXORA] Learning event is local-only; cloud retry queue could not be saved.'); }
+}
+
+/** Retry durable event writes only after the active Supabase identity matches the event owner. */
+export async function flushPendingLearningEvents(): Promise<{ sent: number; pending: number }> {
+  if (!supabase || typeof localStorage === 'undefined') return { sent: 0, pending: 0 };
+  const ownerId = await currentSignedInOwner();
+  if (!ownerId) return { sent: 0, pending: 0 };
+  const key = eventOutboxKey(ownerId);
+  const pending = readEventOutbox(ownerId).slice(0, 100);
+  if (!pending.length) return { sent: 0, pending: 0 };
+  const rows = pending.map((event) => ({
+    id: event.id,
+    user_id: ownerId,
+    event_type: event.eventType,
+    occurred_at: event.timestamp,
+    course_id: event.courseId ? String(event.courseId) : null,
+    topic_id: event.topicId || null,
+    module: event.module,
+    related_resource_id: event.relatedResourceId || null,
+    metadata: event.metadata || {},
+    event_version: event.eventVersion || 1,
+    source: event.source || event.module,
+    difficulty: Number.isFinite(event.difficulty) ? event.difficulty : null,
+    result: typeof event.result === 'boolean' ? event.result : typeof event.metadata?.correct === 'boolean' ? event.metadata.correct : null,
+    confidence: Number.isFinite(event.confidence) ? clamp01(event.confidence!) : null,
+    idempotency_key: event.idempotencyKey || null
+  }));
+  let { error } = await supabase.from('learning_events').upsert(rows, { onConflict: 'id' });
+  // Older staging schemas remain usable while the additive event migration is pending.
+  if (error && ['PGRST204', '42703'].includes(String(error.code))) {
+    const legacyRows = rows.map(({ event_version: _version, source: _source, difficulty: _difficulty, result: _result, confidence: _confidence, idempotency_key: _key, ...row }) => row);
+    ({ error } = await supabase.from('learning_events').upsert(legacyRows, { onConflict: 'id' }));
+  }
+  if (error) {
+    console.warn('[NEXORA] Learning event cloud sync deferred:', error.code || 'network_error');
+    return { sent: 0, pending: readEventOutbox(ownerId).length };
+  }
+  const sentIds = new Set(pending.map((event) => event.id));
+  const remaining = readEventOutbox(ownerId).filter((event) => !sentIds.has(event.id));
+  if (remaining.length) localStorage.setItem(key, JSON.stringify(remaining));
+  else localStorage.removeItem(key);
+  return { sent: pending.length, pending: remaining.length };
 }
 
 async function syncStudyRecord(session: IntentionalStudySession): Promise<void> {
@@ -109,26 +197,76 @@ function classify(probability: number, evidence: number): TopicMasteryState['cla
 export const learningIntelligence = {
   getEvents(): LearningEvent[] { return safeRead<LearningEvent[]>(scopedKey(EVENTS_KEY), []); },
 
+  async getPersistentLearningSignals(studentId: string): Promise<{ events: LearningEvent[]; mastery: TopicMasteryState[] }> {
+    const localEvents = this.getEvents().filter((event) => event.studentId === studentId);
+    const localMastery = this.getMastery();
+    const ownerId = await currentOwner(studentId);
+    if (!ownerId || !supabase) return { events: localEvents, mastery: localMastery };
+    let [eventResult, masteryResult] = await Promise.all([
+      supabase.from('learning_events').select('id,user_id,event_type,occurred_at,course_id,topic_id,module,related_resource_id,metadata,idempotency_key,event_version,source,difficulty,result,confidence')
+        .eq('user_id', ownerId).order('occurred_at', { ascending: false }).limit(300),
+      supabase.from('student_topic_mastery_states').select('topic_id,course_id,probability,evidence_count,unique_question_count,confidence,classification,updated_at')
+        .eq('user_id', ownerId)
+    ]);
+    if (eventResult.error && ['PGRST204', '42703'].includes(String(eventResult.error.code))) {
+      const legacyEventResult = await supabase.from('learning_events').select('id,user_id,event_type,occurred_at,course_id,topic_id,module,related_resource_id,metadata')
+        .eq('user_id', ownerId).order('occurred_at', { ascending: false }).limit(300);
+      eventResult = legacyEventResult as typeof eventResult;
+    }
+    if (masteryResult.error && ['PGRST204', '42703'].includes(String(masteryResult.error.code))) {
+      masteryResult = await supabase.from('student_topic_mastery_states').select('topic_id,course_id,probability,evidence_count,unique_question_count,confidence,classification,updated_at')
+        .eq('user_id', ownerId);
+    }
+    const cloudEvents: LearningEvent[] = eventResult.error ? [] : (eventResult.data || []).map((row: any) => ({
+      id: row.id, studentId: ownerId, eventType: row.event_type as LearningEventType, timestamp: row.occurred_at,
+      courseId: row.course_id || undefined, topicId: row.topic_id || undefined, module: row.module,
+      relatedResourceId: row.related_resource_id || undefined, metadata: row.metadata || {}, idempotencyKey: row.idempotency_key || undefined,
+      eventVersion: row.event_version || 1, source: row.source || row.module, difficulty: row.difficulty ?? undefined,
+      result: row.result ?? undefined, confidence: row.confidence ?? undefined
+    }));
+    const eventsById = new Map<string, LearningEvent>();
+    [...cloudEvents, ...localEvents].forEach((event) => eventsById.set(event.id, event));
+    const cloudMastery: TopicMasteryState[] = masteryResult.error ? [] : (masteryResult.data || []).map((row: any) => ({
+      topicId: row.topic_id, courseId: row.course_id || undefined, probability: Number(row.probability) || 0,
+      evidenceCount: Number(row.evidence_count) || 0, uniqueQuestionCount: Number(row.unique_question_count) || 0,
+      attemptedQuestionIds: [], confidence: Number(row.confidence) || 0, classification: row.classification,
+      lastEvidenceAt: row.updated_at
+    }));
+    const masteryByTopic = new Map<string, TopicMasteryState>();
+    cloudMastery.forEach((state) => masteryByTopic.set(state.topicId, state));
+    localMastery.forEach((state) => {
+      const cloud = masteryByTopic.get(state.topicId);
+      if (!cloud || Date.parse(state.lastEvidenceAt || '') > Date.parse(cloud.lastEvidenceAt || '')) masteryByTopic.set(state.topicId, state);
+    });
+    return {
+      events: [...eventsById.values()].sort((a,b) => Date.parse(a.timestamp)-Date.parse(b.timestamp)).slice(-500),
+      mastery: [...masteryByTopic.values()]
+    };
+  },
+
   recordEvent(event: Omit<LearningEvent, 'id' | 'timestamp'> & { timestamp?: string }): LearningEvent {
+    const events = this.getEvents();
+    if (event.idempotencyKey) {
+      const existing = events.find((item) => item.idempotencyKey === event.idempotencyKey);
+      if (existing) return existing;
+    }
     const normalized: LearningEvent = {
       ...event,
-      id: `evt_${crypto.randomUUID?.() || `${Date.now()}_${Math.random().toString(36).slice(2)}`}`,
+      module: normalizeNaliModule(event.module),
+      id: event.idempotencyKey ? stableEventId(`${event.studentId}:${event.idempotencyKey}`) : `evt_${crypto.randomUUID?.() || `${Date.now()}_${Math.random().toString(36).slice(2)}`}`,
       timestamp: event.timestamp || new Date().toISOString(),
-      metadata: event.metadata ? Object.fromEntries(Object.entries(event.metadata).slice(0, 30)) : undefined
+      metadata: event.metadata ? Object.fromEntries(Object.entries(event.metadata).slice(0, 30)) : undefined,
+      eventVersion: event.eventVersion || 1,
+      source: event.source || event.module,
+      difficulty: Number.isFinite(event.difficulty) ? clamp01(event.difficulty!) : undefined,
+      result: typeof event.result === 'boolean' ? event.result : typeof event.metadata?.correct === 'boolean' ? event.metadata.correct : undefined,
+      confidence: Number.isFinite(event.confidence) ? clamp01(event.confidence!) : undefined
     };
-    const events = this.getEvents();
     events.push(normalized);
     localStorage.setItem(scopedKey(EVENTS_KEY), JSON.stringify(events.slice(-5000)));
     window.dispatchEvent(new Event('nexora:learning-event'));
-    void currentOwner(normalized.studentId).then((ownerId) => {
-      if (!ownerId || !supabase) return;
-      return supabase.from('learning_events').upsert({
-        id: normalized.id, user_id: ownerId, event_type: normalized.eventType,
-        occurred_at: normalized.timestamp, course_id: normalized.courseId ? String(normalized.courseId) : null,
-        topic_id: normalized.topicId || null, module: normalized.module,
-        related_resource_id: normalized.relatedResourceId || null, metadata: normalized.metadata || {}
-      });
-    }).then((result) => { if (result?.error) console.warn('[NEXORA] Learning event cloud sync deferred:', result.error.message); });
+    queueEventForSync(normalized);
+    void flushPendingLearningEvents();
     if ((event.eventType === 'question_correct' || event.eventType === 'question_incorrect') && event.topicId && event.relatedResourceId) {
       this.updateMastery(event.topicId, event.eventType === 'question_correct', event.courseId, undefined, event.relatedResourceId);
     }
@@ -143,6 +281,10 @@ export const learningIntelligence = {
     const states = this.getMastery();
     const index = states.findIndex((state) => state.topicId === topicId);
     const previous = index >= 0 ? states[index] : undefined;
+    // A repeated answer delivery must not increase evidenceCount or refresh the
+    // mastery timestamp. updateBkt is idempotent too, but this compatibility
+    // state stores its own counters and needs the same guard.
+    if (questionId && previous?.attemptedQuestionIds.includes(questionId)) return previous;
     const previousProbability = previous?.probability ?? parameters.pInitial;
     const attemptedQuestionIds = Array.from(new Set([...(previous?.attemptedQuestionIds || []), ...(questionId ? [questionId] : [])])).slice(-200);
     const uniqueQuestionCount = attemptedQuestionIds.length;
@@ -163,10 +305,10 @@ export const learningIntelligence = {
     };
     if (index >= 0) states[index] = next; else states.push(next);
     localStorage.setItem(scopedKey(MASTERY_KEY), JSON.stringify(states));
-    void currentSignedInOwner().then((ownerId) => {
-      if (!ownerId || !supabase) return;
+    void currentSignedInOwner().then((signedOwnerId) => {
+      if (!signedOwnerId || signedOwnerId !== ownerId || !supabase) return;
       return supabase.from('student_topic_mastery_states').upsert({
-        user_id: ownerId, topic_id: topicId, course_id: next.courseId ? String(next.courseId) : null,
+        user_id: signedOwnerId, topic_id: topicId, course_id: next.courseId ? String(next.courseId) : null,
         probability: next.probability, evidence_count: next.evidenceCount,
         unique_question_count: next.uniqueQuestionCount, confidence: next.confidence,
         classification: next.classification, updated_at: next.lastEvidenceAt
@@ -184,19 +326,55 @@ export const learningIntelligence = {
     return recommendNext(states);
   },
 
-  async saveMemory(input: { studentId: string; memoryType: 'episodic' | 'semantic' | 'procedural'; content: string; sourceEventId: string; confidence: number }): Promise<boolean> {
+  async saveMemory(input: { studentId: string; memoryType: 'episodic' | 'semantic' | 'procedural' | 'temporal'; content: string; sourceEventId: string; confidence: number; courseId?: string; topicId?: string; importance?: number }): Promise<boolean> {
     const ownerId = await currentOwner(input.studentId);
     if (!ownerId || !supabase || !input.content.trim() || input.content.length > 1200) return false;
+    const content = input.content.trim();
+    const normalizedContent = content.toLocaleLowerCase().normalize('NFKC').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+    const { data: existing, error: lookupError } = await supabase.from('student_memory').select('id,content,confidence')
+      .eq('user_id', ownerId).eq('memory_type', input.memoryType).order('updated_at', { ascending: false }).limit(100);
+    if (lookupError) { console.warn('[NEXORA] Memory deduplication lookup deferred:', lookupError.message); return false; }
+    const duplicate = (existing || []).find((memory: any) => memory.content.toLocaleLowerCase().normalize('NFKC').replace(/[^\p{L}\p{N}]+/gu, ' ').trim() === normalizedContent);
+    if (duplicate) {
+      const { error } = await supabase.from('student_memory').update({ confidence: Math.max(Number(duplicate.confidence) || 0, clamp01(input.confidence)), updated_at: new Date().toISOString() })
+        .eq('id', duplicate.id).eq('user_id', ownerId);
+      if (error) { console.warn('[NEXORA] Memory consolidation deferred:', error.message); return false; }
+      return true;
+    }
     const { error } = await supabase.from('student_memory').upsert({ user_id: ownerId, memory_type: input.memoryType,
-      content: input.content.trim(), source_event_id: input.sourceEventId, confidence: clamp01(input.confidence), updated_at: new Date().toISOString() }, { onConflict: 'user_id,source_event_id' });
+      content, source_event_id: input.sourceEventId, confidence: clamp01(input.confidence), course_id: input.courseId || null,
+      topic_id: input.topicId || null, importance: clamp01(input.importance ?? 0.5), updated_at: new Date().toISOString() }, { onConflict: 'user_id,source_event_id' });
     if (error) { console.warn('[NEXORA] Memory persistence deferred:', error.message); return false; }
     return true;
   },
 
-  async getPersistentMemories(limit = 12): Promise<Array<{ memory_type: string; content: string; confidence: number }>> {
+  async getPersistentMemories(limit = 12): Promise<PersistentStudentMemory[]> {
     const ownerId = await currentSignedInOwner(); if (!ownerId || !supabase) return [];
-    const { data, error } = await supabase.from('student_memory').select('memory_type,content,confidence').eq('user_id', ownerId).order('updated_at', { ascending: false }).limit(Math.max(1, Math.min(30, limit)));
+    const { data, error } = await supabase.from('student_memory').select('id,memory_type,content,confidence,created_at,updated_at,course_id,topic_id,importance').eq('user_id', ownerId).order('updated_at', { ascending: false }).limit(Math.max(1, Math.min(50, limit)));
     if (error) { console.warn('[NEXORA] Memory retrieval deferred:', error.message); return []; } return data || [];
+  },
+
+  async getRelevantMemories(query: string, courseId?: string, topicId?: string, limit = 8): Promise<PersistentStudentMemory[]> {
+    const memories = await this.getPersistentMemories(50);
+    return rankLearningMemories(memories, query, courseId, topicId, limit);
+  },
+
+  async updatePersistentMemory(input: { studentId: string; memoryId: string; content: string }): Promise<boolean> {
+    const ownerId = await currentOwner(input.studentId);
+    const content = input.content.trim();
+    if (!ownerId || !supabase || !/^[0-9a-f-]{36}$/i.test(input.memoryId) || !content || content.length > 1200) return false;
+    const { error } = await supabase.from('student_memory').update({ content, updated_at: new Date().toISOString() })
+      .eq('id', input.memoryId).eq('user_id', ownerId);
+    if (error) { console.warn('[NEXORA] Memory update deferred:', error.message); return false; }
+    return true;
+  },
+
+  async deletePersistentMemory(input: { studentId: string; memoryId: string }): Promise<boolean> {
+    const ownerId = await currentOwner(input.studentId);
+    if (!ownerId || !supabase || !/^[0-9a-f-]{36}$/i.test(input.memoryId)) return false;
+    const { error } = await supabase.from('student_memory').delete().eq('id', input.memoryId).eq('user_id', ownerId);
+    if (error) { console.warn('[NEXORA] Memory deletion deferred:', error.message); return false; }
+    return true;
   },
 
   priorityScore(signals: RecommendationSignals): number {
@@ -320,3 +498,13 @@ export const learningIntelligence = {
     return session;
   }
 };
+
+if (supabase && typeof window !== 'undefined') {
+  const retry = () => { void flushPendingLearningEvents(); };
+  window.addEventListener('online', retry);
+  window.setInterval(retry, 30_000);
+  supabase.auth.onAuthStateChange((_event, session) => {
+    if (session?.user.id) window.setTimeout(retry, 0);
+  });
+  window.setTimeout(retry, 0);
+}

@@ -271,7 +271,7 @@ export const QuizBattleGame: React.FC = () => {
     setIsAnswerRevealed(true);
     setAnswers((current) => ({ ...current, [qIndex]: -1 }));
     const question = currentQuestions[qIndex];
-    if (question) learningIntelligence.recordEvent({ studentId: profile.id, eventType: 'question_answered', module: 'quiz_battle', relatedResourceId: question.id, metadata: { correct: false, timedOut: true, subject: question.subject } });
+    if (question) learningIntelligence.recordEvent({ studentId: profile.id, eventType: 'question_attempted', module: 'quiz_battle', relatedResourceId: question.id, metadata: { timedOut: true, subject: question.subject } });
   };
 
   const handleSelectAnswer = async (optionIdx: number) => {
@@ -282,7 +282,7 @@ export const QuizBattleGame: React.FC = () => {
 
     const q = currentQuestions[qIndex];
     const isCorrect = optionIdx === q.correctOptionIndex;
-    learningIntelligence.recordEvent({ studentId: profile.id, eventType: 'question_answered', module: 'quiz_battle', relatedResourceId: q.id, metadata: { correct: isCorrect, subject: q.subject, difficulty: q.difficulty } });
+    learningIntelligence.recordEvent({ studentId: profile.id, eventType: 'question_answered', module: 'quiz_battle', topicId: q.topic || q.subject, relatedResourceId: q.id, metadata: { correct: isCorrect, subject: q.subject, difficulty: q.difficulty }, idempotencyKey: `quiz-answer:${profile.id}:${q.id}` });
 
     let pointsEarned = 0;
     if (isCorrect) {

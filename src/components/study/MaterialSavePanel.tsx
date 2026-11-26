@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Cloud, Download, History, RefreshCw } from 'lucide-react';
 import { downloadStudyMaterial, studyLibraryService } from '../../services/studyLibrary';
 
-interface Props { title: string; subject?: string; category: string; description: string; fileName: string; mimeType: string; content: string; idempotencyKey?: string; }
+interface Props { title: string; subject?: string; category: string; description: string; fileName: string; mimeType: string; content: string; idempotencyKey?: string; autoSave?: boolean; }
 export const MaterialSavePanel: React.FC<Props> = (props) => {
   const [status, setStatus] = useState<'ready'|'saving'|'saved'|'full'|'failed'|'history'>('ready');
   const [message, setMessage] = useState('');
@@ -19,7 +19,7 @@ export const MaterialSavePanel: React.FC<Props> = (props) => {
       }
     }
   };
-  useEffect(() => { void save(); }, [props.content]);
+  useEffect(() => { if (props.autoSave !== false) void save(); }, [props.autoSave, props.content]);
   const saveHistory = async () => {
     try { await studyLibraryService.saveHistory({ id, description: props.description.slice(0, 240) }); setStatus('history'); setMessage('History saved only. The full material was not saved to Google Drive.'); }
     catch (e: any) { setMessage(e?.message || 'Could not save history.'); }

@@ -14,13 +14,21 @@ function send(id: string, payload: Record<string, unknown>) {
   workerScope.postMessage({ id, ...payload });
 }
 
+function diagnosticsEnabled() {
+  return typeof location !== 'undefined' && /^(localhost|127\.0\.0\.1)$/.test(location.hostname);
+}
+
 function loadPython(id: string) {
   if (!pyodidePromise) {
+    const loadStarted = performance.now();
     send(id, { type: 'status', status: 'INITIALIZING', message: 'Loading browser Python runtime…' });
     const moduleUrl = new URL('/vendor/coding-runtimes/pyodide/pyodide.mjs', self.location.origin).href;
     pyodidePromise = import(/* @vite-ignore */ moduleUrl).then(({ loadPyodide }) => loadPyodide({
       indexURL: new URL('/vendor/coding-runtimes/pyodide/', self.location.origin).href
-    })).catch((error) => {
+    })).then((runtime) => {
+      if (diagnosticsEnabled()) console.debug('[NEXORA-EXECUTION] Python runtime initialized', { startupMs: Math.round(performance.now() - loadStarted) });
+      return runtime;
+    }).catch((error) => {
       pyodidePromise = null;
       throw error;
     });
@@ -31,6 +39,7 @@ function loadPython(id: string) {
 function loadClang(language: 'c' | 'cpp', id: string) {
   const current = language === 'c' ? cCompilerPromise : cppCompilerPromise;
   if (current) return current;
+  const loadStarted = performance.now();
   send(id, { type: 'status', status: 'INITIALIZING', message: 'Loading the Clang WebAssembly toolchain on first use…' });
   const promise = import('@live-codes/clang-wasm').then(({ createCompiler }) => createCompiler(language, {
     baseUrl: new URL('/vendor/coding-runtimes/clang/', self.location.origin),
@@ -40,7 +49,10 @@ function loadClang(language: 'c' | 'cpp', id: string) {
       progress: Math.max(0, Math.min(1, progress)),
       message: `Preparing compiler assets (${Math.round(progress * 100)}%)…`
     })
-  })).catch((error) => {
+  })).then((compiler) => {
+    if (diagnosticsEnabled()) console.debug('[NEXORA-EXECUTION] Clang runtime initialized', { language, startupMs: Math.round(performance.now() - loadStarted) });
+    return compiler;
+  }).catch((error) => {
     if (language === 'c') cCompilerPromise = null;
     else cppCompilerPromise = null;
     throw error;
@@ -77,11 +89,11 @@ async function runPython(id: string, source: string, stdin: string) {
   try {
     await pyodide.runPythonAsync(source, { globals: namespace });
     const durationMs = Math.round(performance.now() - started);
-    send(id, { type: 'result', status: 'COMPLETED', stdout, stderr, diagnostics: '', durationMs, provider: 'Pyodide CPython/WebAssembly', exitCode: 0, outputTruncated });
+    send(id, { type: 'result', status: 'COMPLETED', stdout, stderr, diagnostics: '', durationMs, runMs: durationMs, provider: 'Pyodide CPython/WebAssembly', exitCode: 0, outputTruncated });
   } catch (error: any) {
     const durationMs = Math.round(performance.now() - started);
     const diagnostics = String(error?.message || error || 'Python execution failed').slice(0, 8000);
-    send(id, { type: 'result', status: 'RUNTIME_ERROR', stdout, stderr, diagnostics, durationMs, provider: 'Pyodide CPython/WebAssembly', exitCode: 1, outputTruncated });
+    send(id, { type: 'result', status: 'RUNTIME_ERROR', stdout, stderr, diagnostics, durationMs, runMs: durationMs, provider: 'Pyodide CPython/WebAssembly', exitCode: 1, outputTruncated });
   } finally {
     namespace.destroy?.();
   }

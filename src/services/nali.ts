@@ -1,15 +1,53 @@
 /** Shared deterministic NALI model. Only verified results update mastery. */
-export type NaliModule = 'tutor' | 'rag' | 'flashcards' | 'notes' | 'exam' | 'library' | 'onlyoffice' | 'canva' | 'study';
+export type NaliModule = 'tutor' | 'rag' | 'flashcards' | 'notes' | 'exam' | 'coding' | 'library' | 'onlyoffice' | 'canva' | 'study' | 'classroom';
+const MODULE_ALIASES: Record<string,NaliModule> = {
+ tutor:'tutor',ai_tutor:'tutor',rag:'rag',documents:'library',document_reader:'library',library:'library',
+ flashcards:'flashcards',notes:'notes',exam:'exam',quiz_battle:'exam',qbank:'exam',mistake_drill:'exam',
+ coding:'coding',coding_lab:'coding',study:'study',curriculum:'study',classroom:'classroom',live_classroom:'classroom',
+ onlyoffice:'onlyoffice',canva:'canva'
+};
+export function normalizeNaliModule(module:string):NaliModule { return MODULE_ALIASES[module.toLocaleLowerCase()] || 'study'; }
 export interface NaliEvent { id:string; userId:string; courseId?:string; topicId?:string; conceptId?:string; module:NaliModule; eventType:string; occurredAt:string; idempotencyKey?:string; outcome?:{correct?:boolean;score?:number;durationSeconds?:number;difficulty?:number}; evidence?:Record<string,unknown>; evidenceKind:'verified_result'|'attempt'|'artifact'|'interaction' }
 export interface BktParameters { pInitial:number; pLearn:number; pForget:number; pSlip:number; pGuess:number }
 export interface ConceptState { userId:string; conceptId:string; courseId?:string; mastery:number; confidence:number; evidenceCount:number; uniqueEvidenceCount:number; correctCount:number; incorrectCount:number; lastEvaluatedAt?:string; parameters:BktParameters; version:1; evidenceIds?:string[] }
 export interface ConceptLink { conceptId:string; prerequisiteId:string; strength?:number }
 export interface NaliRecommendation { conceptId:string; priority:number; reason:string; mastery:number; confidence:number }
+export interface RankedLearningMemory { memory_type:string; content:string; confidence:number; updated_at?:string; course_id?:string|null; topic_id?:string|null; importance?:number }
+export type StudyTaskType = 'document_question'|'image_question'|'mathematical_reasoning'|'programming_explanation'|'exam_preparation'|'practice_generation'|'concept_explanation'|'general_academic';
+export function rankLearningMemories<T extends RankedLearningMemory>(memories:T[], query:string, courseId?:string, topicId?:string, limit=8):T[] {
+ const terms=(value:string)=>new Set(value.toLocaleLowerCase().normalize('NFKC').match(/[\p{L}\p{N}]{3,}/gu)||[]);
+ const queryTerms=terms(query);
+ const scored=memories.map((memory,index)=>{
+  const contentTerms=terms(memory.content);
+  const overlap=[...queryTerms].filter(term=>contentTerms.has(term)).length/Math.max(1,queryTerms.size);
+  const topicMatch=Boolean(topicId&&memory.topic_id&&memory.topic_id.toLocaleLowerCase()===topicId.toLocaleLowerCase());
+  const courseMatch=Boolean(courseId&&memory.course_id&&memory.course_id===courseId);
+  const age=memory.updated_at?Math.max(0,Date.now()-Date.parse(memory.updated_at)):Infinity;
+  const recency=Number.isFinite(age)?Math.max(0,.08*(1-age/(90*86400000))):0;
+  const importance=Math.max(0,Math.min(1,memory.importance??.5));
+  const score=overlap*.7+(topicMatch?.35:0)+(courseMatch?.18:0)+recency+Math.max(0,Math.min(1,memory.confidence))*.12+importance*.05;
+  return {memory,index,score};
+ }).sort((a,b)=>b.score-a.score||a.index-b.index);
+ const relevant=scored.filter(item=>item.score>=.12).slice(0,Math.max(1,limit));
+ if(relevant.length)return relevant.map(item=>item.memory);
+ return scored.filter(item=>item.memory.memory_type==='semantic'&&item.memory.confidence>=.7).slice(0,Math.min(2,limit)).map(item=>item.memory);
+}
+export function classifyStudyTask(question:string,hasDocument=false,hasImage=false):StudyTaskType {
+ const q=question.toLowerCase();
+ if(hasImage) return 'image_question';
+ if(hasDocument || /\b(page|slide|chapter|section|uploaded|attached document|in this pdf|in this file)\b/i.test(q)) return 'document_question';
+ if(/\b(solve|calculate|prove|derive|integral|differentiate|matrix|equation|theorem|graph theory)\b/i.test(q)) return 'mathematical_reasoning';
+ if(/\b(code|program|debug|algorithm|complexity|function|compiler|python|javascript|typescript|c\+\+)\b/i.test(q)) return 'programming_explanation';
+ if(/\b(exam|test|past paper|marks|revision|quiz|mcq)\b/i.test(q)) return 'exam_preparation';
+ if(/\b(flashcards?|practice questions?|make questions?|generate questions?)\b/i.test(q)) return 'practice_generation';
+ if(/\b(explain|define|what is|how does|why does|concept)\b/i.test(q)) return 'concept_explanation';
+ return 'general_academic';
+}
 export const DEFAULT_BKT:BktParameters={pInitial:.2,pLearn:.15,pForget:.01,pSlip:.1,pGuess:.2};
 const clamp=(n:number)=>Math.max(0,Math.min(1,Number.isFinite(n)?n:0));
 export function validateLearningEvent(input:NaliEvent, authenticatedUserId:string):NaliEvent {
   if(!input||input.userId!==authenticatedUserId) throw new Error('Learning event owner does not match authenticated user.');
-  if(!['tutor','rag','flashcards','notes','exam','library','onlyoffice','canva','study'].includes(input.module)) throw new Error('Unsupported learning module.');
+  if(!['tutor','rag','flashcards','notes','exam','coding','library','onlyoffice','canva','study','classroom'].includes(input.module)) throw new Error('Unsupported learning module.');
   if(!input.id||!input.eventType||input.eventType.length>80) throw new Error('Invalid learning event identity.');
   if(input.evidence&&JSON.stringify(input.evidence).length>4000) throw new Error('Learning evidence exceeds size limit.');
   if(input.outcome?.durationSeconds!=null&&(!Number.isFinite(input.outcome.durationSeconds)||input.outcome.durationSeconds<0)) throw new Error('Invalid duration.');

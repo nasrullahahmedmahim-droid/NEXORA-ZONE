@@ -54,6 +54,20 @@ async function sha256Hex(buffer: ArrayBuffer): Promise<string> {
   }
 }
 
+/** Encode large uploads in bounded chunks to avoid quadratic string growth. */
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  const chunks: string[] = [];
+  const chunkSize = 0x8000;
+  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+    const end = Math.min(offset + chunkSize, bytes.length);
+    let binary = '';
+    for (let index = offset; index < end; index += 1) binary += String.fromCharCode(bytes[index]);
+    chunks.push(binary);
+  }
+  return btoa(chunks.join(''));
+}
+
 function validateFile(file: File): string | null {
   const ext = (file.name.split('.').pop() || '').toLowerCase();
   if (!SUPPORTED_DOC_TYPES.includes(ext as any)) {
@@ -82,17 +96,23 @@ export const documentService = {
     onProgress?.('reading');
     const buf = await file.arrayBuffer();
     const hash = await sha256Hex(buf);
+    const base64 = arrayBufferToBase64(buf);
 
     // Duplicate detection by content hash (stored in parsedStructure.headings marker)
     const existing = this.list(studentId);
     const dup = existing.find((d) => (d.parsedStructure as any)?.contentHash === hash);
-    if (dup) return { document: dup, duplicate: true };
+    if (dup) {
+      // A local library item may predate Study AI cloud indexing. Reconcile it
+      // with the authenticated document store when the original file is
+      // selected again, instead of returning an ID that the server cannot own.
+      const persisted = await apiService.persistStudyDocument(dup, base64, file.type || 'application/octet-stream');
+      if (!persisted) return { document: dup, duplicate: true };
+      const synced: DocumentItem = { ...dup, id: persisted.documentId, studentId: studentId || dup.studentId, parsedStructure: { ...(dup.parsedStructure || { headings: [] }), extractionStatus: persisted.status as any, cloudIndexed: true } };
+      storageService.saveDocuments([synced, ...storageService.getDocuments().filter((doc) => doc.id !== dup.id && doc.id !== synced.id)]);
+      return { document: synced, duplicate: true };
+    }
 
     onProgress?.('extracting');
-    const base64 = btoa(
-      new Uint8Array(buf).reduce((s, b) => s + String.fromCharCode(b), '')
-    );
-
     const doc = await apiService.parseDocument({
       fileName: file.name,
       fileType: file.name.split('.').pop() || '',
@@ -103,6 +123,13 @@ export const documentService = {
     // Tag with hash + owner for dedupe/isolation
     doc.parsedStructure = { ...(doc.parsedStructure || { headings: [] }), contentHash: hash } as any;
     doc.studentId = studentId || doc.studentId;
+
+    onProgress?.('saving');
+    const persisted = await apiService.persistStudyDocument(doc, base64, file.type || 'application/octet-stream');
+    if (persisted) {
+      doc.id = persisted.documentId;
+      doc.parsedStructure = { ...(doc.parsedStructure || { headings: [] }), extractionStatus: persisted.status as any, cloudIndexed: true } as any;
+    }
 
     // Persist (update if same id)
     const docs = storageService.getDocuments().filter((d) => d.id !== doc.id);

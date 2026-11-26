@@ -1,4 +1,5 @@
 import { DocumentItem, LearningRoadmap, MCQQuestion } from '../types';
+import { supabase } from './supabase';
 import { visibleAssistantText } from './aiStream';
 import type { StudyAiContext } from './studyAiContext';
 
@@ -55,6 +56,8 @@ export interface RagQueryRequest {
   sourceType?: string;
   sourceText?: string;
   pages?: Array<{ pageNumber: number; citationLabel?: string; title?: string; text: string }>;
+  /** Page-aware source material supplied by the reader; never inferred from an id alone. */
+  selectedPageContent?: string;
   academicContext?: StudyAiContext;
   depth?: 'quick' | 'normal' | 'detailed' | 'deep' | 'exam' | 'critical';
 }
@@ -88,6 +91,97 @@ export interface OrDocumentResponse {
 }
 
 export const apiService = {
+  async fetchStudyAi(path: string, token: string, init: RequestInit = {}): Promise<Response> {
+    const response = await fetch(`/api/study-ai${path}`, { ...init, headers: { Authorization: `Bearer ${token}`, ...init.headers } });
+    if (response.status === 404) {
+      const payload = await response.clone().json().catch(() => ({}));
+      if (payload.error === 'NEXORA API route not found.') {
+        throw new Error('This NEXORA server is out of date and does not have the Study AI API. Restart the NEXORA server from the current project, then reload this page.');
+      }
+    }
+    return response;
+  },
+
+  async persistStudyDocument(document: DocumentItem, fileBase64: string, mimeType: string): Promise<{ documentId: string; status: string } | null> {
+    const { data } = await supabase?.auth.getSession() || { data: { session: null } };
+    const token = data.session?.access_token;
+    if (!token) return null;
+    const { id, name, size, type, pageCount, pages, parsedStructure } = document;
+    const response = await this.fetchStudyAi('/documents', token, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ document: { id, name, size, type, pageCount, pages, parsedStructure, mimeType }, fileBase64 }) });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(payload.error || 'Could not save the document to your private Study AI library.');
+    if (payload.status === 'failed') throw new Error(`The file was stored, but no readable text was extracted from ${document.name}. Try a clearer scan or another format.`);
+    return payload;
+  },
+
+  async fetchStudyDocumentContent(documentId: string, signal?: AbortSignal): Promise<Blob | null> {
+    const { data } = await supabase?.auth.getSession() || { data: { session: null } };
+    const token = data.session?.access_token;
+    if (!token) return null;
+    const response = await this.fetchStudyAi(`/documents/${encodeURIComponent(documentId)}/content`, token, { method: 'GET', signal });
+    if (!response.ok) {
+      const payload = await response.json().catch(() => ({}));
+      throw new Error(payload.error || 'Could not open the private document file.');
+    }
+    return response.blob();
+  },
+
+  async indexLegacyStudyDocument(document: DocumentItem): Promise<{ documentId: string; status: string } | null> {
+    const { data } = await supabase?.auth.getSession() || { data: { session: null } };
+    const token = data.session?.access_token;
+    if (!token) return null;
+    const response = await this.fetchStudyAi('/documents/index-text', token, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ document: { id: document.id, name: document.name, size: document.size, type: document.type, pageCount: document.pageCount, pages: document.pages, extractedText: document.extractedText, parsedStructure: document.parsedStructure } })
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(payload.error || 'Could not attach this library document to Study AI.');
+    return payload;
+  },
+
+  async saveStudyMessage(input: { conversationId: string; messageId: string; role: 'user' | 'assistant'; content: string; attachmentIds?: string[]; title?: string }, signal?: AbortSignal): Promise<boolean> {
+    const { data } = await supabase?.auth.getSession() || { data: { session: null } };
+    const token = data.session?.access_token;
+    if (!token) return false;
+    const response = await this.fetchStudyAi('/messages', token, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input), signal });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(payload.error || 'Could not save the Study AI message.');
+    return true;
+  },
+
+  async attachStudyDocuments(conversationId: string, documentIds: string[], title?: string, signal?: AbortSignal): Promise<boolean> {
+    const { data } = await supabase?.auth.getSession() || { data: { session: null } };
+    const token = data.session?.access_token;
+    if (!token) return false;
+    const response = await this.fetchStudyAi(`/conversations/${encodeURIComponent(conversationId)}/attachments`, token, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ documentIds, title }), signal
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(payload.error || 'Could not attach documents to this conversation.');
+    return true;
+  },
+
+  async retrieveStudyContext(documentIds: string[], query: string, conversationId: string, signal?: AbortSignal): Promise<Array<{ docId: string; docTitle: string; pageNumber: number; citation: string; title?: string; text: string; score: number }> | null> {
+    const { data } = await supabase?.auth.getSession() || { data: { session: null } };
+    const token = data.session?.access_token;
+    if (!token) return null;
+    const response = await this.fetchStudyAi('/context', token, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ documentIds, query, conversationId }), signal });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(payload.error || 'Could not retrieve the attached documents.');
+    return payload.passages || [];
+  },
+
+  async listStudyConversations(): Promise<any[] | null> {
+    const { data } = await supabase?.auth.getSession() || { data: { session: null } };
+    const token = data.session?.access_token;
+    if (!token) return null;
+    const response = await this.fetchStudyAi('/conversations', token);
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(payload.error || 'Conversation history is unavailable.');
+    return payload.conversations || [];
+  },
+
   // 1. Real AI Study Assistant (Multimodal & Multi-turn)
   async askAiTutor(params: AiTutorRequest): Promise<{ text: string; provider?: string; sourceReferences?: string[] }> {
     const res = await fetch('/api/ai/tutor', {
@@ -99,7 +193,7 @@ export const apiService = {
     throw new Error(data?.error || 'No response returned from AI');
   },
 
-  async askCodingAssistant(params: { action: 'explain' | 'debug' | 'optimize' | 'teach' | 'tests' | 'complexity' | 'hints'; language: 'c' | 'cpp' | 'python'; source: string; question?: string; academicContext?: StudyAiContext }): Promise<{ answer: string; provider?: string }> {
+  async askCodingAssistant(params: { action: 'explain' | 'debug' | 'optimize' | 'teach' | 'tests' | 'complexity' | 'hints'; language: 'c' | 'cpp' | 'python'; source: string; question?: string; execution?: { status: string; stdout: string; stderr: string; diagnostics: string; durationMs: number; provider: string; exitCode: number | null } | null }): Promise<{ answer: string; provider?: string }> {
     const response = await fetch('/api/ai/coding-assist', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(params)
     });
@@ -355,13 +449,15 @@ export const apiService = {
     let fullText = '';
     let model: string | undefined;
 
-    const processLine = (line: string) => {
-      const trimmed = line.trim();
-      if (!trimmed.startsWith('data:')) return;
-      const payload = trimmed.slice(5).trim();
-      if (!payload || payload === '[DONE]') return;
+    let eventData: string[] = [];
+    let streamFinished = false;
+    const processEvent = () => {
+      if (!eventData.length) return;
+      const payload = eventData.join('\n');
+      eventData = [];
+      if (payload === '[DONE]') { streamFinished = true; return; }
       let json: any;
-      try { json = JSON.parse(payload); } catch { return; }
+      try { json = JSON.parse(payload); } catch { throw new Error('The AI stream returned invalid event data.'); }
       if (json.error) throw new Error(json.error.message || json.error || 'AI stream failed');
       if (json.model) model = json.model;
       const text = visibleAssistantText(json);
@@ -371,19 +467,32 @@ export const apiService = {
       }
     };
 
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) {
-        buffer += decoder.decode();
-        break;
+    try {
+      while (!streamFinished) {
+        const { done, value } = await reader.read();
+        if (done) {
+          buffer += decoder.decode();
+          break;
+        }
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split(/\r?\n/);
+        buffer = lines.pop() || '';
+        for (const line of lines) {
+          if (line === '') processEvent();
+          else if (line.startsWith('data:')) eventData.push(line.slice(5).replace(/^ /, ''));
+        }
       }
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split('\n');
-      buffer = lines.pop() || '';
-      for (const line of lines) processLine(line);
+      if (buffer) {
+        if (buffer.startsWith('data:')) eventData.push(buffer.slice(5).replace(/^ /, ''));
+        buffer = '';
+      }
+      processEvent();
+    } catch (error) {
+      await reader.cancel(error).catch(() => undefined);
+      throw error;
+    } finally {
+      reader.releaseLock();
     }
-    buffer += decoder.decode();
-    if (buffer.trim()) processLine(buffer);
     if (!fullText.trim()) throw new Error('The AI provider returned no answer. Please try again.');
     return { text: fullText, model };
   },

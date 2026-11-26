@@ -17,11 +17,15 @@
     "test:document-intelligence": "tsx --test tests/document-intelligence.test.ts",
     "test:nali": "tsx --test tests/nali.test.ts",
     "test:document-walkthrough": "tsx --test tests/document-walkthrough.test.ts",
-    "test:docx-structure": "tsx --test tests/docx-structure.test.ts"
+    "test:docx-structure": "tsx --test tests/docx-structure.test.ts",
+    "test:study-ai": "tsx --test tests/study-ai-storage.test.ts tests/study-ai-rendering.test.tsx",
+    "nali:daily": "tsx scripts/nali-quality-job.mjs daily",
+    "nali:weekly": "tsx scripts/nali-quality-job.mjs weekly"
   },
   "dependencies": {
     "@excalidraw/excalidraw": "0.18.1",
     "@google/genai": "^3.0.0",
+    "@opendataloader/pdf": "^2.5.24",
     "@supabase/supabase-js": "^2.119.0",
     "@tailwindcss/vite": "^4.3.3",
     "@types/canvas-confetti": "^1.9.0",
@@ -31,6 +35,7 @@
     "dotenv": "^17.2.3",
     "express": "^4.21.2",
     "jszip": "^3.10.2",
+    "katex": "0.16.47",
     "livekit-client": "^2.24.0",
     "livekit-server-sdk": "^2.19.3",
     "lucide-react": "^0.546.0",

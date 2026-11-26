@@ -4,8 +4,9 @@ import JSZip from 'jszip';
 import { DocumentItem } from '../src/types';
 import { documentFollowUps, retrieveDocumentPassages } from '../src/services/documentContext';
 import { newTutorSessionId, readTutorSession, readTutorSessions, tutorSessionKey, writeTutorSession } from '../src/services/aiTutorSession';
-import { extractPptxSlides, extractXlsxSheets } from '../src/services/documentExtractors';
+import { extractPptxSlides, extractXlsxSheets, isLikelyScannedPdfPage } from '../src/services/documentExtractors';
 import { visibleAssistantText } from '../src/services/aiStream';
+import { assessDocumentPageQuality, isMeaningfulVisualTranscript } from '../src/server/documentIntelligence';
 
 const deck: DocumentItem = { id:'d1', name:'Algorithms.pptx', type:'pptx', size:100, pageCount:5, uploadedAt:'now', extractedText:'',
   pages:[1,2,3,4,5].map((n) => ({ pageNumber:n, citationLabel:`Slide ${n}`, title:n===5?'Dynamic Programming':'Topic '+n, text:n===5?'Bellman-Ford relaxes edges to find shortest paths.':'Important concept '+n+' and its example.' })) };
@@ -13,6 +14,13 @@ const deck: DocumentItem = { id:'d1', name:'Algorithms.pptx', type:'pptx', size:
 test('vague follow-ups retain a useful active-document passage', () => {
   assert.ok(retrieveDocumentPassages([deck], 'explain this').length > 0);
   assert.ok(retrieveDocumentPassages([deck], "what's inside the slide?").length > 0);
+});
+test('chapter-by-chapter requests can recover readable docs after a keyword miss', () => {
+  const query = 'Teach this upload one chapter at a time in simple language';
+  assert.equal(retrieveDocumentPassages([deck], query, 20).length, 0);
+  const fallback = retrieveDocumentPassages([deck], 'summarize the entire document', 10);
+  assert.equal(fallback.length, 5);
+  assert.ok(fallback.some((passage) => passage.text.includes('Bellman-Ford')));
 });
 test('sum up samples the beginning, middle, and end of a deck', () => {
   const refs = retrieveDocumentPassages([deck], 'sum up', 3).map((passage) => passage.pageNumber);
@@ -131,4 +139,18 @@ test('reasoning-only OpenRouter chunks are not mistaken for a user-visible answe
   assert.equal(visibleAssistantText({ model:'nvidia/test', choices:[{ delta:{ reasoning:'Let me think' } }] }), '');
   assert.equal(visibleAssistantText({ choices:[{ delta:{ content:'The ' } }] }), 'The ');
   assert.equal(visibleAssistantText({ choices:[{ message:{ content:[{type:'text',text:'answer'}] } }] }), 'answer');
+});
+
+test('page quality scoring flags repeated watermark lines and damaged characters', () => {
+  const watermark = assessDocumentPageQuality({ text: 'NEXORA watermark\nNEXORA watermark\nNEXORA watermark\n\uFFFD', extractionConfidence: 0.2 });
+  const readable = assessDocumentPageQuality({ text: 'A complete page with distinct paragraphs and academic material.\nDefinitions introduce the topic.\nAn example applies the rule.\nA final equation confirms the result.', extractionConfidence: 0.95 });
+  assert.ok(watermark.score < readable.score);
+  assert.ok(watermark.warnings.some((warning) => warning.includes('Repeated lines')));
+  assert.ok(watermark.warnings.some((warning) => warning.includes('Replacement characters')));
+});
+
+test('scanned-page validation rejects short watermark text as complete OCR', () => {
+  assert.equal(isMeaningfulVisualTranscript('DIU watermark 2026 page footer'), false);
+  assert.equal(isLikelyScannedPdfPage('ourdiu.com | Shared by Kazi Shajidul Islam Sobuj\nDIUQBank trace ourdiu-submission-325'), true);
+  assert.equal(isMeaningfulVisualTranscript('Discrete Mathematics Final Examination Question 1. Let G be a simple graph with vertices A, B, C, and D. Determine its adjacency matrix and prove the stated property.'), true);
 });

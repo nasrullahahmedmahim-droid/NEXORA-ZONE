@@ -157,7 +157,7 @@ export const StudentWorkspace: React.FC<StudentWorkspaceProps> = ({
     <div className="space-y-6">
       
       {/* Top Hero Banner */}
-      <div className="p-6 sm:p-8 rounded-3xl bg-slate-900/90 border border-slate-800 shadow-xl backdrop-blur-md flex flex-col md:flex-row items-center justify-between gap-6">
+      <div className="nexora-liquid-surface p-6 sm:p-8 rounded-3xl bg-slate-900/90 border border-slate-800 shadow-xl backdrop-blur-md flex flex-col md:flex-row items-center justify-between gap-6">
         <div className="space-y-2">
           <div className="flex items-center gap-2">
             <span className="px-2.5 py-0.5 rounded-full bg-cyan-500/10 text-cyan-300 border border-cyan-500/20 text-[11px] font-mono font-bold uppercase">
@@ -171,6 +171,12 @@ export const StudentWorkspace: React.FC<StudentWorkspaceProps> = ({
           <p className="text-xs sm:text-sm text-slate-300 max-w-2xl leading-relaxed">
             Personal academic hub containing your parsed documents, structured lecture notes, spaced-repetition flashcards, diagnostic exams, and adaptive learning roadmaps.
           </p>
+          <a href="/study-workspace" onClick={(event) => { if (event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) { event.preventDefault(); onNavigateTab('study-workspace'); } }} className="group relative isolate mt-3 inline-flex items-center gap-2 overflow-hidden rounded-xl border border-cyan-400/25 bg-gradient-to-r from-cyan-500/15 to-indigo-500/15 px-4 py-2.5 text-xs font-bold text-slate-100 shadow-md shadow-cyan-950/20 transition duration-300 hover:-translate-y-0.5 hover:border-cyan-300/50 hover:from-cyan-400/25 hover:to-indigo-400/25 hover:shadow-lg hover:shadow-cyan-950/40 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-cyan-300 motion-reduce:transition-none">
+            <span aria-hidden="true" className="pointer-events-none absolute inset-y-0 left-0 z-0 w-1/3 -translate-x-[150%] -skew-x-12 bg-white/15 blur-sm transition-transform duration-700 group-hover:translate-x-[450%] motion-reduce:transition-none" />
+            <FolderOpen className="relative z-10 h-4 w-4 text-cyan-300 transition-transform duration-300 group-hover:scale-110 motion-reduce:transition-none" />
+            <span className="relative z-10 text-slate-100">Open Multitasking Study Workspace</span>
+            <ChevronRight className="relative z-10 h-4 w-4 transition-transform duration-300 group-hover:translate-x-1 motion-reduce:transition-none" />
+          </a>
         </div>
 
         <button

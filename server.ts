@@ -10,6 +10,15 @@ import { visibleAssistantText } from './src/services/aiStream';
 import { extractPptxSlides, extractXlsxSheets, extractPdfPages, extractDocxSections, ExtractedDocumentPage } from './src/services/documentExtractors';
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from 'crypto';
 import { createClassroomRouter } from './src/server/classroomRoutes';
+import { createStudyAiRouter } from './src/server/studyAiRoutes';
+import {
+  generateUnifiedChat,
+  generateUnifiedText,
+  getAiProviderHealth,
+  streamUnifiedChatToExpress
+} from './src/server/aiProviders';
+import { parseAcademicDocument } from './src/server/documentIntelligence';
+import { retrieveHybridPassages } from './src/server/ragRetrieval';
 
 dotenv.config();
 
@@ -55,6 +64,8 @@ function limitAiRequests(req: Request, res: Response, next: NextFunction) {
 }
 app.use('/api/ai', limitAiRequests);
 app.use('/api/or', limitAiRequests);
+app.use('/api/study-ai', limitAiRequests);
+app.use('/api/study-ai', createStudyAiRouter());
 
 // ----------------------------------------------------
 // 1. GENUINE MULTIMODAL AI SERVICE (GEMINI 3.8 FLASH & CONFIGURABLE GROQ/OPENAI)
@@ -63,6 +74,8 @@ const GEMINI_ENABLED = process.env.GEMINI_ENABLED === 'true';
 const apiKey = GEMINI_ENABLED ? (process.env.GEMINI_API_KEY || '') : '';
 const GROQ_API_KEY = process.env.GROQ_API_KEY || '';
 const GROQ_MODEL = process.env.GROQ_MODEL || 'openai/gpt-oss-120b';
+const OPENAI_API_KEY = process.env.OPENAI_API_KEY || '';
+const OPENAI_MODEL = process.env.OPENAI_MODEL || 'gpt-4.1-mini';
 const ai = apiKey
   ? new GoogleGenAI({
       apiKey,
@@ -147,11 +160,7 @@ const quizRooms = new Map<string, QuizRoom>();
 // ROUTES: HEALTH & STATUS
 // ----------------------------------------------------
 app.get('/api/health', (req: Request, res: Response) => {
-  const configuredAiProviders = [
-    process.env.OPENROUTER_API_KEY ? 'openrouter' : null,
-    GEMINI_ENABLED && process.env.GEMINI_API_KEY ? 'gemini' : null,
-    GROQ_API_KEY ? 'groq' : null
-  ].filter(Boolean);
+  const providerHealth = getAiProviderHealth();
   res.json({
     status: 'ok',
     supabaseBrowserAuthConfigured: Boolean(
@@ -159,12 +168,18 @@ app.get('/api/health', (req: Request, res: Response) => {
     ) && Boolean(process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY),
     classroomApi: 'registered',
     livekitConfigured: Boolean(process.env.LIVEKIT_URL && process.env.LIVEKIT_API_KEY && process.env.LIVEKIT_API_SECRET),
-    aiConfigured: configuredAiProviders.length > 0,
-    aiProviders: configuredAiProviders,
-    aiModel: process.env.OPENROUTER_MODEL || (apiKey ? (process.env.GEMINI_MODEL || 'gemini-3.8-flash') : null),
+    aiConfigured: providerHealth.configuredProviders.length > 0,
+    aiProviders: providerHealth.configuredProviders,
+    visionCapable: providerHealth.visionCapable,
+    aiModels: providerHealth.models,
+    aiModel: process.env.OPENROUTER_MODEL || providerHealth.models.openai || providerHealth.models.gemini || providerHealth.models.groq || null,
     indexedDocumentChunks: documentChunksStore.length,
     serverTime: new Date().toISOString()
   });
+});
+
+app.get('/api/ai/providers/health', (_req: Request, res: Response) => {
+  res.json(getAiProviderHealth());
 });
 
 // ----------------------------------------------------
@@ -178,7 +193,7 @@ app.post('/api/ai/tutor', async (req: Request, res: Response) => {
     mode = 'explanation',
     imageBase64,
     imageMimeType = 'image/png',
-    provider = 'gemini',
+    provider,
     sourceContext = '',
     sourceReferences = []
   } = req.body;
@@ -187,225 +202,94 @@ app.post('/api/ai/tutor', async (req: Request, res: Response) => {
     return res.status(400).json({ error: 'Question or image is required' });
   }
 
-  // 1. Configurable Alternative Provider (Groq / OpenAI compatible if requested)
-  if (provider === 'groq' && GROQ_API_KEY) {
-    try {
-      const groqRes = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-        'Authorization': `Bearer ${GROQ_API_KEY}`,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({
-          model: GROQ_MODEL,
-          messages: [
-            {
-              role: 'system',
-              content: `You are the NEXORA AI Tutor for Daffodil International University students across all departments. Adapt your explanations, examples, and terminology to the supplied subject and curriculum context. Provide structured, high-clarity academic responses with code blocks, tables, and formulas where relevant.${sourceContext ? ' When uploaded source context is present, answer only from it, state when it lacks evidence, and cite only the exact source labels provided. Never invent a page or slide.' : ''}`
-            },
-            ...history.map((h: any) => ({
-              role: h.role === 'model' ? 'assistant' : 'user',
-              content: h.text
-            })),
-            { role: 'user', content: `${question || 'Please analyze this.'}${sourceContext ? `\n\nUPLOADED SOURCE CONTEXT:\n${sourceContext}\n\nAllowed source labels: ${Array.isArray(sourceReferences) ? sourceReferences.join(' ; ') : ''}` : ''}` }
-          ]
-        })
-      });
-      const groqData = await groqRes.json();
-      if (groqData.choices?.[0]?.message?.content) {
-        return res.json({
-          text: groqData.choices[0].message.content,
-          provider: 'groq',
-          sourceReferences: Array.isArray(sourceReferences) ? sourceReferences : []
-        });
-      }
-    } catch (err: any) {
-      console.warn('Groq provider error, falling back to Gemini:', err?.message);
-    }
-  }
-
-  // 2. Primary Google Gemini API with Multimodal Vision & History Memory
-  if (ai) {
-    try {
-      const systemInstruction = `You are the NEXORA AI Study Assistant, an academic mentor for Daffodil International University students across all departments and disciplines. Adapt your explanations, examples, terminology, and level of detail to the supplied department, semester, and subject context.
+  const systemInstruction = `You are the NEXORA AI Study Assistant, an academic mentor for university students across all departments and disciplines. Adapt your explanations, examples, terminology, and depth to the supplied department, semester, and subject context.
 
 Subject Focus: ${subject}.
 Mode: ${mode}.
 
 Capabilities & Standards:
-1. Explain complex academic concepts step by step with crystal clarity.
-2. Solve mathematics, physics, discrete mathematics, digital logic, and algorithmic problems with full mathematical derivations and formulas.
-3. If an image is attached, perform meticulous visual analysis (e.g. solve handwriting, handwritten math, state diagrams, binary trees, circuit schematics, or whiteboard code).
-4. Provide practical code implementations (C, C++, Java, Python, SQL) with Big-O time and space complexity annotations.
-5. Generate illustrative examples, analogies, and practice exercises.
-6. Format answers cleanly using Markdown with bold headers, bullet lists, comparison tables, and LaTeX math notation ($E = mc^2$, $\\mathcal{O}(N \\log N)$).
-7. Maintain conversational memory and context from prior messages.${sourceContext ? '\n\nDOCUMENT-GROUNDED MODE: Answer the current question only from the uploaded-source context in the latest user message. Ignore prior assistant claims if unsupported by those passages. If the passages do not support a complete answer, say what is missing instead of guessing. Cite only the exact allowed source labels supplied; do not invent page, slide, or section numbers.' : ''}`;
+1. Give thorough, clear, well-structured educational explanations using Markdown headings, bullet lists, tables, code blocks, and LaTeX math ($...$ and $$...$$).
+2. Solve mathematics, discrete mathematics, physics, digital logic, and algorithmic problems with full step-by-step derivations and verification.
+3. If an image is attached, inspect visual diagrams, graphs, circuits, geometry, and handwriting carefully.
+4. Distinguish clearly between what supplied documents state explicitly, what is inferred, and external background knowledge.${sourceContext ? '\n\nDOCUMENT-GROUNDED MODE: Answer using the uploaded source context in the latest user message. Cite only the exact allowed source labels supplied; never fabricate page or slide numbers.' : ''}`;
 
-      // Build structured contents array with history
-      const contents: any[] = [];
-
-      // Add previous turns
-      if (Array.isArray(history) && history.length > 0) {
-        history.slice(-10).forEach((turn: any) => {
-          if (turn.text && turn.text.trim()) {
-            contents.push({
-              role: turn.role === 'model' ? 'model' : 'user',
-              parts: [{ text: turn.text }]
-            });
-          }
-        });
+  const messages: any[] = [{ role: 'system', content: systemInstruction }];
+  if (Array.isArray(history)) {
+    history.slice(-10).forEach((turn: any) => {
+      if (turn?.text && String(turn.text).trim()) {
+        messages.push({ role: turn.role === 'model' ? 'assistant' : 'user', content: String(turn.text) });
       }
-
-      // Add current turn with multimodal vision support
-      const currentParts: any[] = [];
-      if (imageBase64) {
-        const cleanBase64 = imageBase64.replace(/^data:[^;]+;base64,/, '');
-        currentParts.push({
-          inlineData: {
-            mimeType: imageMimeType,
-            data: cleanBase64
-          }
-        });
-      }
-
-      const promptText = `${question || 'Please inspect the attached image, solve the academic problem, and provide a step-by-step breakdown.'}${sourceContext ? `\n\nUPLOADED SOURCE CONTEXT:\n${sourceContext}\n\nAllowed source labels (cite only these exact labels): ${Array.isArray(sourceReferences) ? sourceReferences.join(' ; ') : ''}` : ''}`;
-      currentParts.push({ text: promptText });
-
-      contents.push({
-        role: 'user',
-        parts: currentParts
-      });
-
-      const response = await ai.models.generateContent({
-        model: 'gemini-3.8-flash',
-        contents,
-        config: {
-          systemInstruction
-        }
-      });
-
-      if (response && response.text) {
-        return res.json({
-          text: response.text,
-          provider: 'gemini-3.8-flash',
-          sourceReferences: Array.isArray(sourceReferences) ? sourceReferences : []
-        });
-      }
-    } catch (err: any) {
-      console.error('Gemini Study Assistant inference error:', err?.message);
-    }
+    });
   }
 
-  return res.status(503).json({ error: 'No AI provider returned a response. Check the configured provider and try again.' });
+  const promptText = `${question || 'Please inspect the attached image, solve the academic problem, and provide a step-by-step breakdown.'}${sourceContext ? `\n\nUPLOADED SOURCE CONTEXT:\n${sourceContext}\n\nAllowed source labels (cite only these exact labels): ${Array.isArray(sourceReferences) ? sourceReferences.join(' ; ') : ''}` : ''}`;
+  if (imageBase64) {
+    const cleanBase64 = String(imageBase64).replace(/^data:[^;]+;base64,/, '');
+    messages.push({
+      role: 'user',
+      content: [
+        { type: 'image_url', image_url: { url: `data:${imageMimeType};base64,${cleanBase64}` } },
+        { type: 'text', text: promptText }
+      ]
+    });
+  } else {
+    messages.push({ role: 'user', content: promptText });
+  }
+
+  try {
+    const preferredProvider =
+      provider === 'openai' || provider === 'gemini' || provider === 'openrouter' || provider === 'groq'
+        ? provider
+        : undefined;
+    const result = await generateUnifiedChat({
+      messages,
+      preferredProvider,
+      visionRequired: Boolean(imageBase64),
+      maxTokens: 8192,
+      temperature: 0.45,
+      reasoningEffort: 'low'
+    });
+    return res.json({
+      text: result.text,
+      provider: `${result.provider}:${result.model}`,
+      usage: result.usage,
+      sourceReferences: Array.isArray(sourceReferences) ? sourceReferences : []
+    });
+  } catch (err: any) {
+    console.error('Unified Study Assistant error:', err?.message);
+    return res.status(503).json({ error: err?.message || 'No AI provider returned a response.' });
+  }
 });
 
 // ----------------------------------------------------
 // 5. ADVANCED DOCUMENT PARSING ENGINE (/api/ai/parse-document)
-// Supports PDF, PPTX, DOCX, JPG, PNG, WEBP with Docling-compatible structure
+// Supports PDF, PPTX, DOCX, JPG, PNG, WEBP, TXT, MD, CSV, XLSX
 // ----------------------------------------------------
 app.post('/api/ai/parse-document', async (req: Request, res: Response) => {
   const {
     fileName,
     fileType,
     fileBase64,
-    studentId = 'usr_25315774'
+    studentId = 'guest'
   } = req.body;
 
   if (!fileBase64 || !fileName) {
     return res.status(400).json({ error: 'Missing fileBase64 or fileName' });
   }
 
-  const docId = `doc_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
-  const cleanBase64 = fileBase64.replace(/^data:[^;]+;base64,/, '');
-  const ext = (fileName.split('.').pop() || '').toLowerCase();
-
+  const cleanBase64 = String(fileBase64).replace(/^data:[^;]+;base64,/, '');
   try {
     const buffer = Buffer.from(cleanBase64, 'base64');
-    let pages: any[] = [];
-    let fullExtractedText = '';
-    let extractionNote = '';
-    const marked = (items: any[], kind: string) => items.map((page) => `[${kind} ${page.pageNumber}${page.title ? `: ${page.title}` : ''}]\n${page.text}`).join('\n\n');
-    if (['txt','md','markdown','csv'].includes(ext)) {
-      fullExtractedText = buffer.toString('utf8').replace(/^\uFEFF/, '');
-      pages = fullExtractedText.split(/\n\s*\n/).filter((part) => part.trim()).map((text, index) => ({ pageNumber: index + 1, citationLabel: `Text section ${index + 1}`, text }));
-    } else if (ext === 'docx') {
-      pages = await extractDocxSections(buffer);
-      fullExtractedText = marked(pages, 'Section');
-      if (pages.some((page) => page.hasImages)) extractionNote = 'Word headings, paragraphs, lists and tables were extracted; embedded images were detected but not visually analyzed by this text pipeline.';
-    } else if (ext === 'pptx') {
-      const slides = await extractPptxSlides(buffer);
-      pages = slides.map(({ images, ...page }) => page);
-      fullExtractedText = marked(pages, 'Slide');
-      if (slides.some((slide) => slide.images.length)) extractionNote = 'Slide text, tables and notes were extracted. Embedded images were detected but are not visually analyzed because the OpenRouter vision path is unavailable.';
-    } else if (ext === 'xlsx') {
-      pages = await extractXlsxSheets(buffer);
-      fullExtractedText = marked(pages, 'Sheet');
-    } else if (ext === 'pdf') {
-      pages = await extractPdfPages(buffer);
-      if (pages.some((page) => !page.text.includes('No selectable text found'))) fullExtractedText = marked(pages, 'Page');
-      else if (ai) {
-        const response = await ai.models.generateContent({ model: process.env.GEMINI_MODEL || 'gemini-3.8-flash', contents: { parts: [
-          { inlineData: { mimeType: 'application/pdf', data: cleanBase64 } },
-          { text: `Extract readable text from every page of ${fileName}. Preserve page order and use [Page N] markers. Mark unreadable content as [unclear], do not guess.` }
-        ] } });
-        fullExtractedText = response.text || '';
-        extractionNote = 'Scanned PDF text was extracted by AI; review OCR carefully.';
-      } else extractionNote = 'This PDF contains no selectable text. Configure Gemini for scan OCR or upload a text-based PDF.';
-    } else if (['jpg','jpeg','png','webp'].includes(ext) && ai) {
-      const mimeType = ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg';
-      const response = await ai.models.generateContent({ model: process.env.GEMINI_MODEL || 'gemini-3.8-flash', contents: { parts: [
-        { inlineData: { mimeType, data: cleanBase64 } }, { text: 'Transcribe visible text faithfully. Describe visible educational diagrams only from evidence and mark uncertainty.' }
-      ] } });
-      fullExtractedText = response.text || '';
-      pages = [{ pageNumber: 1, citationLabel: 'Image 1', text: fullExtractedText }];
-      extractionNote = 'Image text and visual descriptions were generated by AI; verify uncertain details.';
-    } else if (['jpg','jpeg','png','webp'].includes(ext)) {
-      return res.status(503).json({ error: 'Image extraction requires a configured AI vision provider.' });
-    } else {
-      return res.status(415).json({ error: `Unsupported or encrypted file type: .${ext}` });
-    }
-    if (!pages.length && fullExtractedText.trim()) pages = [{ pageNumber: 1, citationLabel: 'Text section 1', text: fullExtractedText }];
-    if (!fullExtractedText.trim() && !pages.length) return res.status(422).json({ error: `No readable content could be extracted from ${fileName}.` });
-
-    const sourceKind = ext === 'pptx' || ext === 'ppt' ? 'Slide'
-      : ext === 'docx' || ext === 'doc' || ext === 'txt' || ext === 'md' ? 'Section'
-        : ['png', 'jpg', 'jpeg', 'webp'].includes(ext) ? 'Image' : 'Page';
-    pages = pages.map((page) => ({ ...page, citationLabel: page.citationLabel || `${sourceKind} ${page.pageNumber}` }));
-
-    // Index all pages into server RAG vector store with honest source locations.
-    pages.forEach((p) => {
-      documentChunksStore.push({
-        docId,
-        studentId,
-        docTitle: fileName,
-        pageNumber: p.pageNumber,
-        sectionTitle: p.title || `Page ${p.pageNumber}`,
-        citationLabel: p.citationLabel || `${sourceKind} ${p.pageNumber}`,
-        content: p.text,
-        keywords: extractKeywords(p.text + ' ' + (p.title || ''))
-      });
+    const parsedDocument = await parseAcademicDocument({
+      fileName: String(fileName),
+      fileType: typeof fileType === 'string' ? fileType : undefined,
+      buffer,
+      studentId: typeof studentId === 'string' ? studentId : 'guest'
     });
 
-    const parsedDocument = {
-      id: docId,
-      studentId,
-      name: fileName,
-      size: Math.round((cleanBase64.length * 3) / 4),
-      type: ext,
-      pageCount: pages.length || 1,
-      pages,
-      extractedText: fullExtractedText,
-      uploadedAt: new Date().toISOString(),
-      parsedStructure: {
-        headings: pages.map((p) => p.title || `Page ${p.pageNumber}`),
-        slideCount: ext === 'pptx' ? pages.length : undefined,
-        tableCount: pages.reduce((acc, p) => acc + (p.tables?.length || 0), 0),
-        formulaCount: pages.reduce((acc, p) => acc + (p.formulas?.length || 0), 0),
-        extractionStatus: fullExtractedText.trim() ? (extractionNote ? 'partial' : 'complete') : 'failed',
-        extractionNote: extractionNote || (fullExtractedText.trim() ? `Extracted ${fullExtractedText.length.toLocaleString()} characters across ${pages.length} page/slide sections. Review scans and complex layouts.` : 'No readable text was extracted.'),
-        extractedCharCount: fullExtractedText.length
-      }
-    };
+    if (!parsedDocument.extractedText.trim() && !parsedDocument.pages.length) {
+      return res.status(422).json({ error: `No readable content could be extracted from ${fileName}.` });
+    }
 
     res.json({
       success: true,
@@ -413,22 +297,23 @@ app.post('/api/ai/parse-document', async (req: Request, res: Response) => {
     });
   } catch (err: any) {
     console.error('Document parsing error:', err);
-    res.status(500).json({ error: 'Failed to parse document', details: err?.message });
+    const status = /Unsupported/i.test(String(err?.message)) ? 415 : 422;
+    res.status(status).json({ error: err?.message || 'Failed to parse document' });
   }
 });
 
 // ----------------------------------------------------
 // 6. RAG-POWERED DOCUMENT INTELLIGENCE (/api/ai/rag)
-// Answers questions with exact page references without repeated re-processing
+// Uses the unified hybrid retrieval & provider pipeline
 // ----------------------------------------------------
 function ragDepthInstruction(depth: unknown): string {
   const instructions: Record<string, string> = {
     quick: 'Be concise and answer directly; include only essential explanation and citations.',
-    normal: 'Give a clear, balanced explanation and define technical terms needed to understand it.',
-    detailed: 'Explain each important point, define terminology, and include a clearly labeled illustrative example where useful.',
-    deep: 'Teach the supplied evidence carefully at university level. Explain important points, terminology, why they matter, source-supported relationships, formulas or visual evidence, and useful takeaways. Label illustrative examples and do not add unsupported claims.',
-    exam: 'Use an exam-oriented structure with key definitions, distinctions, formulas and source citations. Do not claim exam relevance unless supported by supplied context.',
-    critical: 'Analyze the supplied material rigorously: identify claims, evidence, assumptions, relationships and limitations. Separate source statements from interpretation and cite evidence.'
+    normal: 'Give a clear, thorough explanation and define technical terms needed to understand it.',
+    detailed: 'Explain every important point thoroughly, define terminology, preserve formulas and examples, and include clear analogies where helpful.',
+    deep: 'Teach the supplied material systematically at university level. Cover every major concept, definition, proof/derivation, formula, table, and visual figure, and cite exact source locations.',
+    exam: 'Use an exam-ready structure with key definitions, derivations, distinctions, formulas, worked steps, and source citations.',
+    critical: 'Analyze the supplied material rigorously: claims, evidence, assumptions, visual/tabular findings, and limitations. Distinguish source statements from inference.'
   };
   return instructions[String(depth)] || instructions.normal;
 }
@@ -437,172 +322,142 @@ app.post('/api/ai/rag', async (req: Request, res: Response) => {
   const {
     query,
     docId,
-    studentId = 'usr_25315774',
     targetPage,
     docTitle = 'Uploaded study document',
     pages = [],
     sourceText = '',
+    selectedPageContent = '',
     sourceType = '',
     academicContext,
-    depth = 'normal',
-    mode = 'qa' // 'qa' | 'summarize-chapter' | 'compare' | 'explain-table'
+    depth = 'normal'
   } = req.body;
 
   if (!query && !targetPage) {
     return res.status(400).json({ error: 'Query or targetPage is required' });
   }
 
-  // Retrieve only from the document pages included with the current request.
-  // The old process-memory index was non-persistent and trusted a client-claimed
-  // owner ID, which could leak stale passages after account changes.
-  let candidateChunks: ServerDocumentChunk[] = [];
+  const ext = String(sourceType || docTitle.split('.').pop() || 'document').toLowerCase();
+  const candidates: Array<{
+    docId: string;
+    docTitle: string;
+    sourceType: string;
+    pageNumber: number;
+    chunkIndex: number;
+    sectionTitle?: string;
+    citationLabel: string;
+    content: string;
+    metadata?: Record<string, any>;
+  }> = [];
+
   if (Array.isArray(pages) && pages.length) {
-    candidateChunks = pages.filter((page: any) => typeof page?.text === 'string' && page.text.trim()).map((page: any) => ({
-      docId: docId || 'request-document', studentId, docTitle,
-      pageNumber: Number(page.pageNumber) || 1,
-      sectionTitle: String(page.title || page.citationLabel || `Section ${page.pageNumber || 1}`),
-      citationLabel: String(page.citationLabel || `Section ${Number(page.pageNumber) || 1}`),
-      content: String(page.text), keywords: extractKeywords(`${page.title || ''} ${page.text}`)
-    }));
-  } else if (typeof sourceText === 'string' && sourceText.trim()) {
-    const chunks = sourceText.split(/\n\s*\n/).filter((part: string) => part.trim());
-    candidateChunks = chunks.map((content: string, index: number) => ({
-      docId: docId || 'request-document', studentId, docTitle,
-      pageNumber: index + 1, sectionTitle: `Text section ${index + 1}`, citationLabel: `Text section ${index + 1}`, content,
-      keywords: extractKeywords(content)
-    }));
-  }
-
-  // If targetPage specified, prioritize that page
-  if (targetPage) {
-    const pageNum = parseInt(String(targetPage), 10);
-    const pageChunks = candidateChunks.filter((c) => c.pageNumber === pageNum);
-    if (pageChunks.length > 0) {
-      candidateChunks = pageChunks;
-    } else {
-      return res.json({
-        answer: `Page or slide ${pageNum} is not available in the extracted source text, so I can’t verify or explain it.`,
-        sources: [],
-        provider: 'grounded-no-match',
-        grounded: false
+    pages.forEach((page: any, idx: number) => {
+      const text = String(page?.normalizedText || page?.text || '').trim();
+      if (!text) return;
+      const pageNumber = Math.max(1, Number(page.pageNumber) || idx + 1);
+      candidates.push({
+        docId: docId || 'request-document',
+        docTitle,
+        sourceType: ext,
+        pageNumber,
+        chunkIndex: idx,
+        sectionTitle: typeof page.title === 'string' ? page.title : undefined,
+        citationLabel: String(page.citationLabel || `${ext === 'pptx' ? 'Slide' : 'Page'} ${pageNumber}`),
+        content: text,
+        metadata: {
+          citationLabel: String(page.citationLabel || `${ext === 'pptx' ? 'Slide' : 'Page'} ${pageNumber}`),
+          has_visuals: Boolean(page.hasImages || page.visualSummary)
+        }
       });
-    }
-  }
-
-  const questionMatch = String(query || '').match(/\b(?:question|problem|q)\s*#?\s*(\d+)\b/i);
-  if (!targetPage && questionMatch) {
-    const number = questionMatch[1];
-    const matches = candidateChunks.filter((chunk) => new RegExp(`(?:^|\\n)\\s*${number}\\s*[.)]\\s+`, 'm').test(chunk.content));
-    if (!matches.length) return res.json({ answer: `Question ${number} was not found in the extracted pages of this document.`, sources: [], provider: 'grounded-no-match', grounded: false });
-    const context = matches.slice(0, 10);
-    const depthGuide = ragDepthInstruction(depth);
-    const groundedPrompt = `Student query: ${query}\nCourse context: ${academicContextPrompt(academicContext)}\nRequested depth: ${depthGuide}\n\nAnswer using only the numbered problem(s) below from the uploaded file. Use course context to choose suitable terminology and depth, but not as source evidence. If the same number occurs in multiple sections, identify each section/page so the student can disambiguate. Do not invent or silently repair equation symbols. Cite exact source labels.\n\n${context.map((chunk) => `[Source: ${docTitle} | ${chunk.citationLabel}]\n${chunk.content}`).join('\n\n---\n\n')}`;
-    try {
-      const answer = await generateOpenRouterText(groundedPrompt);
-      return res.json({ answer, sources: context.map((c) => ({ docTitle, pageNumber: c.pageNumber, section: c.sectionTitle, citation: `[Source: ${docTitle} | ${c.citationLabel}]` })), provider: OR_MODEL });
-    } catch (err: any) { return res.status(502).json({ error: err?.message || 'Document question analysis failed.' }); }
-  }
-
-  // Rank candidate chunks by keyword overlap and query relevance
-  const queryTokens = extractKeywords(query || `Page ${targetPage}`);
-  const scoredChunks = candidateChunks.map((chunk) => {
-    let score = 0;
-    queryTokens.forEach((token) => {
-      if (chunk.keywords.includes(token)) score += 2;
-      if (chunk.sectionTitle.toLowerCase().includes(token)) score += 4;
     });
-    if (targetPage && chunk.pageNumber === parseInt(String(targetPage), 10)) {
-      score += 10;
-    }
-    return { chunk, score };
-  });
-
-  scoredChunks.sort((a, b) => b.score - a.score);
-  let topChunks = scoredChunks.filter((s) => s.score > 0).slice(0, 6).map((s) => s.chunk);
-  const broadRequest = /\b(sum\s*up|summari[sz](?:e|ing|ation)?|overview|what(?:'s| is) (?:inside|in) (?:the )?(?:slides?|presentation|document|file)|what(?:'s| is) this|explain (?:this|it|these)|help me understand|whole (?:chapter|document|file|presentation)|all slides|key points|generate .{0,30}(?:mcq|question|exam).{0,25}(?:this|document|slide|material))\b/i.test(query || '') || isAssignmentQuery(String(query || ''));
-  if (broadRequest) {
-    topChunks = candidateChunks.slice(0, Math.min(candidateChunks.length, 20));
-  } else if (!topChunks.length && !queryTokens.length) {
-    topChunks = candidateChunks.slice(0, 6);
+  } else if (typeof sourceText === 'string' && sourceText.trim()) {
+    const blocks = sourceText.split(/\n\s*\n/).filter((part: string) => part.trim());
+    blocks.forEach((content: string, index: number) => {
+      candidates.push({
+        docId: docId || 'request-document',
+        docTitle,
+        sourceType: ext,
+        pageNumber: index + 1,
+        chunkIndex: index,
+        sectionTitle: `Section ${index + 1}`,
+        citationLabel: `Text section ${index + 1}`,
+        content
+      });
+    });
   }
 
-  if (!topChunks.length) {
+  // A reader request must carry the selected page's actual content. If a caller
+  // supplies it separately, keep its requested page and citation explicit.
+  if (!candidates.length && typeof selectedPageContent === 'string' && selectedPageContent.trim() && targetPage) {
+    candidates.push({
+      docId: docId || 'request-document', docTitle, sourceType: ext,
+      pageNumber: Math.max(1, Number(targetPage) || 1), chunkIndex: 0,
+      citationLabel: `${ext === 'pptx' ? 'Slide' : 'Page'} ${Math.max(1, Number(targetPage) || 1)}`,
+      content: selectedPageContent.trim()
+    });
+  }
+
+  const parsedTargetPage = targetPage ? parseInt(String(targetPage), 10) : undefined;
+  if (parsedTargetPage && !candidates.some((c) => c.pageNumber === parsedTargetPage)) {
     return res.json({
-      answer: 'I could not find relevant evidence for this question in the uploaded document. Please try a more specific query or check the extracted text for the page or slide you mean.',
+      answer: `Page or slide ${parsedTargetPage} is not available in the extracted source text, so I can’t verify or explain it.`,
       sources: [],
       provider: 'grounded-no-match',
       grounded: false
     });
   }
 
-  const contextText = topChunks
-    .map(
-      (c) =>
-        `[Source: ${c.docTitle} | ${c.citationLabel}]\n${c.content}`
-    )
-    .join('\n\n---\n\n');
+  const topPassages = retrieveHybridPassages(candidates, String(query || `Page ${parsedTargetPage}`), {
+    maxPassages: 24,
+    targetPage: parsedTargetPage
+  });
+
+  if (!topPassages.length) {
+    return res.json({
+      answer: 'I could not find relevant evidence for this question in the uploaded document. Please check the extracted text or reprocess the document.',
+      sources: [],
+      provider: 'grounded-no-match',
+      grounded: false
+    });
+  }
+
+  const contextText = topPassages.map((p) => `${p.citation}\n${p.text}`).join('\n\n---\n\n');
   const courseContext = academicContextPrompt(academicContext);
   const depthGuide = ragDepthInstruction(depth);
 
-  // 2. Grounded generation using the configured free OpenRouter model
-  if (OR_KEY) {
-    try {
-      const prompt = `Student query: ${query || `Explain page ${targetPage}`}\nCourse context: ${courseContext}\nRequested depth: ${depthGuide}\n\nRetrieved context from the uploaded document:\n${contextText}\n\nAnswer only from this context. Use course context to choose suitable terminology and depth, but do not treat it as source evidence. Cite only the exact [Source: ...] labels above, and clearly say when the source does not contain enough information. Never invent a page, slide, section, or citation.`;
-      const answer = await generateOpenRouterText(prompt);
-      return res.json({
-        answer,
-        sources: topChunks.map((c) => ({ docTitle: c.docTitle, pageNumber: c.pageNumber, section: c.sectionTitle, citation: `[Source: ${c.docTitle} | ${c.citationLabel}]` })),
-        provider: OR_MODEL
-      });
-    } catch (err: any) {
-      console.error('OpenRouter document analysis failed:', err?.message);
-      return res.status(502).json({ error: err?.message || 'Document analysis failed' });
-    }
-  }
+  const prompt = `Student query: ${query || `Explain page ${parsedTargetPage}`}
+Course context: ${courseContext}
+Requested depth: ${depthGuide}
 
-  // 3. Gemini generation for installations that have not configured OpenRouter.
-  if (ai) {
-    try {
-      const prompt = `Student Query: "${query || `Explain page ${targetPage}`}"
-
-Requested explanation depth: ${ragDepthInstruction(depth)}
-
-Retrieved Context from Student Documents:
-${contextText || 'No specific document chunks indexed yet.'}
+Retrieved context from the uploaded document:
+${contextText}
 
 Instructions:
-1. Answer the student's question accurately using ONLY the retrieved document context.
-2. Cite only exact [Source: ...] labels present in the retrieved context. Never invent a location or citation.
-3. If explaining a table, diagram, or formula, provide a clear breakdown.
-4. If the retrieved material does not contain the answer, state honestly that the specific page or section does not discuss that topic, and do NOT fabricate citations.`;
+1. Answer thoroughly and systematically using the retrieved context above.
+2. Distinguish clearly between what the document explicitly states, what can reasonably be inferred, and any parts that are missing or marked [unclear].
+3. Preserve mathematical equations in LaTeX, tables in Markdown, and describe visual diagrams/graphs clearly.
+4. Cite only the exact [Source: ...] labels above; never fabricate page, slide, or section numbers.`;
 
-      const response = await ai.models.generateContent({
-        model: 'gemini-3.8-flash',
-        contents: prompt,
-        config: {
-          systemInstruction:
-            'You are NEXORA Document Intelligence RAG engine. Provide grounded, citation-rich answers referencing source pages.'
-        }
-      });
-
-      if (response && response.text) {
-        return res.json({
-          answer: response.text,
-          sources: topChunks.map((c) => ({
-            docTitle: c.docTitle,
-            pageNumber: c.pageNumber,
-            section: c.sectionTitle,
-            citation: `[Source: ${c.docTitle} | ${c.citationLabel}]`
-          })),
-          provider: 'gemini-3.8-flash'
-        });
-      }
-    } catch (err: any) {
-      console.warn('RAG Gemini error, using grounded fallback:', err?.message);
-    }
+  try {
+    const result = await generateUnifiedText(prompt, {
+      systemPrompt: 'You are NEXORA Document Intelligence RAG engine. Provide thorough, accurate, well-structured, citation-grounded academic explanations.',
+      maxTokens: 8192,
+      reasoningEffort: 'low'
+    });
+    return res.json({
+      answer: result.text,
+      sources: topPassages.map((p) => ({
+        docTitle: p.docTitle,
+        pageNumber: p.pageNumber,
+        section: p.title || `Page ${p.pageNumber}`,
+        citation: p.citation
+      })),
+      provider: `${result.provider}:${result.model}`,
+      usage: result.usage
+    });
+  } catch (err: any) {
+    console.error('Unified RAG analysis failed:', err?.message);
+    return res.status(503).json({ error: err?.message || 'Document analysis failed' });
   }
-
-  return res.status(503).json({ error: 'No AI provider is configured. Configure OpenRouter or Gemini on the server.' });
 });
 
 // ----------------------------------------------------
@@ -1399,6 +1254,25 @@ function eligibleModelFailoverStatus(status: number): boolean {
   return [401, 402, 403, 404, 408, 429].includes(status) || status >= 500;
 }
 
+async function generateOpenAiChat(messages: any[], maxTokens = 4096): Promise<string> {
+  if (!OPENAI_API_KEY) throw new Error('OpenAI is not configured');
+  const response = await fetch('https://api.openai.com/v1/chat/completions', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${OPENAI_API_KEY}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model: OPENAI_MODEL, messages, max_completion_tokens: maxTokens, stream: false }),
+    signal: AbortSignal.timeout(OR_REQUEST_TIMEOUT_MS)
+  });
+  if (!response.ok) {
+    noteProviderRateLimit('openai', response);
+    const payload: any = await response.json().catch(() => ({}));
+    throw new Error(payload?.error?.message || `OpenAI request failed (${response.status})`);
+  }
+  const payload: any = await response.json().catch(() => ({}));
+  const text = payload?.choices?.[0]?.message?.content;
+  if (typeof text !== 'string' || !text.trim()) throw new Error('OpenAI returned an empty response');
+  return text.trim();
+}
+
 async function generateGroqChat(messages: any[], maxTokens = 4096): Promise<string> {
   if (!GROQ_API_KEY) throw new Error('Groq is not configured');
   const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
@@ -1438,61 +1312,12 @@ function sendBufferedSse(res: Response, text: string, model: string) {
 }
 
 async function generateOpenRouterText(prompt: string, jsonObject = false): Promise<string> {
-  const failures: string[] = [];
-  if (OR_KEY && providerIsAvailable('openrouter')) {
-    const response = await fetch(`${OR_BASE}/chat/completions`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${OR_KEY}`,
-        'Content-Type': 'application/json',
-        'HTTP-Referer': process.env.APP_URL || 'http://localhost:3000',
-        'X-Title': 'NEXORA'
-      },
-      body: JSON.stringify({
-        models: OR_MODELS,
-        stream: false,
-        messages: [
-          { role: 'system', content: 'You are a careful university study assistant. Follow the requested output format exactly and ground answers in the supplied study material.' },
-          { role: 'user', content: prompt }
-        ],
-        max_tokens: 8192,
-        temperature: jsonObject ? 0.1 : 0.35,
-        ...(jsonObject ? { response_format: { type: 'json_object' } } : {})
-      }),
-      signal: AbortSignal.timeout(OR_REQUEST_TIMEOUT_MS)
-    });
-    const payload: any = await response.json().catch(() => ({}));
-    if (response.ok) {
-      const content = payload?.choices?.[0]?.message?.content;
-      if (typeof content === 'string' && content.trim()) return content.trim();
-      failures.push('OpenRouter returned an empty response');
-    } else {
-      noteProviderRateLimit('openrouter', response);
-      const detail = payload?.error?.message || `HTTP ${response.status}`;
-      failures.push(`OpenRouter: ${detail}`);
-      if (!eligibleModelFailoverStatus(response.status)) throw new Error(`OpenRouter request failed: ${detail}`);
-    }
-  } else if (OR_KEY) {
-    failures.push('OpenRouter is cooling down after a rate limit response');
-  }
-
-  if (ai && providerIsAvailable('gemini')) {
-    try {
-      return await generateGeminiChat([
-        { role: 'system', content: 'You are a careful university study assistant. Follow the requested output format exactly and ground answers in the supplied study material.' },
-        { role: 'user', content: prompt }
-      ], 8192);
-    } catch (error: any) {
-      failures.push(`Gemini: ${error?.message || 'request failed'}`);
-    }
-  }
-
-  if (GROQ_API_KEY && providerIsAvailable('groq')) {
-    try { return await generateGroqText(prompt); }
-    catch (error: any) { failures.push(`Groq: ${error?.message || 'request failed'}`); }
-  }
-
-  throw new Error(failures.length ? `All configured AI providers failed. ${failures.join(' · ')}` : 'No AI provider is available. Configure OpenRouter, Gemini, or Groq on the server.');
+  const result = await generateUnifiedText(prompt, {
+    jsonObject,
+    maxTokens: 8192,
+    reasoningEffort: 'low'
+  });
+  return result.text;
 }
 
 function parseOpenRouterJsonArray(text: string, fieldNames: string[] = []): any[] {
@@ -1546,483 +1371,142 @@ app.get('/api/or/status', (req: Request, res: Response) => {
   });
 });
 
-// Streaming chat completions — pipes OpenRouter SSE straight to the client.
+// Streaming chat completions — unified multi-provider SSE (OpenRouter / OpenAI / Gemini / Groq)
 app.post('/api/or/chat', async (req: Request, res: Response) => {
-  const { messages, maxTokens, temperature, userId } = req.body || {};
+  const { messages, maxTokens, temperature, userId, provider, reasoningEffort } = req.body || {};
   if (!Array.isArray(messages) || messages.length === 0) {
     return res.status(400).json({ error: 'messages array is required' });
   }
   const uid = orUserId(req, userId);
-  // 60 chat requests per user per hour
   if (!orRateLimit(orUsageChat, uid, 60, 60 * 60 * 1000)) {
     return res.status(429).json({ error: 'Rate limit reached — please wait before sending more messages.' });
   }
 
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(new Error('AI request timed out')), OR_REQUEST_TIMEOUT_MS);
-  res.once('close', () => {
-    if (!res.writableEnded) controller.abort(new Error('Student disconnected'));
-  });
-  const sendChat = async () => {
-    return fetch(`${OR_BASE}/chat/completions`, {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${OR_KEY}`,
-        'Content-Type': 'application/json',
-        'HTTP-Referer': process.env.APP_URL || 'http://localhost:3000',
-        'X-Title': 'NEXORA'
-      },
-      body: JSON.stringify({
-        models: OR_MODELS,
-        stream: true,
-        messages,
-        max_tokens: maxTokens || 4096,
-        temperature: typeof temperature === 'number' ? temperature : 0.7
-      }),
-      signal: controller.signal
-    });
-  };
+  const preferredProvider =
+    provider === 'openai' || provider === 'gemini' || provider === 'openrouter' || provider === 'groq'
+      ? provider
+      : undefined;
 
-  try {
-    let upstream: globalThis.Response | null = null;
-    if (OR_KEY && providerIsAvailable('openrouter')) upstream = await sendChat();
-    // OpenRouter selects the first eligible model in this configured list and
-    // can move to the next one when the preferred model/provider is unavailable.
-    if (upstream && !upstream.ok) {
-      const errText = await upstream.text().catch(() => '');
-      let detail = errText.slice(0, 500);
-      try { detail = JSON.parse(errText)?.error?.message || detail; } catch { /* keep bounded provider detail */ }
-      noteProviderRateLimit('openrouter', upstream);
-      if (!eligibleModelFailoverStatus(upstream.status)) {
-        return res.status(upstream.status).json({ error: `OpenRouter request failed (${upstream.status})`, detail });
-      }
-      console.warn(`OpenRouter rejected chat with ${upstream.status}; trying configured secondary providers.`);
-    }
-
-    if (!upstream || !upstream.ok) {
-      const fallbackErrors: string[] = [];
-      if (ai && providerIsAvailable('gemini')) {
-        try {
-          const fallbackText = await generateGeminiChat(messages, maxTokens);
-          if (res.destroyed) return;
-          return sendBufferedSse(res, fallbackText, process.env.GEMINI_MODEL || 'gemini-3.8-flash');
-        } catch (fallbackError: any) {
-          fallbackErrors.push(`Gemini: ${fallbackError?.message || 'request failed'}`);
-          console.error('Gemini chat failover failed:', fallbackError?.message);
-        }
-      }
-
-      const containsImage = messages.some((message: any) => Array.isArray(message?.content) && message.content.some((part: any) => part?.type === 'image_url'));
-      if (GROQ_API_KEY && providerIsAvailable('groq') && !containsImage) {
-        try {
-          const fallbackText = await generateGroqChat(messages, maxTokens || 4096);
-          if (res.destroyed) return;
-          return sendBufferedSse(res, fallbackText, GROQ_MODEL);
-        } catch (fallbackError: any) {
-          fallbackErrors.push(`Groq: ${fallbackError?.message || 'request failed'}`);
-          console.error('Groq chat failover failed:', fallbackError?.message);
-        }
-      }
-
-      return res.status(503).json({
-        error: containsImage && GROQ_API_KEY && !ai
-          ? 'The primary AI is unavailable. Image questions need a configured vision-capable fallback; text-only Groq fallback was skipped.'
-          : 'NEXORA AI is temporarily unavailable. Please try again shortly.',
-        providers: fallbackErrors
-      });
-    }
-
-    const reader = upstream.body?.getReader();
-    if (!reader) return res.status(502).json({ error: 'OpenRouter opened the request but returned no response stream.' });
-    const decoder = new TextDecoder();
-    let pending = '';
-    let visibleText = false;
-    let streamProblem = '';
-    let activeModel = OR_MODEL;
-    const writeVisibleChunk = (payload: any) => {
-      if (payload?.error) { streamProblem = payload.error?.message || String(payload.error); return; }
-      activeModel = payload?.model || activeModel;
-      const text = visibleAssistantText(payload);
-      if (!text) return;
-      if (!visibleText) {
-        res.setHeader('Content-Type', 'text/event-stream');
-        res.setHeader('Cache-Control', 'no-cache, no-transform');
-        res.setHeader('Connection', 'keep-alive');
-        res.setHeader('X-Accel-Buffering', 'no');
-        res.flushHeaders?.();
-        visibleText = true;
-      }
-      res.write(`data: ${JSON.stringify({ model: activeModel, choices: [{ index: 0, delta: { content: text }, finish_reason: null }] })}\n\n`);
-    };
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        pending += decoder.decode(value, { stream: true });
-        const lines = pending.split(/\r?\n/);
-        pending = lines.pop() || '';
-        for (const line of lines) {
-          const trimmed = line.trim();
-          if (!trimmed.startsWith('data:')) continue;
-          const raw = trimmed.slice(5).trim();
-          if (!raw || raw === '[DONE]') continue;
-          try { writeVisibleChunk(JSON.parse(raw)); } catch (error: any) {
-            if (error instanceof SyntaxError) continue;
-            throw error;
-          }
-        }
-      }
-      pending += decoder.decode();
-      if (pending.trim().startsWith('data:')) {
-        const raw = pending.trim().slice(5).trim();
-        if (raw && raw !== '[DONE]') {
-          try { writeVisibleChunk(JSON.parse(raw)); } catch { /* A trailing incomplete SSE event is ignored. */ }
-        }
-      }
-    } catch (error: any) {
-      streamProblem = error?.message || 'OpenRouter stream ended unexpectedly';
-      console.warn('OpenRouter stream did not complete:', streamProblem);
-    } finally {
-      reader.releaseLock();
-    }
-    if (visibleText) {
-      res.write('data: [DONE]\n\n');
-      res.end();
-      return;
-    }
-
-    const fallbackErrors = [streamProblem || 'OpenRouter returned no visible answer text.'];
-    console.warn('OpenRouter returned an empty visible stream; trying the configured fallback providers.');
-    if (ai && providerIsAvailable('gemini')) {
-      try {
-        const fallbackText = await generateGeminiChat(messages, maxTokens);
-        if (res.destroyed) return;
-        return sendBufferedSse(res, fallbackText, process.env.GEMINI_MODEL || 'gemini-3.8-flash');
-      } catch (fallbackError: any) {
-        fallbackErrors.push(`Gemini: ${fallbackError?.message || 'request failed'}`);
-        console.error('Gemini empty-stream failover failed:', fallbackError?.message);
-      }
-    }
-    const containsImage = messages.some((message: any) => Array.isArray(message?.content) && message.content.some((part: any) => part?.type === 'image_url'));
-    if (GROQ_API_KEY && providerIsAvailable('groq') && !containsImage) {
-      try {
-        const fallbackText = await generateGroqChat(messages, maxTokens || 4096);
-        if (res.destroyed) return;
-        return sendBufferedSse(res, fallbackText, GROQ_MODEL);
-      } catch (fallbackError: any) {
-        fallbackErrors.push(`Groq: ${fallbackError?.message || 'request failed'}`);
-        console.error('Groq empty-stream failover failed:', fallbackError?.message);
-      }
-    }
-    return res.status(503).json({
-      error: containsImage && !ai
-        ? 'OpenRouter returned no answer, and no configured vision-capable fallback is available for this image question.'
-        : 'The configured AI providers returned no visible answer. Your question and document context were preserved; please retry shortly.',
-      providers: fallbackErrors
-    });
-  } catch (err: any) {
-    console.error('OpenRouter chat error:', err?.message);
-    if (controller.signal.aborted && res.destroyed) return;
-    if (!res.headersSent) {
-      const timedOut = controller.signal.aborted;
-      res.status(timedOut ? 504 : 502).json({ error: timedOut ? 'AI request timed out. Please retry.' : (err?.message || 'OpenRouter stream failed') });
-    } else {
-      res.end();
-    }
-  } finally {
-    clearTimeout(timeout);
-  }
+  await streamUnifiedChatToExpress(
+    {
+      messages,
+      maxTokens: Math.max(4096, Number(maxTokens) || 8192),
+      temperature: typeof temperature === 'number' ? temperature : 0.6,
+      preferredProvider,
+      reasoningEffort: reasoningEffort === 'high' || reasoningEffort === 'medium' ? reasoningEffort : 'low'
+    },
+    res
+  );
 });
 
-// Document AI: extract text / summarize / Q&A / MCQ generation.
-// Accepts base64 file + type: pdf | docx | pptx.
+// Unified Document AI: extract (with multiformat layout + visual OCR) / summary / Q&A / MCQ
 app.post('/api/or/document', async (req: Request, res: Response) => {
-  if (!OR_KEY) {
-    return res.status(503).json({ error: 'OpenRouter is not configured on this server' });
-  }
   const { fileName, fileBase64, fileType, action = 'extract', question, count, difficulty, userId } = req.body || {};
   if (!fileBase64 || !fileName) {
     return res.status(400).json({ error: 'fileName and fileBase64 are required' });
   }
   const uid = orUserId(req, userId);
-  // 30 document operations per user per hour
   if (!orRateLimit(orUsageDocs, uid, 30, 60 * 60 * 1000)) {
     return res.status(429).json({ error: 'Document AI rate limit reached — please try again later.' });
   }
 
-  const ext = (String(fileName).split('.').pop() || '').toLowerCase();
-  const kind = ['pdf', 'docx', 'pptx', 'ppt'].includes(ext) ? ext : (fileType || ext);
   const cleanB64 = String(fileBase64).replace(/^data:[^;]+;base64,/, '');
   const buffer = Buffer.from(cleanB64, 'base64');
 
   try {
-    let extractedText = '';
-    let usedNativeFile = false;
-    const extractionWarnings: string[] = [];
-    const structuredPages: Array<ExtractedDocumentPage & { images?: Array<{ name: string; mimeType: string; base64: string }> }> = [];
-    const asMarkedText = (items: Array<{ pageNumber: number; title?: string; text: string }>, kind: 'Page'|'Slide'|'Sheet'|'Rows'|'Section') =>
-      items.map((page) => `[${kind} ${page.pageNumber}${page.title ? `: ${page.title.replace(/[\r\n\]]/g, ' ')}` : ''}]\n${page.text}`).join('\n\n');
+    const parsed = await parseAcademicDocument({
+      fileName: String(fileName),
+      fileType: typeof fileType === 'string' ? fileType : undefined,
+      buffer,
+      studentId: uid
+    });
 
-    if (['txt', 'md', 'markdown'].includes(kind)) {
-      extractedText = buffer.toString('utf8').replace(/^\uFEFF/, '');
-    } else if (kind === 'csv') {
-      const rows = buffer.toString('utf8').replace(/^\uFEFF/, '').split(/\r?\n/);
-      const chunkSize = 80;
-      for (let offset = 0; offset < rows.length; offset += chunkSize) {
-        const first = offset + 1, last = Math.min(rows.length, offset + chunkSize);
-        structuredPages.push({ pageNumber: first, citationLabel: `Rows ${first}–${last}`, title: `CSV rows ${first}–${last}`, text: rows.slice(offset, offset + chunkSize).join('\n') });
+    if (action === 'extract') {
+      if (!parsed.extractedText.trim()) {
+        return res.status(422).json({
+          error: `No readable text or visual content could be extracted from ${fileName}.`,
+          extractionWarnings: parsed.parsedStructure.report.warnings
+        });
       }
-      extractedText = structuredPages.map((page) => `[Rows ${page.pageNumber}: ${page.title}]\n${page.text}`).join('\n\n');
-    } else if (['png', 'jpg', 'jpeg', 'webp'].includes(kind)) {
-      const mime = kind === 'png' ? 'image/png' : kind === 'webp' ? 'image/webp' : 'image/jpeg';
-      const vision = await fetch(`${OR_BASE}/chat/completions`, {
-        method: 'POST', headers: { 'Authorization': `Bearer ${OR_KEY}`, 'Content-Type': 'application/json', 'HTTP-Referer': process.env.APP_URL || 'http://localhost:3000', 'X-Title': 'NEXORA' },
-        body: JSON.stringify({ models: OR_MODELS, messages: [
-          { role: 'system', content: 'Transcribe visible text faithfully. Describe educational diagrams, charts and formulas only from visible evidence. Mark uncertainty. Do not invent missing content.' },
-          { role: 'user', content: [{ type: 'image_url', image_url: { url: `data:${mime};base64,${cleanB64}` } }, { type: 'text', text: `Extract text and describe visible visual content from ${fileName}.` }] }
-        ], max_tokens: 8192, temperature: 0.1 })
+      return res.json({
+        success: true,
+        action,
+        extractedText: parsed.extractedText,
+        pages: parsed.pages,
+        parsedStructure: parsed.parsedStructure,
+        charCount: parsed.extractedText.length,
+        provider: 'document-intelligence-v2',
+        extractionWarnings: parsed.parsedStructure.report.warnings
       });
-      if (!vision.ok) return res.status(vision.status).json({ error: `Image OCR failed (${vision.status})`, detail: (await vision.text().catch(() => '')).slice(0, 400) });
-      const visionData: any = await vision.json();
-      extractedText = typeof visionData?.choices?.[0]?.message?.content === 'string' ? visionData.choices[0].message.content : '';
-      if (!extractedText.trim()) return res.status(422).json({ error: 'No readable text or visual description was returned for this image.' });
-      extractionWarnings.push('Image text and visual descriptions were generated by AI; verify uncertain handwriting and diagrams against the original.');
-    } else if (kind === 'docx') {
-      const sections = await extractDocxSections(buffer);
-      structuredPages.push(...sections);
-      extractedText = asMarkedText(sections, 'Section');
-      if (sections.some((section) => section.hasImages)) extractionWarnings.push('Word headings, paragraphs, lists and tables were extracted; embedded images were detected but not visually analyzed by this text pipeline.');
-    } else if (kind === 'pptx') {
-      const slides = await extractPptxSlides(buffer);
-      structuredPages.push(...slides);
-      extractedText = asMarkedText(slides, 'Slide');
-      const embedded = slides.flatMap((slide) => slide.images.map((image) => ({ slideNumber: slide.pageNumber, ...image })));
-      const visionImages = embedded.filter((image) => image.mimeType.startsWith('image/') && image.mimeType !== 'image/svg+xml').slice(0, 8);
-      if (embedded.length > visionImages.length) extractionWarnings.push(`Vision processing used ${visionImages.length} of ${embedded.length} embedded images because of size/provider limits.`);
-      if (visionImages.length) {
-        try {
-          const parts: any[] = [{ type: 'text', text: `Describe only visible educational content and transcribe readable text. Mark uncertainty. Return blocks exactly as [Slide N] on a line followed by the description. Images: ${visionImages.map((image) => `[Slide ${image.slideNumber} | ${image.name}]`).join('; ')}` }];
-          for (const image of visionImages) parts.push({ type: 'image_url', image_url: { url: `data:${image.mimeType};base64,${image.base64}` } });
-          const vision = await fetch(`${OR_BASE}/chat/completions`, {
-            method: 'POST', headers: { 'Authorization': `Bearer ${OR_KEY}`, 'Content-Type': 'application/json', 'HTTP-Referer': process.env.APP_URL || 'http://localhost:3000', 'X-Title': 'NEXORA' },
-            body: JSON.stringify({ models: OR_MODELS, messages: [
-              { role: 'system', content: 'You are a careful presentation vision extractor. Ground every statement in pixels; do not guess slide titles or unseen content.' },
-              { role: 'user', content: parts }
-            ], max_tokens: 5000, temperature: 0.1 })
-          });
-          if (!vision.ok) throw new Error(`Vision provider returned ${vision.status}`);
-          const data: any = await vision.json();
-          const visualText = typeof data?.choices?.[0]?.message?.content === 'string' ? data.choices[0].message.content : '';
-          const blocks: RegExpMatchArray[] = Array.from(visualText.matchAll(/\[Slide\s+(\d+)\]\s*([\s\S]*?)(?=\n\[Slide\s+\d+\]|$)/gi));
-          for (const block of blocks) {
-            const page = structuredPages.find((item) => item.pageNumber === Number(block[1]));
-            if (page && block[2].trim()) page.text += `\n\nAI visual description (verify against slide):\n${block[2].trim()}`;
-          }
-          if (blocks.length) {
-            extractedText = asMarkedText(structuredPages, 'Slide');
-            extractionWarnings.push('Embedded visuals were described by AI; verify fine details against the original slides.');
-          } else extractionWarnings.push('Embedded images were detected but the vision provider returned no slide-labeled descriptions.');
-        } catch (error: any) {
-          extractionWarnings.push(`Embedded images were detected but could not be analyzed by the configured vision provider (${error?.message || 'request failed'}).`);
-        }
-      }
-    } else if (kind === 'xlsx') {
-      const sheets = await extractXlsxSheets(buffer);
-      structuredPages.push(...sheets);
-      extractedText = asMarkedText(sheets, 'Sheet');
-    } else if (kind === 'pdf') {
-      const pages = await extractPdfPages(buffer);
-      structuredPages.push(...pages);
-      if (pages.some((page) => !page.text.includes('No selectable text found'))) extractedText = asMarkedText(pages, 'Page');
-      else extractionWarnings.push('No selectable text was found. Asking the configured document-capable model to extract scanned pages.');
-
-      // Mathematical PDFs often have selectable text whose reading order has
-      // lost fraction bars, superscripts, primes, or equation signs. Validate
-      // those pages against a rendered image before saving their text context.
-      const mathSignal = /\b(?:problem|solve|differential|equation|integral|matrix|vector|statistics|laplace|fourier|derivative|ode|ivp)\b|[∫∑√∂∆∇∞≤≥≠±]|[\uE000-\uF8FF]/i;
-      // Escalate mathematical pages and pages with no usable text. The latter
-      // catches scanned pages even when other pages in the same PDF extract well.
-      const visualCheckPages = pages.filter((page) => {
-        const text = String(page.text || '').trim();
-        return !text || /�/.test(text) || mathSignal.test(`${page.title || ''}\n${text}`);
-      });
-      const mathPageCount = visualCheckPages.filter((page) => mathSignal.test(`${page.title || ''}\n${page.text}`)).length;
-      if (visualCheckPages.length && OR_VISION_MODELS.length) {
-        try {
-          const parserModule: any = await import('pdf-parse');
-          const parser = new parserModule.PDFParse({ data: buffer });
-          let screenshots: any[] = [];
-          try {
-            const selected = visualCheckPages.slice(0, 12).map((page) => page.pageNumber);
-            const rendered = await parser.getScreenshot({ partial: selected, desiredWidth: 1400, imageDataUrl: false });
-            screenshots = rendered.pages || [];
-          } finally { await parser.destroy?.(); }
-
-          for (let offset = 0; offset < screenshots.length; offset += 3) {
-            const batch = screenshots.slice(offset, offset + 3);
-            const content: any[] = [{ type: 'text', text:
-              `Transcribe all readable educational content from these original PDF page images. For each image, return a block beginning exactly [Page N] using the supplied page number, then the section headings, paragraphs, tables and numbered problem statements in reading order. Preserve every mathematical sign, coefficient, exponent, subscript, prime, derivative, integral, fraction, radical, Greek letter, matrix and variable. Typeset equations in LaTeX where possible. Do not solve or normalize the problem. Do not guess: write [unclear: ...] for any ambiguous symbol and state the visible alternatives. Use the image as the authority; extracted text is included only to help spot reading-order errors.\n\n` +
-              batch.map((image) => `[Page ${image.pageNumber}] Existing PDF text for comparison:\n${pages.find((page) => page.pageNumber === image.pageNumber)?.text || ''}`).join('\n\n') }];
-            for (const image of batch) {
-              content.push({ type: 'image_url', image_url: { url: `data:image/png;base64,${Buffer.from(image.data).toString('base64')}` } });
-            }
-            const vision = await fetch(`${OR_BASE}/chat/completions`, {
-              method: 'POST',
-              headers: { Authorization: `Bearer ${OR_KEY}`, 'Content-Type': 'application/json', 'HTTP-Referer': process.env.APP_URL || 'http://localhost:3000', 'X-Title': 'NEXORA' },
-              body: JSON.stringify({ models: OR_VISION_MODELS, messages: [
-                { role: 'system', content: 'You are a mathematical document transcription and verification system. Copy only what is visibly present. Never infer a missing sign or coefficient. Preserve uncertainty explicitly.' },
-                { role: 'user', content }
-              ], max_tokens: 7000, temperature: 0.1 }),
-              signal: AbortSignal.timeout(OR_REQUEST_TIMEOUT_MS)
-            });
-            if (!vision.ok) {
-              noteProviderRateLimit('openrouter', vision);
-              throw new Error(`Vision transcription provider returned HTTP ${vision.status}`);
-            }
-            const payload: any = await vision.json().catch(() => ({}));
-            const transcript = payload?.choices?.[0]?.message?.content;
-            if (typeof transcript !== 'string' || !transcript.trim()) throw new Error('Vision transcription returned no text.');
-            const blocks = Array.from(transcript.matchAll(/\[Page\s+(\d+)\]\s*([\s\S]*?)(?=\n\[Page\s+\d+\]|$)/gi));
-            for (const block of blocks) {
-              const page = structuredPages.find((item) => item.pageNumber === Number(block[1]));
-              if (page && block[2].trim()) page.text += `\n\nImage-verified transcription (use this where it differs from extracted text; uncertainty is marked):\n${block[2].trim()}`;
-            }
-            if (!blocks.length) throw new Error('Vision transcription did not return page-numbered blocks.');
-          }
-          extractedText = asMarkedText(structuredPages, 'Page');
-          extractionWarnings.push(`Page images were checked with a vision-capable provider (${Math.min(visualCheckPages.length, 12)} pages, including ${mathPageCount} pages flagged as mathematical). Review any [unclear] markers against the original.`);
-          if (visualCheckPages.length > 12) extractionWarnings.push('Only the first 12 pages requiring visual review were checked. Remaining pages retain selectable-text extraction.');
-        } catch (error: any) {
-          // Keep any successful earlier batch if a later visual request fails.
-          const hasVisualTranscription = structuredPages.some((page) => page.text.includes('Image-verified transcription'));
-          if (hasVisualTranscription) extractedText = asMarkedText(structuredPages, 'Page');
-          extractionWarnings.push(`PDF page images could not be verified (${error?.message || 'vision request failed'}); native extracted text is retained and may omit scanned content or contain equation-layout errors.`);
-        }
-      } else if (visualCheckPages.length) {
-        extractionWarnings.push('Some PDF pages need visual review, but no configured vision-capable model is available. Scanned pages may remain unreadable and mathematical layout may be inaccurate.');
-      }
-    } else {
-      return res.status(415).json({ error: `Unsupported document type: ${kind}. Supported: PDF, PPTX, DOCX, TXT, Markdown, CSV, XLSX and common images.` });
     }
 
-    // Build the prompt for the model
-    const docLabel = fileName;
-    const truncated = extractedText;
-    const sourceSections = extractedText.match(/[\s\S]{1,18000}/g) || [];
+    const candidates = parsed.pages.map((p, idx) => ({
+      docId: parsed.id,
+      docTitle: parsed.name,
+      sourceType: parsed.type,
+      pageNumber: p.pageNumber,
+      chunkIndex: idx,
+      sectionTitle: p.title,
+      citationLabel: p.citationLabel || `Page ${p.pageNumber}`,
+      content: p.text,
+      metadata: { has_visuals: p.hasImages }
+    }));
 
     let systemPrompt = '';
     let userPrompt = '';
-
     if (action === 'summary') {
-      systemPrompt = 'You are NEXORA, an academic assistant for DIU students. Summarize documents clearly with headings, key points, formulas and definitions.';
-      userPrompt = extractedText
-        ? `Summarize this document "${docLabel}":\n\n${truncated}`
-        : `Summarize the attached document "${docLabel}".`;
+      const passages = retrieveHybridPassages(candidates, 'overview summary complete document', { maxPassages: 24 });
+      systemPrompt = 'You are NEXORA, an academic assistant. Provide a thorough, systematic summary covering all sections, definitions, formulas, tables, and visual diagrams with exact source citations.';
+      userPrompt = `Summarize "${parsed.name}" (${parsed.pageCount} pages/slides):\n\n${passages.map((p) => `${p.citation}\n${p.text}`).join('\n\n---\n\n')}`;
     } else if (action === 'qa') {
-      systemPrompt = 'You are @NEXORA AI, an academic tutor. Answer using only the supplied document. Explain reasoning clearly, cite page/slide/section labels that are present in the text, and quote short supporting phrases when helpful. If the source does not contain enough evidence, say that explicitly; do not guess or invent citations.';
-      const queryTokens = extractKeywords(question || 'key concepts summary');
-      const rankedSections = sourceSections.map((content, index) => {
-        const tokens = extractKeywords(content);
-        const overlap = queryTokens.reduce((sum, token) => sum + (tokens.includes(token) ? 1 : 0), 0);
-        return { content, index, score: overlap };
-      }).sort((a, b) => b.score - a.score || a.index - b.index).slice(0, 5).sort((a, b) => a.index - b.index);
-      const retrieved = rankedSections.map(({ content, index }) => `[Source: ${docLabel} | extracted section ${index + 1}]\n${content}`).join('\n\n');
-      userPrompt = extractedText
-        ? `Question: ${question || 'Summarize the key points.'}\n\nRelevant source sections retrieved from the complete extracted document "${docLabel}":\n${retrieved}`
-        : `Answer this question about the attached document "${docLabel}": ${question || 'Summarize the key points.'}`;
+      const passages = retrieveHybridPassages(candidates, String(question || 'key concepts'), { maxPassages: 16 });
+      systemPrompt = 'You are @NEXORA AI, an academic tutor. Answer thoroughly from the supplied document passages, cite exact [Source: ...] labels, and clearly note if any part is missing.';
+      userPrompt = `Question: ${question || 'Summarize the key points.'}\n\nRetrieved passages:\n${passages.map((p) => `${p.citation}\n${p.text}`).join('\n\n---\n\n')}`;
     } else if (action === 'mcq') {
-      systemPrompt = 'You are NEXORA, an exam generator for DIU students. Generate high-quality MCQs. Output ONLY a JSON array, no markdown fences.';
-      const mcqSections = sourceSections.length <= 5 ? sourceSections : Array.from({ length: 5 }, (_, i) => sourceSections[Math.floor(i * (sourceSections.length - 1) / 4)]);
-      userPrompt = `Generate ${count || 5} ${difficulty || 'medium'} difficulty MCQs based only on the supplied representative sections sampled across the entire extracted document. Cover distinct concepts and do not invent facts.\n\nDocument "${docLabel}":\n${mcqSections.map((section, i) => `[Extracted section ${i + 1}]\n${section}`).join('\n\n')}\n\nReturn JSON array: [{"question":"...","options":["A","B","C","D"],"correctOptionIndex":0,"explanation":"...","topic":"...","source":"section label"}]`;
+      const passages = retrieveHybridPassages(candidates, 'all concepts definitions formulas examples', { maxPassages: 16 });
+      systemPrompt = 'You are NEXORA, an exam generator. Output ONLY a JSON array, no markdown fences.';
+      userPrompt = `Generate ${count || 5} ${difficulty || 'medium'} difficulty MCQs based only on the supplied sections from "${parsed.name}".\n\n${passages.map((p) => `${p.citation}\n${p.text}`).join('\n\n')}\n\nReturn JSON array: [{"question":"...","options":["A","B","C","D"],"correctOptionIndex":0,"explanation":"...","topic":"...","source":"section label"}]`;
     } else {
-      // 'extract' — return extracted text (or ask model to structure it if empty)
-      if (extractedText.trim()) {
-        return res.json({
-          success: true,
-          action,
-          extractedText: truncated,
-          charCount: extractedText.length,
-          provider: 'local-extraction',
-          extractionWarnings
-        });
-      }
-      systemPrompt = 'You are @NEXORA AI document OCR. Extract all readable text faithfully, preserving headings, equations, code, lists and tables. Do not summarize or invent text. Mark unreadable parts as [unclear].';
-      userPrompt = `Extract all readable text, headings, formulas and tables from the attached document "${docLabel}". Preserve source locations: use [Slide N: title] markers for presentations and [Page N] markers for PDFs. Do not invent locations or claim unreadable content was extracted.`;
+      return res.status(400).json({ error: `Unsupported action: ${action}` });
     }
 
-    // If local extraction produced text, we can still route summary/qa/mcq through the model.
-    // For PDF/PPTX where local extraction failed, send the file natively.
-    const messages: any[] = [
-      { role: 'system', content: systemPrompt },
-      { role: 'user', content: [] as any[] }
-    ];
-
-    if (!extractedText.trim() && (kind === 'pdf' || kind === 'pptx' || kind === 'ppt' || kind === 'docx')) {
-      const mime = kind === 'pdf' ? 'application/pdf' : kind === 'docx' ? 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' : 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
-      messages[1].content.push({
-        type: 'file',
-        file: { filename: fileName, file_data: `data:${mime};base64,${cleanB64}` }
-      });
-      usedNativeFile = true;
-    }
-    messages[1].content.push({ type: 'text', text: userPrompt });
-    if (messages[1].content.length === 1) messages[1].content = userPrompt;
-
-    const wantsJson = action === 'mcq';
-    const upstream = await fetch(`${OR_BASE}/chat/completions`, {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${OR_KEY}`,
-        'Content-Type': 'application/json',
-        'HTTP-Referer': process.env.APP_URL || 'http://localhost:3000',
-        'X-Title': 'NEXORA'
-      },
-      body: JSON.stringify({
-        models: OR_MODELS,
-        messages,
-        max_tokens: 8192,
-        temperature: action === 'mcq' ? 0.5 : 0.4,
-        ...(wantsJson ? { response_format: { type: 'json_object' } } : {})
-      })
+    const result = await generateUnifiedChat({
+      messages: [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userPrompt }
+      ],
+      maxTokens: 8192,
+      temperature: action === 'mcq' ? 0.35 : 0.4,
+      reasoningEffort: 'low'
     });
 
-    if (!upstream.ok) {
-      const detail = (await upstream.text().catch(() => '')).slice(0, 500);
-      // If native file input isn't supported, retry with extractedText-only prompt
-      if (usedNativeFile && extractedText === '') {
-        // already tried; report honestly
-      }
-      return res.status(upstream.status).json({ error: `OpenRouter document request failed (${upstream.status})`, detail });
-    }
-
-    const data = await upstream.json();
-    let text: string = data?.choices?.[0]?.message?.content || '';
-
-    // If the model wrapped JSON in prose, try to salvage the array/object
     let parsedQuestions: any[] | null = null;
     if (action === 'mcq') {
       try {
-        const match = text.match(/\[[\s\S]*\]/);
-        parsedQuestions = JSON.parse(match ? match[0] : text);
+        const match = result.text.match(/\[[\s\S]*\]/);
+        parsedQuestions = JSON.parse(match ? match[0] : result.text);
       } catch {
         parsedQuestions = null;
       }
     }
 
-    res.json({
+    return res.json({
       success: true,
       action,
-      text,
+      text: result.text,
       questions: parsedQuestions,
-      extractedText: extractedText ? truncated : undefined,
-      usedNativeFile,
-      provider: data?.model || OR_MODEL,
-      usage: data?.usage || null,
-      extractionWarnings
+      extractedText: parsed.extractedText,
+      pages: parsed.pages,
+      parsedStructure: parsed.parsedStructure,
+      usedNativeFile: false,
+      provider: `${result.provider}:${result.model}`,
+      usage: result.usage,
+      extractionWarnings: parsed.parsedStructure.report.warnings
     });
   } catch (err: any) {
-    console.error('OpenRouter document error:', err?.message);
-    res.status(500).json({ error: err?.message || 'Document AI processing failed' });
+    console.error('Document AI error:', err?.message);
+    const status = /Unsupported/i.test(String(err?.message)) ? 415 : 500;
+    return res.status(status).json({ error: err?.message || 'Document AI processing failed' });
   }
 });
 
@@ -2600,11 +2084,12 @@ app.delete('/api/study-materials/:id', async (req: Request, res: Response) => {
 // VITE / STATIC MIDDLEWARE
 // ----------------------------------------------------
 app.post('/api/ai/coding-assist', async (req: Request, res: Response) => {
-  const { action, language, source, question = '', academicContext } = req.body || {};
+  const { action, language, source, question = '', execution = null } = req.body || {};
   const allowedActions = new Set(['explain', 'debug', 'optimize', 'teach', 'tests', 'complexity', 'hints']);
   if (!allowedActions.has(action) || !['c', 'cpp', 'python'].includes(language)
     || typeof source !== 'string' || !source.trim() || source.length > 40_000
-    || typeof question !== 'string' || question.length > 4_000) {
+    || typeof question !== 'string' || question.length > 4_000
+    || (execution !== null && (typeof execution !== 'object' || JSON.stringify(execution).length > 8_000))) {
     return res.status(400).json({ error: 'Choose a supported Coding Lab action and provide code under 40 KB.' });
   }
   const instructions: Record<string, string> = {
@@ -2617,7 +2102,7 @@ app.post('/api/ai/coding-assist', async (req: Request, res: Response) => {
     hints: 'Give progressive learning hints only. Do not reveal a complete solution unless explicitly asked.'
   };
   try {
-    const prompt = `You are NEXORA's coding mentor. The code has not necessarily been executed. Never say it compiled or passed unless the supplied execution record proves that. Be accurate about browser WASI limitations.\n\nACTION: ${instructions[action]}\nLANGUAGE: ${language}\nSTUDENT REQUEST / COMPILER DIAGNOSTICS: ${question || '(none supplied)'}\n\nSOURCE CODE:\n<source-code language=\"${language}\">\n${source}\n</source-code>`;
+    const prompt = `You are NEXORA's coding mentor. The code has not necessarily been executed. Never say it compiled or passed unless the supplied execution record proves that. Be accurate about browser WASI limitations. Use clear Markdown, brief headings when useful, and fenced code blocks for code. Do not echo the source unless a correction requires a snippet.\n\nACTION: ${instructions[action]}\nLANGUAGE: ${language}\nSTUDENT REQUEST / COMPILER DIAGNOSTICS: ${question || '(none supplied)'}\n\nLATEST EXECUTION RECORD: ${execution ? JSON.stringify(execution) : '(none supplied)'}\n\nSOURCE CODE:\n<source-code language=\"${language}\">\n${source}\n</source-code>`;
     const answer = await generateOpenRouterText(prompt);
     return res.json({ answer });
   } catch (error: any) {

@@ -23,8 +23,15 @@ export function tutorSessionKey(ownerId: string): string {
 }
 
 export function newTutorSessionId(): string {
-  return typeof crypto !== 'undefined' && 'randomUUID' in crypto
-    ? crypto.randomUUID() : `chat_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+  if (typeof crypto !== 'undefined' && 'randomUUID' in crypto) {
+    return crypto.randomUUID();
+  }
+  // RFC4122 v4 UUID fallback so Supabase uuid columns never reject generated IDs.
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    const v = c === 'x' ? r : (r & 0x3) | 0x8;
+    return v.toString(16);
+  });
 }
 
 function normalizeSession(value: any): TutorSession | null {

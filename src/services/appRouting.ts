@@ -1,5 +1,5 @@
 const tabPaths: Record<string, string> = {
-  home: '/', workspace: '/workspace', study: '/study-ai', 'coding-lab': '/coding-lab',
+  home: '/', workspace: '/workspace', 'study-workspace': '/study-workspace', study: '/study-ai', 'coding-lab': '/coding-lab',
   calculator: '/calculator', games: '/games', qbank: '/qbank', routine: '/routine',
   messages: '/messages', classroom: '/classroom', meet: '/smartboard', profile: '/profile', about: '/about'
 };

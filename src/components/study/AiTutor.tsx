@@ -5,7 +5,7 @@ import { documentService } from '../../services/documents';
 import { documentFollowUps } from '../../services/documentContext';
 import { newTutorSessionId, readTutorSession, readTutorSessions, writeTutorSessions, upsertTutorSession, TutorChatMessage as ChatMessage } from '../../services/aiTutorSession';
 import { learningIntelligence } from '../../services/learningIntelligence';
-import { MathText } from './MathText';
+import { StudyNoteRenderer } from './StudyNoteRenderer';
 import { DocumentItem, QBankTaxonomy } from '../../types';
 import { qbankService } from '../../services/qbank';
 import { MaterialSavePanel } from './MaterialSavePanel';
@@ -28,15 +28,25 @@ import {
   FileQuestion,
   FileText,
   Layers,
-  Plus
+  Plus,
+  Square,
+  Brain,
+  ThumbsUp,
+  ThumbsDown
 } from 'lucide-react';
+import { classifyStudyTask } from '../../services/nali';
+import { NaliMemoryPanel } from './NaliMemoryPanel';
+import { NexoraLogo } from '../branding/NexoraLogo';
+
+const DEFAULT_STUDENT_AVATAR = '/src/assets/images/avatar_student_diu_1793898201980.jpg';
 
 function controllerAborted(error: unknown): boolean {
   return error instanceof DOMException && error.name === 'AbortError';
 }
 
-export const AiTutor: React.FC = () => {
+export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage?: number }> = ({ workspaceDocument, workspacePage }) => {
   const [ownerId, setOwnerId] = useState(() => storageService.getProfile()?.id || 'guest');
+  const [profileAvatarUrl, setProfileAvatarUrl] = useState(() => storageService.getProfile()?.avatarUrl || DEFAULT_STUDENT_AVATAR);
   const [initialTutorSessions] = useState(() => readTutorSessions(window.localStorage, ownerId));
   const [sessions, setSessions] = useState(initialTutorSessions);
   const [tutorSessionId, setTutorSessionId] = useState(initialTutorSessions[0]?.id || newTutorSessionId());
@@ -51,6 +61,8 @@ export const AiTutor: React.FC = () => {
   const [inputQuery, setInputQuery] = useState<string>('');
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [showNaliMemory, setShowNaliMemory] = useState(false);
+  const [answerFeedback, setAnswerFeedback] = useState<Record<string, boolean>>({});
 
   // Multimodal image attachment
   const [attachedImages, setAttachedImages] = useState<Array<{ base64: string; mimeType: string; name: string }>>([]);
@@ -69,6 +81,14 @@ export const AiTutor: React.FC = () => {
   const [messages, setMessages] = useState<ChatMessage[]>(initialTutorSessions[0]?.messages || []);
   const requestController = useRef<{ controller: AbortController; conversationId: string; ownerId: string } | null>(null);
   const activeRequestId = useRef<string | null>(null);
+  const sendingRef = useRef(false);
+
+  useEffect(() => {
+    if (!workspaceDocument || workspaceDocument.studentId !== ownerId) return;
+    setAttachedDocs((current) => current.some((doc) => doc.id === workspaceDocument.id)
+      ? current
+      : [...current.filter((doc) => doc.id !== workspaceDocument.id).slice(-4), workspaceDocument]);
+  }, [workspaceDocument?.id, workspaceDocument?.studentId, ownerId]);
 
   useEffect(() => {
     let active = true;
@@ -88,12 +108,20 @@ export const AiTutor: React.FC = () => {
   }, []);
 
   useEffect(() => {
+    const profile = storageService.getProfile();
+    setProfileAvatarUrl(profile?.id === ownerId ? profile.avatarUrl || DEFAULT_STUDENT_AVATAR : DEFAULT_STUDENT_AVATAR);
+  }, [ownerId]);
+
+  useEffect(() => {
     const accountChanged = () => {
       requestController.current?.controller.abort();
       requestController.current = null;
       activeRequestId.current = null;
+      sendingRef.current = false;
       setIsLoading(false);
-      setOwnerId(storageService.getProfile()?.id || 'guest');
+      const profile = storageService.getProfile();
+      setOwnerId(profile?.id || 'guest');
+      setProfileAvatarUrl(profile?.avatarUrl || DEFAULT_STUDENT_AVATAR);
     };
     window.addEventListener('nexora:account-data-restored', accountChanged);
     return () => {
@@ -114,6 +142,25 @@ export const AiTutor: React.FC = () => {
   }, [ownerId, sessionOwner]);
 
   useEffect(() => {
+    let active = true;
+    apiService.listStudyConversations().then((remote) => {
+      if (!active || !remote?.length || storageService.getProfile()?.id !== ownerId) return;
+      const remoteSessions = remote.map((item) => ({ id: item.id, title: item.title, updatedAt: item.updatedAt, documentIds: item.documentIds || [], messages: item.messages || [] }));
+      const selected = remoteSessions[0];
+      writeTutorSessions(window.localStorage, ownerId, remoteSessions);
+      setSessions(remoteSessions);
+      setTutorSessionId(selected.id);
+      setMessages(selected.messages);
+      setAttachedDocs((remote[0].documents || []).filter(Boolean).map((doc: any) => ({
+        id: doc.id, studentId: ownerId, name: doc.original_filename, type: doc.mime_type, size: doc.file_size,
+        pageCount: doc.page_count, pages: [], extractedText: '', uploadedAt: new Date().toISOString(),
+        parsedStructure: { headings: [], extractionStatus: doc.extraction_status, cloudIndexed: true }
+      })));
+    }).catch(() => undefined);
+    return () => { active = false; };
+  }, [ownerId]);
+
+  useEffect(() => {
     if (sessionOwner !== ownerId) return;
     const timer = window.setTimeout(() => {
       const title = messages.find((message) => message.role === 'user')?.content.slice(0, 72) || 'New conversation';
@@ -129,6 +176,7 @@ export const AiTutor: React.FC = () => {
     requestController.current?.controller.abort();
     requestController.current = null;
     activeRequestId.current = null;
+    sendingRef.current = false;
     setIsLoading(false);
     setMessages([]);
     setAttachedDocs([]);
@@ -137,17 +185,23 @@ export const AiTutor: React.FC = () => {
     setTutorSessionId(newTutorSessionId());
   };
 
-  const openConversation = (sessionId: string) => {
+  const openConversation = async (sessionId: string) => {
     const session = sessions.find((item) => item.id === sessionId);
     if (!session) return;
     requestController.current?.controller.abort();
     requestController.current = null;
     activeRequestId.current = null;
+    sendingRef.current = false;
     setIsLoading(false);
     setMessages(session.messages);
     setAttachedDocs(documentService.list(ownerId).filter((doc) => session.documentIds.includes(doc.id)));
     setAttachedImages([]);
     setTutorSessionId(session.id);
+    try {
+      const remote = await apiService.listStudyConversations();
+      const stored = remote?.find((item) => item.id === sessionId);
+      if (stored && ownerId === storageService.getProfile()?.id) setAttachedDocs((stored.documents || []).filter(Boolean).map((doc: any) => ({ id: doc.id, studentId: ownerId, name: doc.original_filename, type: doc.mime_type, size: doc.file_size, pageCount: doc.page_count, pages: [], extractedText: '', uploadedAt: new Date().toISOString(), parsedStructure: { headings: [], extractionStatus: doc.extraction_status, cloudIndexed: true } })));
+    } catch { /* Locally cached documents remain available when cloud history is offline. */ }
   };
 
   const departmentCourses = useMemo(() => taxonomy?.courses
@@ -166,13 +220,16 @@ export const AiTutor: React.FC = () => {
         alert(`${file.name} is too large. Images must be under 10MB.`);
         return;
       }
-      const reader = new FileReader();
-      reader.onload = () => setAttachedImages((prev) => [...prev, {
-        base64: reader.result as string,
-        mimeType: file.type || 'image/png',
-        name: file.name
-      }].slice(0, 5));
-      reader.readAsDataURL(file);
+      void (async () => {
+        setDocProcessing(`Saving ${file.name}…`);
+        const uploaded = await documentService.upload(file, storageService.getProfile()?.id);
+        if (!uploaded.document) { setDocProcessing(uploaded.error || `Could not process ${file.name}.`); return; }
+        setAttachedDocs((prev) => [...prev.filter((doc) => doc.id !== uploaded.document!.id), uploaded.document!].slice(0, 5));
+        const reader = new FileReader();
+        reader.onload = () => setAttachedImages((prev) => [...prev, { base64: reader.result as string, mimeType: file.type || 'image/png', name: file.name }].slice(0, 5));
+        reader.readAsDataURL(file);
+        setDocProcessing(null);
+      })().catch((error: any) => setDocProcessing(error?.message || `Could not save ${file.name}.`));
     });
     e.target.value = '';
   };
@@ -205,31 +262,48 @@ export const AiTutor: React.FC = () => {
     }
   };
 
-  const pickFromLibrary = (doc: DocumentItem) => {
+  const pickFromLibrary = async (doc: DocumentItem) => {
     if (attachedImages.length + attachedDocs.length >= 5) {
       setDocProcessing('You can attach up to 5 files per message');
       setTimeout(() => setDocProcessing(null), 3000);
       return;
     }
-    setAttachedDocs((prev) => prev.some((item) => item.id === doc.id) ? prev : [...prev, doc]);
     setDocPickerOpen(false);
+    try {
+      let readyDoc = doc;
+      if (storageService.getProfile()?.id && !doc.parsedStructure?.cloudIndexed) {
+        setDocProcessing(`Preparing ${doc.name} for secure Study AI attachment…`);
+        const indexed = await apiService.indexLegacyStudyDocument(doc);
+        if (!indexed) throw new Error('Your sign-in expired. Sign in again, then attach this document.');
+        readyDoc = { ...doc, id: indexed.documentId, studentId: storageService.getProfile()?.id, parsedStructure: { ...(doc.parsedStructure || { headings: [] }), extractionStatus: indexed.status as any, cloudIndexed: true } };
+        storageService.saveDocuments([readyDoc, ...storageService.getDocuments().filter((item) => item.id !== doc.id && item.id !== readyDoc.id)]);
+      }
+      setAttachedDocs((prev) => prev.some((item) => item.id === readyDoc.id) ? prev : [...prev, readyDoc]);
+      setDocProcessing(`${doc.name} attached to your prompt.`);
+      setTimeout(() => setDocProcessing(null), 2500);
+    } catch (error: any) {
+      setDocProcessing(error?.message || `Could not attach ${doc.name}.`);
+    }
   };
 
   const handleSendMessage = async (queryToSend?: string) => {
     const textToSend = (queryToSend || inputQuery).trim();
-    if ((!textToSend && !attachedImages.length && !attachedDocs.length) || isLoading) return;
+    if ((!textToSend && !attachedImages.length && !attachedDocs.length) || isLoading || sendingRef.current) return;
+    sendingRef.current = true;
     const requestId = newTutorSessionId();
     const conversationId = tutorSessionId;
     const requestOwnerId = ownerId;
     activeRequestId.current = requestId;
+    const controller = new AbortController();
+    requestController.current = { controller, conversationId, ownerId: requestOwnerId };
 
     const currentImages = attachedImages;
     const currentDocs = attachedDocs;
     const defaultPrompt = currentDocs.length
-      ? `Please analyze ${currentDocs.map((doc) => `"${doc.name}"`).join(', ')}.`
+      ? `Please analyze ${currentDocs.map((doc) => `"${doc.name}"${workspaceDocument?.id === doc.id && workspacePage ? ` at page ${workspacePage}` : ''}`).join(', ')}.`
       : 'Please analyze the attached image/problem.';
     const userMsg: ChatMessage = {
-      id: `msg_${Date.now()}`,
+      id: newTutorSessionId(),
       role: 'user',
       content: textToSend || defaultPrompt,
       timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
@@ -238,33 +312,67 @@ export const AiTutor: React.FC = () => {
       documentIds: currentDocs.map((doc) => doc.id)
     };
 
-    setInputQuery('');
-    setAttachedImages([]);
-    if (fileInputRef.current) fileInputRef.current.value = '';
-
+    // Show the submitted prompt immediately. Ownership, retrieval, and save
+    // still gate generation; a failed preparation removes this optimistic row.
     setMessages((prev) => [...prev, userMsg]);
+    setInputQuery('');
     setIsLoading(true);
-    learningIntelligence.recordEvent({ studentId: requestOwnerId, eventType: 'ai_tutor_interaction', module: 'ai_tutor', courseId: selectedCourse?.id, topicId: selectedCourse?.name || undefined, metadata: { hasAttachments: Boolean(currentImages.length || currentDocs.length), messageLength: textToSend.length } });
+    const restoreDraft = (message: string) => {
+      if (activeRequestId.current !== requestId) return;
+      setMessages((prev) => prev.filter((item) => item.id !== userMsg.id));
+      setInputQuery((current) => current || textToSend);
+      setDocProcessing(message);
+      setIsLoading(false);
+      activeRequestId.current = null;
+      if (requestController.current?.controller === controller) requestController.current = null;
+      sendingRef.current = false;
+    };
 
-    const retrievedPassages = currentDocs.length
-      ? documentService.retrieveForDocuments(currentDocs.map((doc) => doc.id), textToSend || defaultPrompt, 20)
-      : [];
+    let retrievedPassages: Awaited<ReturnType<typeof documentService.retrieveForDocuments>> = [];
+    if (currentDocs.length) {
+      try {
+        const attached = await apiService.attachStudyDocuments(conversationId, currentDocs.map((doc) => doc.id), userMsg.content.slice(0, 72), controller.signal);
+        if (storageService.getProfile()?.id && !attached) throw new Error('Sign in again to attach these documents to this conversation.');
+        const workspacePageHint = workspaceDocument && workspacePage ? ` ${workspaceDocument.name} page ${workspacePage}` : '';
+        const retrievalQuery = `${textToSend || defaultPrompt}${workspacePageHint}`;
+        const cloudPassages = await apiService.retrieveStudyContext(currentDocs.map((doc) => doc.id), retrievalQuery, conversationId, controller.signal);
+        if (activeRequestId.current !== requestId || controller.signal.aborted) return;
+        retrievedPassages = cloudPassages === null
+          ? documentService.retrieveForDocuments(currentDocs.map((doc) => doc.id), retrievalQuery, 20)
+          : cloudPassages;
+        // An empty array is an authoritative result (the query may not match).
+        // Do not silently substitute a broad summary and claim it answered the question.
+      } catch (error: any) {
+        restoreDraft(controllerAborted(error) ? 'Preparation stopped. Your prompt and attachments are ready to retry.' : error?.message || 'The attached documents could not be retrieved.');
+        // Keep both the prompt and attachments in the composer so the student
+        // can retry after the ownership or service problem is fixed.
+        return;
+      }
+    }
     const sourceReferences = Array.from(new Set(retrievedPassages.map((passage) => passage.citation)));
     const sourceContext = retrievedPassages.map((passage) => `${passage.citation}\n${passage.text}`).join('\n\n---\n\n');
     if (currentDocs.length && !retrievedPassages.length) {
-      const noEvidence: ChatMessage = {
-        id: `msg_ai_${Date.now()}`, role: 'model',
-        content: 'I couldn’t find evidence for that question in the attached material, so I can’t answer it from these files. Try a more specific term or ask about a page or slide you can identify.',
-        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-      };
-      setMessages((prev) => [...prev, noEvidence]);
-      setIsLoading(false);
+      restoreDraft('No matching passage was found in the attached document. Refine the question or ask for a document overview. Your prompt and attachment are still here.');
       return;
     }
 
+    // Persist only after attachment ownership and retrieval both succeed. This
+    // prevents a failed attachment from becoming a detached message in history.
+    try {
+      const saved = await apiService.saveStudyMessage({ conversationId, messageId: userMsg.id, role: 'user', content: userMsg.content, attachmentIds: currentDocs.map((doc) => doc.id), title: userMsg.content.slice(0, 72) }, controller.signal);
+      if (storageService.getProfile()?.id && !saved) throw new Error('Sign in again to save this conversation and its attachments.');
+    } catch (error: any) {
+      restoreDraft(controllerAborted(error) ? 'Preparation stopped. Your prompt and attachments are ready to retry.' : error?.message || 'The message and its attachments could not be saved. Your draft is still available.');
+      return;
+    }
+
+    setAttachedImages([]);
+    if (fileInputRef.current) fileInputRef.current.value = '';
+    learningIntelligence.recordEvent({ studentId: requestOwnerId, eventType: 'ai_tutor_interaction', module: 'ai_tutor', courseId: selectedCourse?.id, topicId: selectedCourse?.name || undefined, metadata: { hasAttachments: Boolean(currentImages.length || currentDocs.length), messageLength: textToSend.length } });
+
     // Primary AI streaming path — typing effect as tokens arrive
     if (provider === 'openrouter') {
-      const aiId = `msg_ai_${requestId}`;
+      const aiId = newTutorSessionId();
       const streamMsg: ChatMessage = {
         id: aiId,
         role: 'model',
@@ -280,22 +388,33 @@ export const AiTutor: React.FC = () => {
           'Explain the concept clearly and concisely.';
         const mathAssignment = /\b(?:solve|answer|work\s*out|complete|do)\b.*\b(?:all|every|each|part\s*(?:\d+|one|two|three)|questions?|problems?|ode|maths?|mathematics)\b|\b(?:all|every)\s+(?:part\s*(?:\d+|one|two|three)|questions?|problems?|ode|maths?|mathematics)\b/i.test(textToSend);
         const profileId = requestOwnerId;
-        const learningEvents = learningIntelligence.getEvents().filter((event) => event.studentId === profileId).slice(-80);
-        const mastery = learningIntelligence.getMastery().filter((state) => state.classification !== 'insufficient-evidence' && learningEvents.some((event) => event.topicId === state.topicId && (event.eventType === 'question_correct' || event.eventType === 'question_incorrect'))).slice(0, 12);
+        const persistentSignals = await learningIntelligence.getPersistentLearningSignals(profileId);
+        const learningEvents = persistentSignals.events.slice(-120);
+        const taskType = classifyStudyTask(textToSend, currentDocs.length > 0, currentImages.length > 0);
+        const persistentMemories = await learningIntelligence.getRelevantMemories(textToSend, selectedCourse?.id ? String(selectedCourse.id) : undefined, selectedCourse?.name || undefined, 8);
+        const mastery = persistentSignals.mastery.filter((state) => state.classification !== 'insufficient-evidence').slice(0, 12);
+        const mistakeCounts = new Map<string, number>();
+        learningEvents.filter((event) => event.eventType === 'question_incorrect' || event.metadata?.correct === false).forEach((event) => {
+          const topic = event.topicId || (event.metadata?.topicLabel ? String(event.metadata.topicLabel) : '');
+          if (topic) mistakeCounts.set(topic, (mistakeCounts.get(topic) || 0) + 1);
+        });
         const topicCounts = new Map<string, number>();
         learningEvents.filter((event) => event.eventType === 'ai_tutor_interaction' && event.courseId).forEach((event) => {
           const topic = String(event.courseId);
           topicCounts.set(topic, (topicCounts.get(topic) || 0) + 1);
         });
         const learningContext = [
+          `Classified study task: ${taskType}. Match the explanation format to this task without assuming unverified mastery.`,
           mastery.length ? `Recorded topic mastery (based on practice events): ${mastery.map((item) => `${item.topicId}: ${item.classification}`).join('; ')}.` : '',
+          mistakeCounts.size ? `Recorded repeated mistake signals (counts only; do not infer the exact misconception): ${Array.from(mistakeCounts.entries()).sort((a,b) => b[1]-a[1]).slice(0,5).map(([topic,count]) => `${topic} (${count})`).join(', ')}.` : '',
           topicCounts.size ? `Topics from the student's recent tutor activity: ${Array.from(topicCounts.entries()).sort((a,b) => b[1]-a[1]).slice(0,5).map(([topic,count]) => `${topic} (${count} interactions)`).join(', ')}.` : '',
+          persistentMemories.length ? `Student-controlled saved learning memories (use only if relevant; they may have been edited by the student): ${persistentMemories.map((memory) => `[${memory.memory_type}; confidence ${memory.confidence.toFixed(2)}] ${memory.content}`).join(' | ').slice(0, 1800)}.` : '',
           `Recent learning activity count: ${learningEvents.length}. Adapt explanations gently to these recorded signals; do not claim to remember unrecorded facts.`
         ].filter(Boolean).join('\n');
         const orMessages = [
           {
             role: 'system' as const,
-            content: `You are NEXORA, a friendly, rigorous academic mentor. Department: ${selectedDepartment?.name || 'not selected'}. Current curriculum semester: ${semester || 'not selected'}. Course: ${selectedCourse?.name || 'not selected'}. Do not infer missing academic selections or university-specific exam patterns. ${modeInstruction} Use Markdown with headers, lists, tables and LaTeX math ($...$). Give concise, structured answers and useful verifiable reasoning without private chain-of-thought.\n${learningContext}\n${currentDocs.length ? `For this request, answer only from the retrieved uploaded-document passages. Do not use memory or outside knowledge to fill gaps. If evidence is insufficient, say that plainly. Cite only the exact source labels supplied in the passages; never invent page numbers or labels.\n\n` : ''}`
+            content: `You are NEXORA, a warm, rigorous study coach who helps students build lasting learning habits. Do not assume the student's course, semester, or department unless the user states it in the conversation. Answer the actual question directly before adding coaching. ${modeInstruction} Use clear Markdown and correct LaTeX math. Give enough detail to teach the concept: define important terms, show reasoning and steps, and include an example or check when it helps. Scale the answer to the request; do not pad or omit necessary explanation. Prefer active recall, spaced practice, and small achievable next steps over long passive study plans. Encourage effort specifically and kindly, without guilt, pressure, fake praise, or generic motivational filler. Adapt gently to the recorded learning signals below; never pretend to know a personal habit or result that was not recorded. Do not reveal private chain-of-thought; give the student useful reasoning and verifiable steps.\n${learningContext}\n${currentDocs.length ? `For this request, answer from the supplied uploaded-document passages. Do not claim the document lacks evidence solely because a keyword search missed it. If the supplied passages are insufficient, say what information is missing. Cite only the exact source labels supplied; never invent locations.\n\n` : ''}`
           },
           ...(currentDocs.length ? [{ role: 'system' as const, content: `Use image-verified mathematical transcription before raw PDF text when they conflict. Never silently guess equation symbols, signs, exponents, coefficients, or variable names. Mark genuinely ambiguous symbols as uncertain, but continue with other readable problems. ${mathAssignment ? 'Identify the requested section, list the numbered questions found, solve each in a manageable order, show derivations, verify by substitution or differentiation where practical, cite each page, and never invent questions. If the requested section cannot be identified, ask which heading or part is intended.' : 'For follow-ups, resolve question numbers from this document and the previous conversation.'}` }] : []),
           ...messages.slice(-6).map((m) => ({
@@ -310,18 +429,16 @@ export const AiTutor: React.FC = () => {
               ...currentImages.map((image) => ({ type: 'image_url' as const, image_url: { url: image.base64 } }))]
           }
         ];
-        const controller = new AbortController();
-        requestController.current = { controller, conversationId, ownerId: requestOwnerId };
         const { text } = await apiService.openRouterChatStream({
           messages: orMessages,
           userId: requestOwnerId,
-          maxTokens: 4096,
+          maxTokens: 8192,
           temperature: 0.6,
           signal: controller.signal,
           onToken: (delta) => {
             if (activeRequestId.current !== requestId || tutorSessionId !== conversationId || ownerId !== requestOwnerId) return;
             setMessages((prev) =>
-              prev.map((m) => (m.id === aiId ? { ...m, content: m.content + delta } : m))
+            prev.map((m) => (m.id === aiId ? { ...m, content: m.content + delta } : m))
             );
           }
         });
@@ -340,6 +457,8 @@ export const AiTutor: React.FC = () => {
               : m
           )
         );
+        void apiService.saveStudyMessage({ conversationId, messageId: aiId, role: 'assistant', content: text || streamMsg.content || '_(empty response — the model returned no text. Try rephrasing.)_', title: textToSend.slice(0, 72) })
+          .catch(() => setDocProcessing('The answer is shown, but could not be saved to your Study AI history.'));
       } catch (err: any) {
         if (controllerAborted(err) || activeRequestId.current !== requestId) return;
         setMessages((prev) =>
@@ -357,6 +476,7 @@ export const AiTutor: React.FC = () => {
           requestController.current = null;
           activeRequestId.current = null;
           setIsLoading(false);
+          sendingRef.current = false;
         }
       }
       return;
@@ -385,7 +505,7 @@ export const AiTutor: React.FC = () => {
       const dynamicFollowUps = documentFollowUps(currentDocs);
 
       const aiMsg: ChatMessage = {
-        id: `msg_ai_${Date.now()}`,
+        id: newTutorSessionId(),
         role: 'model',
         content: res.text,
         timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
@@ -405,6 +525,7 @@ export const AiTutor: React.FC = () => {
       setMessages((prev) => [...prev, errorMsg]);
     } finally {
       setIsLoading(false);
+      sendingRef.current = false;
     }
   };
 
@@ -433,6 +554,9 @@ export const AiTutor: React.FC = () => {
             <p className="text-[11px] text-slate-400">Multimodal reasoning · Step-by-step problem solver</p>
           </div>
         </div>
+        <button type="button" onClick={() => setShowNaliMemory(true)} className="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-slate-300 hover:text-cyan-300 hover:border-cyan-500/40 text-xs inline-flex items-center gap-1.5" title="Review or remove your saved learning memories">
+          <Brain className="w-3.5 h-3.5" /> My learning memories
+        </button>
         <button type="button" onClick={startNewConversation} className="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-slate-300 hover:text-cyan-300 hover:border-cyan-500/40 text-xs inline-flex items-center gap-1.5">
           <Plus className="w-3.5 h-3.5" /> New conversation
         </button>
@@ -526,9 +650,25 @@ export const AiTutor: React.FC = () => {
             key={msg.id}
             className={`flex items-start gap-3 ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}
           >
-            {msg.role === 'model' && (
-              <div className="w-8 h-8 rounded-xl bg-cyan-500/10 border border-cyan-500/30 flex items-center justify-center shrink-0 mt-0.5">
-                <Bot className="w-4 h-4 text-cyan-400" />
+            {msg.role === 'model' ? (
+              <div className="mt-0.5 flex w-8 shrink-0 flex-col items-center gap-1">
+                <div className="grid h-8 w-8 place-items-center overflow-hidden rounded-full border border-cyan-500/30 bg-cyan-500/10">
+                  <NexoraLogo size="sm" showWordmark={false} className="[&>div:first-child]:h-7 [&>div:first-child]:w-7" />
+                </div>
+                <span className="text-center text-[8px] font-semibold leading-tight text-cyan-300">NEXORA AI</span>
+              </div>
+            ) : (
+              <div className="mt-0.5 h-8 w-8 shrink-0 overflow-hidden rounded-full border border-cyan-500/30 bg-slate-900">
+                <img
+                  src={profileAvatarUrl || DEFAULT_STUDENT_AVATAR}
+                  alt="Your account"
+                  className="h-full w-full object-cover"
+                  onError={(event) => {
+                    if (event.currentTarget.src !== new URL(DEFAULT_STUDENT_AVATAR, window.location.origin).href) {
+                      event.currentTarget.src = DEFAULT_STUDENT_AVATAR;
+                    }
+                  }}
+                />
               </div>
             )}
 
@@ -561,7 +701,7 @@ export const AiTutor: React.FC = () => {
                 }`}
               >
                 {/* Content */}
-                <div>{msg.role === 'model' ? <MathText>{msg.content}</MathText> : msg.content}</div>
+                <div>{msg.role === 'model' ? <StudyNoteRenderer content={msg.content} /> : msg.content}</div>
 
                 {msg.role === 'model' && msg.sourceReferences?.length ? <div className="mt-3 flex flex-wrap gap-1.5 border-t border-slate-700/60 pt-2">
                   <span className="w-full text-[10px] font-semibold uppercase tracking-wide text-cyan-300">Sources from your files</span>
@@ -571,11 +711,22 @@ export const AiTutor: React.FC = () => {
                 {/* Footer bar */}
                 <div className="flex items-center justify-between gap-3 pt-3 mt-3 border-t border-slate-800/60 text-[10px] font-mono">
                   <span className={msg.role === 'user' ? 'text-slate-900/80' : 'text-slate-400'}>
-                    {msg.timestamp}{msg.role === 'model' ? ' · @NEXORA AI' : ''}
+                    {msg.timestamp}{msg.role === 'model' ? ' · NEXORA AI' : ''}
                   </span>
 
                   {msg.role === 'model' && (
+                    <div className="flex items-center gap-2">
+                    <span className="mr-1 flex items-center gap-1">
+                      <button type="button" disabled={answerFeedback[msg.id] !== undefined} onClick={() => { setAnswerFeedback((current) => ({ ...current, [msg.id]: true })); learningIntelligence.recordEvent({ studentId: ownerId, eventType: 'answer_feedback', module: 'tutor', relatedResourceId: msg.id, idempotencyKey: `tutor-feedback:${tutorSessionId}:${msg.id}`, courseId: selectedCourse?.id, topicId: selectedCourse?.name || undefined, metadata: { helpful: true } }); }} className={`rounded p-1 ${answerFeedback[msg.id] === true ? 'text-emerald-300' : 'text-slate-500 hover:text-emerald-300'}`} title="This answer was helpful" aria-label="Mark answer helpful"><ThumbsUp className="h-3.5 w-3.5" /></button>
+                      <button type="button" disabled={answerFeedback[msg.id] !== undefined} onClick={() => { setAnswerFeedback((current) => ({ ...current, [msg.id]: false })); learningIntelligence.recordEvent({ studentId: ownerId, eventType: 'answer_feedback', module: 'tutor', relatedResourceId: msg.id, idempotencyKey: `tutor-feedback:${tutorSessionId}:${msg.id}`, courseId: selectedCourse?.id, topicId: selectedCourse?.name || undefined, metadata: { helpful: false } }); }} className={`rounded p-1 ${answerFeedback[msg.id] === false ? 'text-rose-300' : 'text-slate-500 hover:text-rose-300'}`} title="This answer needs improvement" aria-label="Mark answer unhelpful"><ThumbsDown className="h-3.5 w-3.5" /></button>
+                    </span>
+                    {(() => {
+                      const messageIndex = messages.findIndex((item) => item.id === msg.id);
+                      const previousUser = [...messages.slice(0, messageIndex)].reverse().find((item) => item.role === 'user');
+                      return previousUser ? <button type="button" disabled={isLoading} onClick={() => void handleSendMessage(previousUser.content)} className="p-1 hover:text-cyan-400 text-slate-400 disabled:opacity-40 flex items-center gap-1" title="Regenerate answer"><RefreshCw className="w-3.5 h-3.5" /><span>Regenerate</span></button> : null;
+                    })()}
                     <button
+                      type="button"
                       onClick={() => copyToClipboard(msg.content, msg.id)}
                       className="p-1 hover:text-cyan-400 text-slate-400 transition-colors cursor-pointer flex items-center gap-1"
                       title="Copy solution text"
@@ -592,9 +743,10 @@ export const AiTutor: React.FC = () => {
                         </>
                       )}
                     </button>
+                    </div>
                   )}
                 </div>
-                {msg.role === 'model' && msg.content.trim() && <MaterialSavePanel key={msg.id} idempotencyKey={`tutor_${msg.id}`} title={`Study response: ${messages.find((item) => item.id === msg.id && item.role === 'user')?.content.slice(0, 70) || 'Study explanation'}`} subject={selectedSubject} category="Study Guides" description="Saved a response from the AI Study Assistant." fileName={`study_response_${msg.id}.md`} mimeType="text/markdown" content={`# Study response\n\n${msg.content}`} />}
+                {msg.role === 'model' && msg.content.trim() && <MaterialSavePanel key={msg.id} autoSave={false} idempotencyKey={`tutor_${msg.id}`} title={`Study response: ${messages.find((item) => item.id === msg.id && item.role === 'user')?.content.slice(0, 70) || 'Study explanation'}`} subject={selectedSubject} category="Study Guides" description="Saved a response from the AI Study Assistant." fileName={`study_response_${msg.id}.md`} mimeType="text/markdown" content={`# Study response\n\n${msg.content}`} />}
               </div>
 
               {/* Follow-up question chips */}
@@ -655,7 +807,7 @@ export const AiTutor: React.FC = () => {
       )}
 
       {/* Input Bar */}
-      <div className="p-3 bg-slate-950/90 border-t border-slate-800 flex items-center gap-2">
+      <form className="p-3 bg-slate-950/90 border-t border-slate-800 flex items-end gap-2" onSubmit={(event) => { event.preventDefault(); if (!isLoading) void handleSendMessage(); }}>
         {/* Hidden File Input for Image attachments */}
         <input
           ref={fileInputRef}
@@ -717,29 +869,32 @@ export const AiTutor: React.FC = () => {
           <Image className="w-4 h-4" />
         </button>
 
-        <input
-          type="text"
+        <textarea
+          rows={2}
           value={inputQuery}
           onChange={(e) => setInputQuery(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === 'Enter') {
+            if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
               e.preventDefault();
-              handleSendMessage();
+              if (!isLoading) void handleSendMessage();
             }
           }}
           placeholder={selectedCourse ? `Ask about ${selectedCourse.name} or your attached document...` : 'Ask NEXORA a study question or attach a document...'}
-          className="flex-1 bg-slate-900 border border-slate-800 rounded-xl px-4 py-2.5 text-xs sm:text-sm text-white placeholder-slate-400 outline-none focus:border-cyan-500 transition-colors"
+          className="flex-1 min-h-11 max-h-40 resize-y bg-slate-900 border border-slate-800 rounded-xl px-4 py-2.5 text-xs sm:text-sm text-white placeholder-slate-400 outline-none focus:border-cyan-500 transition-colors"
         />
 
+        {isLoading && <button type="button" onClick={() => { requestController.current?.controller.abort(); }} className="p-2.5 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-300" title="Stop generation" aria-label="Stop generation"><Square className="w-4 h-4" /></button>}
+
         <button
-          type="button"
-          onClick={() => handleSendMessage()}
+          type="submit"
           disabled={(!inputQuery.trim() && !attachedImages.length && !attachedDocs.length) || isLoading}
           className="p-2.5 bg-gradient-to-r from-cyan-500 to-sky-500 hover:from-cyan-400 hover:to-sky-400 text-slate-950 rounded-xl transition-all disabled:opacity-50 cursor-pointer shrink-0 shadow-md"
         >
           <Send className="w-4 h-4" />
         </button>
-      </div>
+      </form>
+
+      <NaliMemoryPanel open={showNaliMemory} onClose={() => setShowNaliMemory(false)} />
 
     </div>
   );

@@ -3,7 +3,7 @@ import { MathText } from './MathText';
 
 const inlineMarkdown = (text: string): React.ReactNode[] => {
   const nodes: React.ReactNode[] = [];
-  const regex = /\*\*(.+?)\*\*|`([^`]+)`/g;
+  const regex = /\*\*(.+?)\*\*|\*([^*\n]+)\*|_([^_\n]+)_|`([^`]+)`/g;
   let cursor = 0;
   let match: RegExpExecArray | null;
   let key = 0;
@@ -11,20 +11,52 @@ const inlineMarkdown = (text: string): React.ReactNode[] => {
     if (match.index > cursor) nodes.push(<MathText key={`txt-${key++}`}>{text.slice(cursor, match.index)}</MathText>);
     nodes.push(match[1]
       ? <strong key={`bold-${key++}`} className="font-bold text-white">{match[1]}</strong>
-      : <code key={`code-${key++}`} className="rounded bg-slate-800 px-1 text-cyan-200">{match[2]}</code>);
+      : match[2] || match[3]
+        ? <em key={`italic-${key++}`} className="italic">{match[2] || match[3]}</em>
+        : <code key={`code-${key++}`} className="rounded bg-slate-800 px-1 text-cyan-200">{match[4]}</code>);
     cursor = regex.lastIndex;
   }
   if (cursor < text.length) nodes.push(<MathText key={`txt-${key}`}>{text.slice(cursor)}</MathText>);
   return nodes;
 };
 
+function splitMarkdownTableRow(line: string): string[] {
+  const cells: string[] = [];
+  let cell = '';
+  let mathDelimiter: 0 | 1 | 2 = 0;
+  let inCode = false;
+  for (let index = 0; index < line.length; index++) {
+    const char = line[index];
+    let slashes = 0;
+    for (let cursor = index - 1; cursor >= 0 && line[cursor] === '\\'; cursor--) slashes++;
+    const escaped = slashes % 2 === 1;
+    if (char === '`' && !escaped && !mathDelimiter) inCode = !inCode;
+    if (char === '$' && !escaped && !inCode) {
+      const delimiter = line[index + 1] === '$' ? 2 : 1;
+      if (mathDelimiter === delimiter) mathDelimiter = 0;
+      else if (!mathDelimiter && line.indexOf(delimiter === 2 ? '$$' : '$', index + delimiter) !== -1) mathDelimiter = delimiter;
+      cell += '$';
+      if (delimiter === 2) { cell += '$'; index++; }
+      continue;
+    }
+    if (char === '|' && !escaped && !inCode && !mathDelimiter) {
+      cells.push(cell.trim());
+      cell = '';
+      continue;
+    }
+    cell += char;
+  }
+  cells.push(cell.trim());
+  if (cells[0] === '') cells.shift();
+  if (cells.at(-1) === '') cells.pop();
+  return cells;
+}
+
 export const StudyNoteRenderer: React.FC<{ content: string }> = ({ content }) => {
   // Providers sometimes return Markdown with its punctuation escaped or HTML
   // space entities. Normalize those common transport artifacts before parsing.
   const normalized = (content || '')
-    .replace(/\\([\\`*{}\[\]()#+\-.!|>_~])/g, '$1')
     .replace(/&#x20;|&#32;|&nbsp;/gi, ' ')
-    .replace(/&amp;/g, '&')
     .replace(/\\r\\n|\\n/g, '\n')
     .replace(/\\\r?\n/g, '\n');
   const lines = normalized.replace(/\r/g, '').split('\n');
@@ -33,6 +65,11 @@ export const StudyNoteRenderer: React.FC<{ content: string }> = ({ content }) =>
   while (i < lines.length) {
     const line = lines[i];
     if (!line.trim()) { i++; continue; }
+    if (/^\s*```/.test(line) && !line.trim().match(/^```[\w+-]*\s*$/)) {
+      result.push(<pre key={`partial-code-${i}`} className="my-3 max-w-full overflow-x-auto rounded-xl border border-slate-700 bg-slate-950 p-3 text-xs leading-relaxed text-emerald-100"><code>{line.replace(/^\s*```/, '')}</code></pre>);
+      i++;
+      continue;
+    }
     const fence = line.trim().match(/^```([\w+-]*)\s*$/);
     if (fence) {
       const language = fence[1];
@@ -44,11 +81,11 @@ export const StudyNoteRenderer: React.FC<{ content: string }> = ({ content }) =>
       continue;
     }
     if (line.trim().startsWith('|') && i + 1 < lines.length && /^\s*\|?\s*:?-{2,}/.test(lines[i + 1])) {
-      const headers = line.trim().replace(/^\||\|$/g, '').split('|').map((cell) => cell.trim());
+      const headers = splitMarkdownTableRow(line);
       i += 2;
       const rows: string[][] = [];
       while (i < lines.length && lines[i].trim().startsWith('|')) {
-        rows.push(lines[i].trim().replace(/^\||\|$/g, '').split('|').map((cell) => cell.trim()));
+        rows.push(splitMarkdownTableRow(lines[i]));
         i++;
       }
       result.push(

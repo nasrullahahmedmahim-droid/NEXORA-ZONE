@@ -136,15 +136,20 @@ export interface DocumentPage {
   citationLabel?: string;
   title?: string;
   text: string;
-  tables?: Array<{ headers: string[]; rows: string[][] }>;
+  tables?: Array<{ headers: string[]; rows: string[][] }> | string[];
   formulas?: string[];
   paragraphs?: string[];
   bullets?: string[];
   headingLevel?: number;
+  hyperlinks?: string[];
   hasImages?: boolean;
+  isLikelyScanned?: boolean;
+  needsVisualReview?: boolean;
+  visualSummary?: string;
   extractionConfidence?: number;
   extractionStatus?: 'complete' | 'partial' | 'failed';
   normalizedText?: string;
+  extractionQuality?: { score: number; textCoverage: number; characterValidity: number; lineDiversity: number; visualConfidence: number; watermarkPenalty: number; warnings: string[] };
 }
 
 export interface DocumentItem {
@@ -153,6 +158,7 @@ export interface DocumentItem {
   name: string;
   size: number;
   type: string; // 'pdf' | 'pptx' | 'docx' | 'image'
+  mimeType?: string;
   pageCount: number;
   pages: DocumentPage[];
   extractedText: string;
@@ -166,6 +172,9 @@ export interface DocumentItem {
     extractionStatus?: 'complete' | 'partial' | 'failed';
     extractionNote?: string;
     extractedCharCount?: number;
+    extractionVersion?: number;
+    report?: Record<string, any>;
+    cloudIndexed?: boolean;
   };
 }
 

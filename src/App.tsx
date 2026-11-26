@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { lazy, Suspense, useState, useEffect } from 'react';
+import React, { lazy, Suspense, useState, useEffect, useRef } from 'react';
 import type { User } from '@supabase/supabase-js';
 import { UserProfile, Course, StudySession, DocumentItem, AcademicCourseSelection } from './types';
 import { DEFAULT_PROFILE, storageService } from './services/storage';
@@ -12,6 +12,7 @@ import { appPathForTab, resolveAppRoute } from './services/appRouting';
 
 // Layout & Branding
 import { Navbar } from './components/layout/Navbar';
+import { LiquidMotionLayer } from './components/layout/LiquidMotionLayer';
 import { Footer } from './components/layout/Footer';
 import { OpeningIntro } from './components/branding/OpeningIntro';
 import { LoginWelcomeIntro } from './components/branding/LoginWelcomeIntro';
@@ -38,6 +39,7 @@ import { StudyMode } from './components/home/StudyMode';
 
 // Student Workspace
 import { StudentWorkspace } from './components/workspace/StudentWorkspace';
+import { StudyWorkspace } from './components/workspace/StudyWorkspace';
 
 // Study AI Components
 import { AiTutor } from './components/study/AiTutor';
@@ -108,6 +110,18 @@ export default function App() {
   const [sessions, setSessions] = useState<StudySession[]>(storageService.getStudySessions());
   const [flashcards, setFlashcards] = useState(storageService.getFlashcards());
   const [academicCourses, setAcademicCourses] = useState<AcademicCourseSelection[]>(() => storageService.getAcademicProfile(profile.id)?.courses || []);
+  const workspacePromoRef = useRef<HTMLDivElement>(null);
+  const [workspacePromoVisible, setWorkspacePromoVisible] = useState(false);
+
+  useEffect(() => {
+    const element = workspacePromoRef.current;
+    if (!element || typeof IntersectionObserver === 'undefined') { setWorkspacePromoVisible(true); return; }
+    const observer = new IntersectionObserver(([entry]) => {
+      if (entry.isIntersecting) { setWorkspacePromoVisible(true); observer.disconnect(); }
+    }, { threshold: 0.12 });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
 
   useEffect(() => {
     const refreshAcademicCourses = () => setAcademicCourses(storageService.getAcademicProfile(profile.id)?.courses || []);
@@ -503,6 +517,7 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans transition-colors duration-200 relative selection:bg-cyan-500 selection:text-slate-950">
+      <LiquidMotionLayer />
       
       {/* Dynamic Background: Ambient Glow & Particles Layer */}
       {ambientParticles && (
@@ -564,7 +579,7 @@ export default function App() {
             />
 
             {/* Cozy Study Zone Hero Section */}
-            <div className="relative rounded-3xl overflow-hidden border border-slate-800 bg-slate-900/90 p-6 sm:p-8 shadow-xl">
+            <div className="nexora-liquid-surface relative rounded-3xl overflow-hidden border border-slate-800 bg-slate-900/90 p-6 sm:p-8 shadow-xl">
               <div className="relative z-10 max-w-2xl space-y-3">
                 <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
                   <span className="px-2.5 py-0.5 rounded-full bg-cyan-500/10 text-cyan-300 border border-cyan-500/30 font-semibold tracking-wider uppercase">
@@ -619,6 +634,32 @@ export default function App() {
                   className="w-full h-full object-cover"
                 />
                 <div className="absolute inset-0 bg-gradient-to-r from-slate-900 via-transparent to-transparent" />
+              </div>
+            </div>
+
+            <div ref={workspacePromoRef} className={`rounded-3xl border border-cyan-500/20 bg-gradient-to-br from-cyan-950/35 via-slate-900/90 to-indigo-950/30 p-6 shadow-xl transition-all duration-500 sm:p-8 motion-reduce:transition-none ${workspacePromoVisible ? 'translate-y-0 opacity-100' : 'translate-y-4 opacity-0'}`}>
+              <div className="flex flex-col items-start justify-between gap-5 md:flex-row md:items-center">
+                <div className="max-w-2xl space-y-2">
+                  <span className="text-[10px] font-bold uppercase tracking-[0.2em] text-cyan-300">A calmer way to study</span>
+                  <h2 className="text-2xl font-black tracking-tight text-white sm:text-3xl">Your Study Space, Your Way.</h2>
+                  <p className="text-sm leading-relaxed text-slate-300">Read, write, code, draw, and learn — all in one connected workspace.</p>
+                  <div className="flex flex-wrap gap-2 pt-2">
+                    <button onClick={() => setCurrentTab('meet')} className="rounded-lg border border-slate-700 bg-slate-950/50 px-3 py-2 text-[11px] font-semibold text-slate-300 hover:border-cyan-500/30 hover:text-cyan-200">Open Smart Board</button>
+                    <button onClick={() => setCurrentTab('coding-lab')} className="rounded-lg border border-slate-700 bg-slate-950/50 px-3 py-2 text-[11px] font-semibold text-slate-300 hover:border-cyan-500/30 hover:text-cyan-200">Open Coding Environment</button>
+                    <button onClick={() => { setCurrentTab('study'); setStudySubTab('document'); }} className="rounded-lg border border-slate-700 bg-slate-950/50 px-3 py-2 text-[11px] font-semibold text-slate-300 hover:border-cyan-500/30 hover:text-cyan-200">Open documents</button>
+                  </div>
+                </div>
+                <a href="/study-workspace" onClick={(event) => { if (event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) { event.preventDefault(); setCurrentTab('study-workspace'); } }} className="group relative isolate inline-flex shrink-0 items-center gap-2 overflow-hidden rounded-xl bg-gradient-to-r from-cyan-400 via-sky-400 to-indigo-400 px-5 py-3 text-sm font-bold text-slate-950 shadow-lg shadow-cyan-500/20 transition duration-300 hover:-translate-y-1 hover:shadow-xl hover:shadow-cyan-500/30 active:translate-y-0 motion-safe:animate-[pulse_3s_ease-in-out_infinite] motion-reduce:animate-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-cyan-300">
+                  <span aria-hidden="true" className="pointer-events-none absolute inset-y-0 left-0 z-0 w-1/3 -translate-x-[150%] -skew-x-12 bg-white/35 blur-sm transition-transform duration-700 group-hover:translate-x-[450%] motion-reduce:transition-none" />
+                  <FolderOpen className="relative z-10 h-4 w-4 transition-transform duration-300 group-hover:scale-110 motion-reduce:transition-none" />
+                  <span className="relative z-10">Open My Workspace</span>
+                  <ChevronRight className="relative z-10 h-4 w-4 transition-transform duration-300 group-hover:translate-x-1 motion-reduce:transition-none" />
+                </a>
+              </div>
+              <div aria-hidden="true" className="mt-6 hidden grid-cols-3 gap-3 md:grid">
+                <div className="rounded-xl border border-slate-700/70 bg-slate-950/50 p-3"><div className="mb-3 h-2 w-20 rounded bg-cyan-400/50"/><div className="space-y-2"><div className="h-2 rounded bg-slate-700"/><div className="h-2 w-4/5 rounded bg-slate-800"/><div className="h-16 rounded-lg border border-slate-800 bg-white/5"/></div></div>
+                <div className="rounded-xl border border-slate-700/70 bg-slate-950/50 p-3"><div className="mb-3 flex gap-1"><i className="h-2 w-8 rounded bg-cyan-400/50"/><i className="h-2 w-8 rounded bg-slate-700"/><i className="h-2 w-8 rounded bg-slate-700"/></div><div className="grid h-24 grid-cols-4 gap-1">{Array.from({ length: 12 }, (_, index) => <i key={index} className="rounded bg-indigo-400/10"/>)}</div></div>
+                <div className="rounded-xl border border-slate-700/70 bg-slate-950/50 p-3"><div className="mb-3 h-2 w-16 rounded bg-violet-400/50"/><div className="space-y-2 font-mono text-[9px] text-slate-500"><p><span className="text-cyan-300">const</span> focus = true;</p><p><span className="text-indigo-300">study</span>(materials);</p><p className="mt-4 h-2 w-2/3 rounded bg-slate-800"/></div></div>
               </div>
             </div>
 
@@ -712,6 +753,8 @@ export default function App() {
             />
           </div>
         )}
+
+        {currentTab === 'study-workspace' && <StudyWorkspace profile={profile} theme={theme} onSignIn={() => setIsAuthModalOpen(true)} />}
 
         {/* ==================== 3. STUDY AI TAB ==================== */}
         {currentTab === 'study' && (

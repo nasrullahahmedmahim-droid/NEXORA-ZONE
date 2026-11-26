@@ -20,6 +20,7 @@ export interface AiNotesRequest {
   topic: string;
   format: 'revision' | 'detailed' | 'bullet' | 'definitions' | 'formula' | 'tables' | 'exam';
   sourceText?: string;
+  sourceDocumentId?: string;
   academicContext?: StudyAiContext;
 }
 
@@ -41,6 +42,7 @@ export interface AiMcqRequest {
   difficulty: 'easy' | 'medium' | 'hard';
   count: number;
   sourceText?: string;
+  sourceDocumentId?: string;
   sourceType?: string;
   questionTypes?: string[];
   academicContext?: StudyAiContext;
@@ -61,6 +63,81 @@ export interface RagQueryRequest {
   academicContext?: StudyAiContext;
   depth?: 'quick' | 'normal' | 'detailed' | 'deep' | 'exam' | 'critical';
 }
+
+export interface PersistentStudyJob {
+  id: string;
+  module: 'notes' | 'flashcards' | 'exam' | 'mistake_drill';
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+  stage: string;
+  progress: number;
+  retry_count: number;
+  error_detail?: string | null;
+  provider?: string;
+  result_data?: any;
+  input_data?: Record<string, any>;
+  document_ids?: string[];
+  created_at: string;
+  updated_at: string;
+  completed_at?: string;
+  idempotency_key?: string;
+}
+
+async function persistentJob<T>(module: PersistentStudyJob['module'], input: Record<string, unknown>, onProgress?: (message: string) => void): Promise<T | null> {
+  if (!supabase) return null;
+  const { data: { session } } = await supabase.auth.getSession();
+  if (!session?.access_token) return null;
+  const headers = { Authorization: `Bearer ${session.access_token}`, 'Content-Type': 'application/json' };
+  const createdResponse = await fetch('/api/study-ai/jobs', {
+    method: 'POST', headers,
+    body: JSON.stringify({ module, input, idempotencyKey: crypto.randomUUID() })
+  });
+  const created = await createdResponse.json().catch(() => ({}));
+  if (!createdResponse.ok || !created.jobId) throw new Error(created.error || `Could not start persistent ${module} generation (${createdResponse.status}).`);
+  let delay = 900;
+  while (true) {
+    const { data: { session: currentSession } } = await supabase.auth.getSession();
+    if (!currentSession?.access_token) throw new Error('Your sign-in session expired while Study AI was working. Sign in again to retrieve the saved job result.');
+    const response = await fetch(`/api/study-ai/jobs/${encodeURIComponent(created.jobId)}`, { headers: { Authorization: `Bearer ${currentSession.access_token}` } });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok || !payload.job) throw new Error(payload.error || 'Study AI job status could not be retrieved.');
+    const job = payload.job as PersistentStudyJob;
+    onProgress?.(job.status === 'queued' ? 'Waiting for a Study AI worker…' : `${job.stage.replace(/_/g, ' ')}${job.progress > 0 ? ` · ${job.progress}%` : ''}`);
+    if (job.status === 'completed') return job.result_data as T;
+    if (job.status === 'failed') throw new Error(job.error_detail || 'Study AI generation failed. Retry the failed job from its activity status.');
+    if (job.status === 'cancelled') throw new Error('Study AI generation was cancelled.');
+    await new Promise((resolve) => window.setTimeout(resolve, delay));
+    delay = Math.min(5000, Math.round(delay * 1.35));
+  }
+}
+
+export const studyJobService = {
+  async list(module?: PersistentStudyJob['module']): Promise<PersistentStudyJob[]> {
+    if (!supabase) return [];
+    const { data: { session } } = await supabase.auth.getSession();
+    if (!session?.access_token) return [];
+    const query = module ? `?module=${encodeURIComponent(module)}` : '';
+    const response = await fetch(`/api/study-ai/jobs${query}`, { headers: { Authorization: `Bearer ${session.access_token}` } });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(payload.error || 'Study AI job history could not be retrieved.');
+    return Array.isArray(payload.jobs) ? payload.jobs : [];
+  },
+  async retry(jobId: string): Promise<void> {
+    if (!supabase) throw new Error('Sign in to retry a Study AI job.');
+    const { data: { session } } = await supabase.auth.getSession();
+    if (!session?.access_token) throw new Error('Sign in to retry a Study AI job.');
+    const response = await fetch(`/api/study-ai/jobs/${encodeURIComponent(jobId)}/retry`, { method: 'POST', headers: { Authorization: `Bearer ${session.access_token}` } });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(payload.error || 'Study AI job could not be retried.');
+  },
+  async cancel(jobId: string): Promise<void> {
+    if (!supabase) throw new Error('Sign in to cancel a Study AI job.');
+    const { data: { session } } = await supabase.auth.getSession();
+    if (!session?.access_token) throw new Error('Sign in to cancel a Study AI job.');
+    const response = await fetch(`/api/study-ai/jobs/${encodeURIComponent(jobId)}/cancel`, { method: 'POST', headers: { Authorization: `Bearer ${session.access_token}` } });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(payload.error || 'Study AI job could not be cancelled.');
+  }
+};
 
 export interface OrChatMessage {
   role: 'system' | 'user' | 'assistant';
@@ -102,7 +179,7 @@ export const apiService = {
     return response;
   },
 
-  async persistStudyDocument(document: DocumentItem, fileBase64: string, mimeType: string): Promise<{ documentId: string; status: string } | null> {
+  async persistStudyDocument(document: DocumentItem, fileBase64: string, mimeType: string): Promise<{ documentId: string; status: string; pageCount?: number; pages?: DocumentItem['pages']; parsedStructure?: DocumentItem['parsedStructure'] } | null> {
     const { data } = await supabase?.auth.getSession() || { data: { session: null } };
     const token = data.session?.access_token;
     if (!token) return null;
@@ -312,6 +389,11 @@ export const apiService = {
       throw new Error('The document contains too little readable text to make reliable flashcards. Review its extraction first.');
     }
     const total = Math.max(1, Math.min(500, Math.floor(params.count || 25)));
+    const persistent = await persistentJob<{ cards: any[] }>('flashcards', {
+      subject: params.subject, topic: params.topic, count: total, sourceText: cleanedSource, deckName: params.deckName,
+      sourceDocumentIds: params.sourceDocumentId ? [params.sourceDocumentId] : [], academicContext: params.academicContext
+    }, params.onProgress);
+    if (persistent) return persistent.cards;
     const cards: any[] = [];
     const batchSize = 20;
     for (let offset = 0; offset < total; offset += batchSize) {
@@ -338,6 +420,8 @@ export const apiService = {
 
   // 5. AI Notes Generator
   async generateNotes(params: AiNotesRequest): Promise<string> {
+    const persistent = await persistentJob<{ content: string }>('notes', { ...params, sourceDocumentIds: params.sourceDocumentId ? [params.sourceDocumentId] : [] });
+    if (persistent?.content) return persistent.content;
     const res = await fetch('/api/ai/notes', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(params)
     });
@@ -349,6 +433,8 @@ export const apiService = {
 
   // 6. AI MCQ & Exam Generator
   async generateMcqs(params: AiMcqRequest): Promise<MCQQuestion[]> {
+    const persistent = await persistentJob<{ questions: MCQQuestion[] }>('exam', { ...params, sourceDocumentIds: params.sourceDocumentId ? [params.sourceDocumentId] : [] });
+    if (persistent?.questions?.length) return persistent.questions;
     const res = await fetch('/api/ai/mcqs', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(params)
     });
@@ -365,6 +451,8 @@ export const apiService = {
     subject?: string;
   }): Promise<any[]> {
     try {
+      const persistent = await persistentJob<{ remediationQuestions: any[] }>('mistake_drill', params as unknown as Record<string, unknown>);
+      if (persistent) return persistent.remediationQuestions || [];
       const res = await fetch('/api/ai/remediate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -520,35 +608,59 @@ export const apiService = {
 
   // 10. Multiplayer Chess & Quiz Rooms
   async createChessRoom(hostId: string, hostName: string, customCode?: string) {
-    const res = await fetch('/api/rooms/chess/create', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ hostId, hostName, customCode })
-    });
-    return res.json();
+    void hostId; void hostName; void customCode;
+    const session = (await supabase?.auth.getSession())?.data.session;
+    if (!session?.access_token) throw new Error('Sign in to create an online chess room.');
+    const res = await fetch('/api/chess/rooms', { method: 'POST', headers: { Authorization: `Bearer ${session.access_token}` } });
+    const payload = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(payload.error || 'Chess room could not be created.');
+    return { ...payload, room: { ...payload.room, code: payload.room?.room_code } };
   },
 
   async joinChessRoom(code: string, guestId: string, guestName: string) {
-    const res = await fetch('/api/rooms/chess/join', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ code, guestId, guestName })
-    });
-    return res.json();
+    void guestId; void guestName;
+    const session = (await supabase?.auth.getSession())?.data.session;
+    if (!session?.access_token) throw new Error('Sign in to join an online chess room.');
+    const res = await fetch('/api/chess/rooms/join', { method: 'POST', headers: { Authorization: `Bearer ${session.access_token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ code }) });
+    const payload = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(payload.error || 'Chess room could not be joined.');
+    return { ...payload, room: { ...payload.room, code: payload.room?.room_code } };
   },
 
   async getChessRoom(code: string) {
-    const res = await fetch(`/api/rooms/chess/${encodeURIComponent(code)}`);
-    return res.json();
+    const session = (await supabase?.auth.getSession())?.data.session;
+    if (!session?.access_token) throw new Error('Sign in to retrieve this chess room.');
+    const res = await fetch(`/api/chess/rooms/${encodeURIComponent(code)}`, { headers: { Authorization: `Bearer ${session.access_token}` } });
+    const payload = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(payload.error || 'Chess room could not be retrieved.');
+    return { ...payload, room: { ...payload.room, code: payload.room?.room_code } };
   },
 
   async sendChessMove(code: string, from: string, to: string, promotion: string = 'q') {
-    const res = await fetch(`/api/rooms/chess/${encodeURIComponent(code)}/move`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ from, to, promotion })
-    });
-    return res.json();
+    const session = (await supabase?.auth.getSession())?.data.session;
+    if (!session?.access_token) throw new Error('Sign in to move in this chess room.');
+    const res = await fetch(`/api/chess/rooms/${encodeURIComponent(code)}/move`, { method: 'POST', headers: { Authorization: `Bearer ${session.access_token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ from, to, promotion }) });
+    const payload = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(payload.error || 'Chess move could not be saved.');
+    return payload;
+  },
+
+  async respondToChessChallenge(gameId: string, accept: boolean) {
+    const session = (await supabase?.auth.getSession())?.data.session;
+    if (!session?.access_token) throw new Error('Sign in to respond to a chess challenge.');
+    const res = await fetch(`/api/chess/games/${encodeURIComponent(gameId)}/respond`, { method: 'POST', headers: { Authorization: `Bearer ${session.access_token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ accept }) });
+    const payload = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(payload.error || 'Chess challenge could not be updated.');
+    return payload.game;
+  },
+
+  async sendFriendChessMove(gameId: string, from: string, to: string, promotion: string = 'q') {
+    const session = (await supabase?.auth.getSession())?.data.session;
+    if (!session?.access_token) throw new Error('Sign in to move in this chess game.');
+    const res = await fetch(`/api/chess/games/${encodeURIComponent(gameId)}/move`, { method: 'POST', headers: { Authorization: `Bearer ${session.access_token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ from, to, promotion }) });
+    const payload = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(payload.error || 'Chess move could not be saved.');
+    return payload.game;
   },
 
   async createQuizRoom(hostId: string, hostName: string, category: string, questions: Array<{ id?: string; question: string; options: string[]; correctOptionIndex: number; explanation: string; subject: string; topic?: string; difficulty: string }>) {

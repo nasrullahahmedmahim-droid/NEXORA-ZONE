@@ -9,6 +9,8 @@ import { learningIntelligence } from '../../services/learningIntelligence';
 import { getStudyAiContext } from '../../services/studyAiContext';
 import { MaterialSavePanel } from './MaterialSavePanel';
 import { formatFlashcardExport, studyMaterialFilename } from '../../services/studyMaterialExport';
+import { StudyJobActivity, useStudyJobs } from '../../services/useStudyJobs';
+import type { PersistentStudyJob } from '../../services/api';
 import { scheduleSm2 } from '../../services/nali';
 import {
   Layers,
@@ -55,6 +57,20 @@ export const FlashcardsDeck: React.FC = () => {
   const [documents, setDocuments] = useState<DocumentItem[]>(storageService.getDocuments());
   const [generationError, setGenerationError] = useState('');
   const [lastGeneratedDeck, setLastGeneratedDeck] = useState<{ id: string; title: string; cards: Flashcard[] } | null>(null);
+  const studyJobs = useStudyJobs('flashcards', (job: PersistentStudyJob) => {
+    const generated = job.result_data?.cards;
+    if (!Array.isArray(generated) || !generated.length) return;
+    const restored = generated as Flashcard[];
+    setCards((current) => {
+      const existing = new Set(current.map((card) => card.id));
+      const additions = restored.filter((card) => !existing.has(card.id));
+      if (!additions.length) return current;
+      const next = [...additions, ...current];
+      storageService.saveFlashcards(next);
+      return next;
+    });
+    setLastGeneratedDeck({ id: job.id, title: `${String(job.input_data?.topic || job.input_data?.deckName || 'Study')} Flashcards`, cards: restored });
+  });
 
   // Filter cards by deck and SM-2 status
   const now = new Date();
@@ -318,6 +334,7 @@ export const FlashcardsDeck: React.FC = () => {
           </div>
         </div>
         {isGenerating && <p role="status" className="text-xs text-cyan-200">{generationProgress || 'Preparing complete document coverage…'}</p>}
+        <StudyJobActivity jobs={studyJobs.jobs} error={studyJobs.error} retry={studyJobs.retry} cancel={studyJobs.cancel} />
       </div>
 
       {lastGeneratedDeck && <MaterialSavePanel key={lastGeneratedDeck.id} idempotencyKey={lastGeneratedDeck.id} title={lastGeneratedDeck.title} subject={topic || 'Uploaded material'} category="Flashcards" description={`Generated a ${lastGeneratedDeck.cards.length}-card flashcard deck for ${topic || 'the selected source'}.`} fileName={studyMaterialFilename(lastGeneratedDeck.title, 'Flashcards')} mimeType="text/plain; charset=utf-8" content={formatFlashcardExport({ title: lastGeneratedDeck.title, subject: topic || 'Uploaded material', cards: lastGeneratedDeck.cards })} />}

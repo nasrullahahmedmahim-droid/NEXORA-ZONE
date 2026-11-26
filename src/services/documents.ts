@@ -112,24 +112,30 @@ export const documentService = {
       return { document: synced, duplicate: true };
     }
 
-    onProgress?.('extracting');
-    const doc = await apiService.parseDocument({
-      fileName: file.name,
-      fileType: file.name.split('.').pop() || '',
-      fileBase64: base64,
-      studentId
-    });
-
-    // Tag with hash + owner for dedupe/isolation
-    doc.parsedStructure = { ...(doc.parsedStructure || { headings: [] }), contentHash: hash } as any;
-    doc.studentId = studentId || doc.studentId;
-
-    onProgress?.('saving');
-    const persisted = await apiService.persistStudyDocument(doc, base64, file.type || 'application/octet-stream');
+    const scaffold: DocumentItem = {
+      id: crypto.randomUUID(), studentId, name: file.name, size: file.size, type: file.name.split('.').pop() || '',
+      mimeType: file.type || 'application/octet-stream', pageCount: 0, pages: [], extractedText: '', uploadedAt: new Date().toISOString(),
+      parsedStructure: { headings: [] }
+    };
+    // Authenticated users let the owner-scoped server check the content hash
+    // before extraction. It returns cached pages or performs extraction once.
+    onProgress?.('checking existing document');
+    const persisted = await apiService.persistStudyDocument(scaffold, base64, file.type || 'application/octet-stream');
+    let doc: DocumentItem;
     if (persisted) {
-      doc.id = persisted.documentId;
-      doc.parsedStructure = { ...(doc.parsedStructure || { headings: [] }), extractionStatus: persisted.status as any, cloudIndexed: true } as any;
+      const pages = Array.isArray(persisted.pages) ? persisted.pages : [];
+      doc = {
+        ...scaffold, id: persisted.documentId, pageCount: persisted.pageCount || pages.length || 1, pages,
+        extractedText: pages.map((page) => page.text).filter(Boolean).join('\n\n'),
+        parsedStructure: { ...(persisted.parsedStructure || { headings: [] }), extractionStatus: persisted.status as any, cloudIndexed: true }
+      };
+    } else {
+      onProgress?.('extracting');
+      doc = await apiService.parseDocument({ fileName: file.name, fileType: scaffold.type, fileBase64: base64, studentId });
+      doc.studentId = studentId || doc.studentId;
     }
+    // Tag with hash + owner for local duplicate detection and account isolation.
+    doc.parsedStructure = { ...(doc.parsedStructure || { headings: [] }), contentHash: hash } as any;
 
     // Persist (update if same id)
     const docs = storageService.getDocuments().filter((d) => d.id !== doc.id);

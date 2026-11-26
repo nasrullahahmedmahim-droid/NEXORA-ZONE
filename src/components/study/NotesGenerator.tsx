@@ -8,6 +8,8 @@ import { learningIntelligence } from '../../services/learningIntelligence';
 import { getStudyAiContext } from '../../services/studyAiContext';
 import { MaterialSavePanel } from './MaterialSavePanel';
 import { markdownToReadableText, studyMaterialFilename } from '../../services/studyMaterialExport';
+import { StudyJobActivity, useStudyJobs } from '../../services/useStudyJobs';
+import type { PersistentStudyJob } from '../../services/api';
 import {
   FileText,
   Plus,
@@ -46,6 +48,26 @@ export const NotesGenerator: React.FC = () => {
   const [documents, setDocuments] = useState<DocumentItem[]>(storageService.getDocuments());
   const [generationError, setGenerationError] = useState('');
   const selectedNote = notes.find((n) => n.id === selectedNoteId) || notes[0];
+  const studyJobs = useStudyJobs('notes', (job: PersistentStudyJob) => {
+    const content = job.result_data?.content;
+    if (typeof content !== 'string' || !content.trim()) return;
+    const input = job.input_data || {};
+    const noteTopic = String(input.topic || 'Uploaded chapter');
+    const restored: StudyNote = {
+      id: job.id, title: `${noteTopic} (${String(input.format || 'detailed').toUpperCase()})`,
+      subject: String(input.subject || 'Uploaded material'), topic: noteTopic,
+      format: (input.format || 'detailed') as NoteFormat, content,
+      createdAt: job.created_at, updatedAt: job.completed_at || job.updated_at,
+      sourceDocumentId: Array.isArray(job.document_ids) ? job.document_ids[0] : undefined
+    };
+    setNotes((current) => {
+      if (current.some((note) => note.id === restored.id)) return current;
+      const next = [restored, ...current];
+      storageService.saveNotes(next);
+      return next;
+    });
+    setSelectedNoteId(job.id);
+  });
 
   const handleGenerate = async () => {
     if ((!topic.trim() && !selectedDocId) || isGenerating) {
@@ -70,6 +92,7 @@ export const NotesGenerator: React.FC = () => {
         topic: noteTopic,
         format,
         sourceText: sourceText || undefined,
+        sourceDocumentId: sourceDoc?.id,
         academicContext
       });
 
@@ -263,6 +286,7 @@ export const NotesGenerator: React.FC = () => {
           </div>
         </div>
 
+        <StudyJobActivity jobs={studyJobs.jobs} error={studyJobs.error} retry={studyJobs.retry} cancel={studyJobs.cancel} />
         {generationError && <p role="alert" className="text-sm text-rose-300">{generationError}</p>}
         {isGenerating && <p role="status" className="text-xs text-cyan-200">Creating {format === 'formula' ? 'a formula sheet with symbol explanations' : format === 'tables' ? 'structured comparison tables' : format === 'definitions' ? 'a glossary of source terms' : `${format} notes`} from the selected source…</p>}
         {/* Generator Inputs Strip */}

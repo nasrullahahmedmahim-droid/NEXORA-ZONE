@@ -4,7 +4,6 @@ import path from 'path';
 import { readFile } from 'fs/promises';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, Type } from '@google/genai';
-import { Chess } from 'chess.js';
 import mammoth from 'mammoth';
 import { visibleAssistantText } from './src/services/aiStream';
 import { extractPptxSlides, extractXlsxSheets, extractPdfPages, extractDocxSections, ExtractedDocumentPage } from './src/services/documentExtractors';
@@ -19,6 +18,8 @@ import {
 } from './src/server/aiProviders';
 import { parseAcademicDocument } from './src/server/documentIntelligence';
 import { retrieveHybridPassages } from './src/server/ragRetrieval';
+import { createStudyJobRouter, startStudyJobWorker, type StudyJob } from './src/server/studyJobs';
+import { createChessRouter } from './src/server/chessRoutes';
 
 dotenv.config();
 
@@ -36,6 +37,7 @@ app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 // Authenticated classroom lifecycle and LiveKit token endpoints. The router
 // verifies every Supabase bearer token and authorizes membership server-side.
 app.use('/api/classrooms', createClassroomRouter());
+app.use('/api/chess', createChessRouter());
 
 // Shared AI credentials need a server-enforced backstop. Do not key this limit
 // from client-supplied user IDs, which visitors can change in the request body.
@@ -66,6 +68,49 @@ app.use('/api/ai', limitAiRequests);
 app.use('/api/or', limitAiRequests);
 app.use('/api/study-ai', limitAiRequests);
 app.use('/api/study-ai', createStudyAiRouter());
+app.use('/api/study-ai/jobs', createStudyJobRouter(async (job: StudyJob, context) => {
+  const endpoint: Record<string, string> = {
+    notes: '/api/ai/notes', flashcards: '/api/ai/flashcards', exam: '/api/ai/mcqs', mistake_drill: '/api/ai/remediate'
+  };
+  const target = endpoint[job.module];
+  if (!target) throw new Error('Unsupported Study AI job type.');
+  const input = { ...job.input_data } as Record<string, any>;
+  if (job.module !== 'flashcards') {
+    await context.checkpoint(job.result_data, 'generating', 0);
+    const response = await fetch(`http://127.0.0.1:${PORT}${target}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-NEXORA-Study-Job': job.id }, body: JSON.stringify(input)
+    });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(result?.error || `Study AI generation failed (${response.status}).`);
+    await context.checkpoint(result, 'saving', 90);
+    return { result, provider: result?.provider };
+  }
+
+  const count = Math.max(1, Math.min(500, Math.floor(Number(input.count) || 25)));
+  const previous = Array.isArray((job.result_data as any)?.cards) ? (job.result_data as any).cards : [];
+  const cards = [...previous];
+  let providerUsed = (job.result_data as any)?.provider as string | undefined;
+  const batchSize = 20;
+  for (let offset = cards.length; offset < count; offset += batchSize) {
+    if (await context.isCancelled()) throw new Error('This Study AI job was cancelled.');
+    const batchCount = Math.min(batchSize, count - offset);
+    const response = await fetch(`http://127.0.0.1:${PORT}${target}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-NEXORA-Study-Job': job.id },
+      body: JSON.stringify({ ...input, count: batchCount, excludeFronts: [...(input.excludeFronts || []), ...cards.map((card: any) => card.front).slice(-100)] })
+    });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok || !Array.isArray(result.cards) || result.cards.length !== batchCount) throw new Error(result?.error || `Flashcard batch ${Math.floor(offset / batchSize) + 1} failed validation.`);
+    cards.push(...result.cards);
+    providerUsed = result.provider || providerUsed;
+    const progress = Math.floor(cards.length / count * 90);
+    await context.checkpoint({ cards, provider: providerUsed, count }, 'generating', progress);
+  }
+  const unique = new Set(cards.map((card: any) => String(card.front || '').toLowerCase().replace(/\W+/g, ' ').trim()));
+  if (cards.length !== count || unique.size !== cards.length) throw new Error('Flashcard generation returned duplicates or an incomplete deck. Retry the failed job.');
+  const result = { cards, provider: providerUsed, count };
+  await context.checkpoint(result, 'saving', 95);
+  return { result, provider: providerUsed };
+}));
 
 // ----------------------------------------------------
 // 1. GENUINE MULTIMODAL AI SERVICE (GEMINI 3.8 FLASH & CONFIGURABLE GROQ/OPENAI)
@@ -123,22 +168,6 @@ function academicContextPrompt(context: any): string {
 // ----------------------------------------------------
 // 3. MULTIPLAYER GAME ROOMS (CHESS & QUIZ BATTLE)
 // ----------------------------------------------------
-interface ChessRoom {
-  code: string;
-  hostId: string;
-  hostName: string;
-  guestId?: string;
-  guestName?: string;
-  fen: string;
-  history: string[];
-  turn: 'w' | 'b';
-  status: 'waiting' | 'in_progress' | 'checkmate' | 'draw';
-  lastMove?: any;
-  updatedAt: number;
-}
-
-const chessRooms = new Map<string, ChessRoom>();
-
 interface QuizRoom {
   code: string;
   category: string;
@@ -507,7 +536,7 @@ app.post('/api/ai/flashcards', async (req: Request, res: Response) => {
       const cardsOut: any[] = [];
       for (const job of jobs) {
         const allowedSourceReferences = Array.from(new Set(job.source.match(/\[Source:[^\]\r\n]+\]/g) || []));
-        const prompt = `Create exactly ${job.count} concise, high-quality flashcards for ${subject}${topic ? ` focused on ${topic}` : ''}. Academic context: ${academicContextPrompt(academicContext)}. This material is section ${job.part + 1} of ${job.total} equal-length sections spanning the COMPLETE uploaded document. Cover examinable concepts, definitions, mechanisms, formulas and examples. Ask one clear question per card, keep each answer self-contained, preserve mathematical notation, and do not add unsupported facts. For each card, include sourceReferences as an array copied exactly from the source labels that support it. Use only these allowed labels: ${allowedSourceReferences.join(' ; ') || 'No page labels were supplied; return an empty array.'} Do not invent locations. Do not repeat these already generated questions: ${[...excluded, ...cardsOut.map((c) => c.front.toLowerCase().trim())].slice(-120).join(' | ') || 'none'}. Return exactly ${job.count} items as a JSON array of objects with front, back, difficulty (easy|medium|hard), topic, and sourceReferences.\n\nCOMPLETE-SOURCE SECTION ${job.part + 1}/${job.total}:\n${job.source}`;
+        const prompt = `Create exactly ${job.count} concise, high-quality academic flashcards for ${subject}${topic ? ` focused on ${topic}` : ''}. Academic context: ${academicContextPrompt(academicContext)}. Treat this material as section ${job.part + 1} of ${job.total} sections spanning the uploaded document. Prioritize examinable concepts, definitions, mechanisms, formulas, theorems, algorithms, problem-solving methods, comparisons and worked examples. Ignore cover-page and document metadata: never ask about lecturer or author names, university or department names, copyright, file properties, or title-slide trivia unless the user explicitly made that the requested topic. Ask one clear question per card, keep each answer self-contained, preserve mathematical notation, and do not add unsupported facts. For each card, include sourceReferences as an array copied exactly from the source labels that support it. Use only these allowed labels: ${allowedSourceReferences.join(' ; ') || 'No page labels were supplied; return an empty array.'} Do not invent locations. Do not repeat these already generated questions: ${[...excluded, ...cardsOut.map((c) => c.front.toLowerCase().trim())].slice(-120).join(' | ') || 'none'}. Return exactly ${job.count} items as a JSON array of objects with front, back, difficulty (easy|medium|hard), topic, and sourceReferences.\n\nSOURCE SECTION ${job.part + 1}/${job.total}:\n${job.source}`;
         const generated = await generateOpenRouterText(prompt);
         const parsed = parseOpenRouterJsonArray(generated, ['cards', 'flashcards', 'items']);
         if (!Array.isArray(parsed)) throw new Error(`No cards were returned for source section ${job.part + 1}`);
@@ -872,76 +901,12 @@ app.post('/api/ai/roadmap', async (req: Request, res: Response) => {
   return res.status(503).json({ error: 'No AI provider is configured; no sample roadmap will be generated.' });
 });
 
-// ----------------------------------------------------
-// 13. MULTIPLAYER CHESS & QUIZ ROOMS
-// ----------------------------------------------------
-app.post('/api/rooms/chess/create', (req: Request, res: Response) => {
-  const { hostId, hostName, customCode } = req.body;
-  const code = (customCode || `CHESS-${Math.floor(100 + Math.random() * 900)}`).toUpperCase();
-
-  const game = new Chess();
-  const room: ChessRoom = {
-    code,
-    hostId: hostId || 'usr_host',
-    hostName: hostName || 'White Player',
-    fen: game.fen(),
-    history: [],
-    turn: 'w',
-    status: 'waiting',
-    updatedAt: Date.now()
-  };
-
-  chessRooms.set(code, room);
-  res.json({ success: true, room });
-});
-
-app.post('/api/rooms/chess/join', (req: Request, res: Response) => {
-  const { code, guestId, guestName } = req.body;
-  const room = chessRooms.get((code || '').toUpperCase());
-
-  if (!room) return res.status(404).json({ error: 'Chess room not found' });
-
-  if (!room.guestId && room.hostId !== guestId) {
-    room.guestId = guestId || 'usr_guest';
-    room.guestName = guestName || 'Black Player';
-    room.status = 'in_progress';
-    room.updatedAt = Date.now();
-  }
-
-  res.json({ success: true, room });
-});
-
-app.get('/api/rooms/chess/:code', (req: Request, res: Response) => {
-  const room = chessRooms.get(req.params.code.toUpperCase());
-  if (!room) return res.status(404).json({ error: 'Room not found' });
-  res.json({ room });
-});
-
-app.post('/api/rooms/chess/:code/move', (req: Request, res: Response) => {
-  const room = chessRooms.get(req.params.code.toUpperCase());
-  if (!room) return res.status(404).json({ error: 'Room not found' });
-
-  const { from, to, promotion = 'q' } = req.body;
-  const game = new Chess(room.fen);
-
-  try {
-    const move = game.move({ from, to, promotion });
-    if (!move) return res.status(400).json({ error: 'Illegal move' });
-
-    room.fen = game.fen();
-    room.history.push(move.san);
-    room.turn = game.turn();
-    room.lastMove = move;
-    room.updatedAt = Date.now();
-
-    if (game.isCheckmate()) room.status = 'checkmate';
-    else if (game.isDraw()) room.status = 'draw';
-    else room.status = 'in_progress';
-
-    res.json({ success: true, room });
-  } catch (err: any) {
-    res.status(400).json({ error: 'Illegal move execution', details: err?.message });
-  }
+// Chess room routes used to keep state in this process and trusted arbitrary
+// player IDs from the browser. The authenticated /api/chess router above is
+// now the only supported chess API; these old endpoints intentionally stay
+// closed for any stale clients.
+app.all('/api/rooms/chess/*', (_req: Request, res: Response) => {
+  res.status(410).json({ error: 'This chess endpoint is retired. Reload the app to use persistent authenticated games.' });
 });
 
 app.post('/api/rooms/quiz/create', (req: Request, res: Response) => {
@@ -1786,7 +1751,7 @@ app.get('/api/drive/oauth/callback', async (req: Request, res: Response) => {
     });
     try {
       const rootFolder = await findOrCreateDriveFolder(tokens.access_token, 'NEXORA');
-      for (const name of ['Notes','Flashcards','Exams','Cheat Sheets','Study Guides','Documents','Study Packs','Coding','Exports','Backups']) {
+      for (const name of ['AI Notes & Cheat Sheets','SM-2 Flashcards','Exam Arena','Mistake Drill','Docling & RAG','Study Library','ONLYOFFICE Documents','Exports']) {
         await findOrCreateDriveFolder(tokens.access_token, name, rootFolder);
       }
     } catch (folderError: any) { console.warn('Drive connected; folder setup will be completed on first save:', folderError?.message || 'Drive folder setup failed'); }
@@ -1898,8 +1863,20 @@ app.get('/api/drive/restore', async (req: Request, res: Response) => {
 
 // Drive-first generated study materials. Supabase stores searchable metadata and
 // upload state only; the content is sent directly to the user's private Drive.
-const STUDY_MATERIAL_CATEGORIES = new Set(['Notes','Flashcards','Exams','Cheat Sheets','Study Guides','Documents','Study Packs','Coding','Exports']);
+const STUDY_MATERIAL_CATEGORIES = new Set(['Notes','Flashcards','Exams','Cheat Sheets','Study Guides','Documents','Study Packs','Coding','Exports','Mistake Drill','Docling & RAG','Study Library','ONLYOFFICE Documents']);
 const STUDY_LIBRARY_MAX_BYTES = 20 * 1024 * 1024;
+const STUDY_DRIVE_FOLDERS: Record<string, string> = {
+  Notes: 'AI Notes & Cheat Sheets',
+  'Cheat Sheets': 'AI Notes & Cheat Sheets',
+  Flashcards: 'SM-2 Flashcards',
+  Exams: 'Exam Arena',
+  'Mistake Drill': 'Mistake Drill',
+  'Study Guides': 'Docling & RAG',
+  Documents: 'ONLYOFFICE Documents',
+  'Study Packs': 'Study Library',
+  'ONLYOFFICE Documents': 'ONLYOFFICE Documents',
+  'Docling & RAG': 'Docling & RAG'
+};
 
 async function saveStudyMaterialToDrive(userId: string, material: any, content: string): Promise<any> {
   const accessToken = await driveAccessToken(userId);
@@ -1911,7 +1888,13 @@ async function saveStudyMaterialToDrive(userId: string, material: any, content: 
     if (limit > 0 && limit - usage < bytes) throw Object.assign(new Error('Your Google Drive storage is full. NEXORA could not save this material to your Drive.'), { code: 'storageQuotaExceeded' });
   }
   const root = await findOrCreateDriveFolder(accessToken, 'NEXORA');
-  const folder = await findOrCreateDriveFolder(accessToken, material.category, root);
+  const moduleFolderName = STUDY_DRIVE_FOLDERS[material.category] || material.category;
+  let folder = await findOrCreateDriveFolder(accessToken, moduleFolderName, root);
+  const subject = String(material.subject || '').trim();
+  if (subject && !/^(uploaded material|general|study material)$/i.test(subject)
+    && ['AI Notes & Cheat Sheets', 'SM-2 Flashcards', 'Exam Arena'].includes(moduleFolderName)) {
+    folder = await findOrCreateDriveFolder(accessToken, subject.slice(0, 100), folder);
+  }
   let sessionUrl = existingJob?.session_url_encrypted ? decryptDriveToken(existingJob.session_url_encrypted) : '';
   if (!sessionUrl) {
     const uploadUrl = material.drive_file_id
@@ -2149,6 +2132,7 @@ async function startServer() {
 
   app.listen(PORT, () => {
     console.log(`NEXORA Server running on port ${PORT} [Mode: ${isDev ? 'Development' : 'Production'}]`);
+    startStudyJobWorker();
   });
 }
 

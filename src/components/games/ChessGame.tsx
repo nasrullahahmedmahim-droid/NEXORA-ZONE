@@ -16,6 +16,13 @@ interface ChessGameProps {
 
 type PlayMode = 'ai' | 'online_mp' | 'local_2p' | 'friends';
 
+function getSavedChessRoom() {
+  try {
+    const saved = JSON.parse(localStorage.getItem('nexora_online_chess_room') || 'null');
+    return saved && typeof saved.code === 'string' && (saved.color === 'w' || saved.color === 'b') ? saved as { code: string; color: 'w' | 'b' } : null;
+  } catch { return null; }
+}
+
 export const ChessGame: React.FC<ChessGameProps> = ({ onBackToGames, currentUser }) => {
   const [game, setGame] = useState<Chess>(new Chess());
   const [selectedSquare, setSelectedSquare] = useState<Square | null>(null);
@@ -29,10 +36,10 @@ export const ChessGame: React.FC<ChessGameProps> = ({ onBackToGames, currentUser
   const [capturedBlack, setCapturedBlack] = useState<string[]>([]);
 
   // Online Multiplayer State
-  const [roomCode, setRoomCode] = useState<string>('NEX-CHESS-101');
+  const [roomCode, setRoomCode] = useState<string>(() => getSavedChessRoom()?.code || '');
   const [inputCode, setInputCode] = useState<string>('');
-  const [myColor, setMyColor] = useState<'w' | 'b'>('w');
-  const [isRoomJoined, setIsRoomJoined] = useState<boolean>(false);
+  const [myColor, setMyColor] = useState<'w' | 'b'>(() => getSavedChessRoom()?.color || 'w');
+  const [isRoomJoined, setIsRoomJoined] = useState<boolean>(() => Boolean(getSavedChessRoom()));
   const [opponentName, setOpponentName] = useState<string>('Waiting for opponent...');
   const [copiedCode, setCopiedCode] = useState<boolean>(false);
   const [friendGames, setFriendGames] = useState<FriendChessGame[]>([]);
@@ -41,6 +48,7 @@ export const ChessGame: React.FC<ChessGameProps> = ({ onBackToGames, currentUser
   const [activeFriendGameId, setActiveFriendGameId] = useState('');
   const [friendBusy, setFriendBusy] = useState(false);
   const [friendError, setFriendError] = useState('');
+  const [onlineError, setOnlineError] = useState('');
   const pollTimerRef = useRef<any>(null);
 
   const profile = storageService.getProfile();
@@ -175,6 +183,7 @@ export const ChessGame: React.FC<ChessGameProps> = ({ onBackToGames, currentUser
         return;
       }
 
+      const previousFen = game.fen();
       try {
         const move = game.move({
           from: selectedSquare,
@@ -197,17 +206,26 @@ export const ChessGame: React.FC<ChessGameProps> = ({ onBackToGames, currentUser
 
           // If online MP, broadcast move to server
           if (mode === 'online_mp') {
-            apiService.sendChessMove(roomCode, selectedSquare, square, 'q');
+            try {
+              const saved = await apiService.sendChessMove(roomCode, selectedSquare, square, 'q');
+              const authoritative = new Chess(saved.game.fen);
+              setGame(authoritative);
+              refreshGameState(authoritative);
+              setOnlineError('');
+            } catch (error) {
+              const restored = new Chess(previousFen);
+              setGame(restored);
+              refreshGameState(restored);
+              setOnlineError(error instanceof Error ? error.message : 'Move could not be synchronized.');
+            }
           } else if (mode === 'friends' && activeFriendGame?.status === 'active') {
             try {
-              const finished = game.isGameOver();
-              const winnerId = finished && game.isCheckmate() ? (move.color === 'w' ? currentUser.id : activeFriendGame.host_id === currentUser.id ? activeFriendGame.guest_id : activeFriendGame.host_id) : null;
-              await chessMultiplayer.update(activeFriendGame.id, {
-                fen: game.fen(), pgn: game.pgn(), turn: game.turn(),
-                status: finished ? 'finished' : 'active', winner_id: winnerId
-              });
+              await chessMultiplayer.move(activeFriendGame.id, selectedSquare, square, 'q');
               void refreshFriendGames();
             } catch (error) {
+              const restored = new Chess(previousFen);
+              setGame(restored);
+              refreshGameState(restored);
               setFriendError(error instanceof Error ? error.message : 'Move could not be synced.');
             }
           } else if (mode === 'ai' && !game.isGameOver() && game.turn() === 'b') {
@@ -248,30 +266,37 @@ export const ChessGame: React.FC<ChessGameProps> = ({ onBackToGames, currentUser
 
   // Online Room Operations
   const handleCreateRoom = async () => {
-    const res = await apiService.createChessRoom(profile.id, `${profile.displayName} (White)`);
-    if (res && res.room) {
-      setRoomCode(res.room.code);
-      setMyColor('w');
-      setIsRoomJoined(true);
-      setOpponentName('Waiting for opponent to join...');
-      restartGame();
-    }
+    setOnlineError('');
+    try {
+      const res = await apiService.createChessRoom(profile.id, `${profile.displayName} (White)`);
+      if (res?.room) {
+        setRoomCode(res.room.code);
+        setMyColor('w');
+        setIsRoomJoined(true);
+        localStorage.setItem('nexora_online_chess_room', JSON.stringify({ code: res.room.code, color: 'w' }));
+        setOpponentName('Waiting for opponent to join...');
+        restartGame();
+      }
+    } catch (error) { setOnlineError(error instanceof Error ? error.message : 'Chess room could not be created.'); }
   };
 
   const handleJoinRoom = async (codeToJoin: string) => {
     const code = (codeToJoin || inputCode).trim().toUpperCase();
     if (!code) return;
-
-    const res = await apiService.joinChessRoom(code, profile.id, `${profile.displayName} (Black)`);
-    if (res && res.room) {
-      setRoomCode(res.room.code);
-      setMyColor('b');
-      setIsRoomJoined(true);
-      setOpponentName(res.room.hostName || 'White Host');
-      const g = new Chess(res.room.fen);
-      setGame(g);
-      refreshGameState(g);
-    }
+    setOnlineError('');
+    try {
+      const res = await apiService.joinChessRoom(code, profile.id, `${profile.displayName} (Black)`);
+      if (res?.room) {
+        setRoomCode(res.room.code);
+        setMyColor('b');
+        setIsRoomJoined(true);
+        localStorage.setItem('nexora_online_chess_room', JSON.stringify({ code: res.room.code, color: 'b' }));
+        setOpponentName(res.room.hostName || 'White Host');
+        const g = new Chess(res.room.fen);
+        setGame(g);
+        refreshGameState(g);
+      }
+    } catch (error) { setOnlineError(error instanceof Error ? error.message : 'Chess room could not be joined.'); }
   };
 
   const challengeFriend = async () => {
@@ -459,6 +484,7 @@ export const ChessGame: React.FC<ChessGameProps> = ({ onBackToGames, currentUser
               New Room
             </button>
           </div>
+          {onlineError && <p role="alert" className="basis-full rounded-lg border border-rose-500/30 bg-rose-950/40 p-2 text-xs text-rose-200">{onlineError}</p>}
         </div>
       )}
 

@@ -1,4 +1,5 @@
 import { supabase } from './supabase';
+import { apiService } from './api';
 
 export interface FriendChessGame {
   id: string;
@@ -35,8 +36,11 @@ export const chessMultiplayer = {
     return data as FriendChessGame;
   },
   async update(gameId: string, patch: Partial<Pick<FriendChessGame, 'status' | 'fen' | 'pgn' | 'turn' | 'winner_id'>>): Promise<void> {
-    const { error } = await client().from('nexora_chess_games').update({ ...patch, updated_at: new Date().toISOString() }).eq('id', gameId);
-    if (error) throw error;
+    if (patch.status !== 'active' && patch.status !== 'declined') throw new Error('Chess game state can only be updated by a validated server move.');
+    await apiService.respondToChessChallenge(gameId, patch.status === 'active');
+  },
+  async move(gameId: string, from: string, to: string, promotion = 'q'): Promise<FriendChessGame> {
+    return apiService.sendFriendChessMove(gameId, from, to, promotion) as Promise<FriendChessGame>;
   },
   subscribe(userId: string, onChange: () => void) {
     const channel = client().channel(`nexora-chess-${userId}`)

@@ -389,12 +389,22 @@ router.post('/documents', async (req: UserRequest, res: Response) => {
     if (!convCheck.ok) return res.status(convCheck.status).json({ error: convCheck.error });
   }
 
-  const { data: existing, error: lookupError } = await db
+  let existing: any = null;
+  let lookupError: any = null;
+  ({ data: existing, error: lookupError } = await db
     .from('study_ai_documents')
-    .select('id,original_filename,mime_type,file_size,extraction_status,extraction_version,page_count')
+    .select('id,original_filename,mime_type,file_size,extraction_status,extraction_version,page_count,pages_data,extraction_report')
     .eq('user_id', userId)
     .eq('checksum', checksum)
-    .maybeSingle();
+    .maybeSingle());
+
+  if (lookupError && isMissingV2RelationOrColumn(lookupError)) {
+    const legacyLookup = await db.from('study_ai_documents')
+      .select('id,original_filename,mime_type,file_size,extraction_status,extraction_version,page_count')
+      .eq('user_id', userId).eq('checksum', checksum).maybeSingle();
+    existing = legacyLookup.data;
+    lookupError = legacyLookup.error;
+  }
 
   if (lookupError) {
     return res.status(503).json({ error: studyAiSchemaSetupMessage(lookupError) || `Could not check document status: ${lookupError.message}` });
@@ -403,6 +413,11 @@ router.post('/documents', async (req: UserRequest, res: Response) => {
   // Parse on server if pages weren't supplied or if an existing record used an older extractor version
   let parsedPages: any[] = Array.isArray(document.pages) ? document.pages : [];
   let parsedStructure = document.parsedStructure || {};
+  const existingIsCurrent = Boolean(existing && Number(existing.extraction_version || 1) >= CURRENT_EXTRACTION_VERSION && existing.extraction_status !== 'failed');
+  if (!parsedPages.length && existingIsCurrent && Array.isArray(existing.pages_data) && existing.pages_data.length) {
+    parsedPages = existing.pages_data;
+    parsedStructure = { ...parsedStructure, extractionVersion: existing.extraction_version, report: existing.extraction_report || {}, extractionStatus: existing.extraction_status };
+  }
   const needsServerParse =
     !parsedPages.length ||
     !existing ||

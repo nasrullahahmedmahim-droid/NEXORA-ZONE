@@ -25,6 +25,8 @@ import { learningIntelligence } from '../../services/learningIntelligence';
 import { getStudyAiContext } from '../../services/studyAiContext';
 import { MaterialSavePanel } from './MaterialSavePanel';
 import { formatExamExport, studyMaterialFilename } from '../../services/studyMaterialExport';
+import { StudyJobActivity, useStudyJobs } from '../../services/useStudyJobs';
+import type { PersistentStudyJob } from '../../services/api';
 
 export const McqPractice: React.FC = () => {
   const selectedSubject = 'Uploaded material';
@@ -52,9 +54,25 @@ export const McqPractice: React.FC = () => {
   const [examHistory, setExamHistory] = useState<ExamAttempt[]>(storageService.getExams());
   const [generationError, setGenerationError] = useState('');
   const [generatedExamId, setGeneratedExamId] = useState('');
+  const [recoveredExamReady, setRecoveredExamReady] = useState(false);
 
   const [documents, setDocuments] = useState<DocumentItem[]>(storageService.getDocuments());
   const currentQuestion = activeQuestions[currentIndex];
+  const studyJobs = useStudyJobs('exam', (job: PersistentStudyJob) => {
+    const questions = job.result_data?.questions;
+    if (!Array.isArray(questions) || !questions.length) return;
+    setActiveQuestions(questions);
+    setGeneratedExamId(job.id);
+    setCurrentIndex(0);
+    setSelectedAnswers({});
+    setIsSubmitted(false);
+    setTimerActive(false);
+    setRecoveredExamReady(true);
+  });
+  const drillJobs = useStudyJobs('mistake_drill', (job: PersistentStudyJob) => {
+    const questions = job.result_data?.remediationQuestions;
+    if (Array.isArray(questions)) setRemediationQuestions(questions);
+  });
 
   // Countdown timer effect
   useEffect(() => {
@@ -95,6 +113,7 @@ export const McqPractice: React.FC = () => {
         difficulty,
         count: questionCount,
         sourceText: sourceText || undefined,
+        sourceDocumentId: sourceDoc?.id,
         academicContext: getStudyAiContext(examTopic)
       });
 
@@ -106,6 +125,7 @@ export const McqPractice: React.FC = () => {
       setSelectedAnswers({});
       setIsSubmitted(false);
       setIsStarted(true);
+    setRecoveredExamReady(false);
       setTimeLeft(questionCount * 75); // 75 seconds per question
       setTimerActive(true);
       setRemediationQuestions([]);
@@ -142,7 +162,7 @@ export const McqPractice: React.FC = () => {
         eventType: 'question_attempted', module: 'exam', topicId: t, relatedResourceId: q.id,
         metadata: { difficulty: q.difficulty, answered: selectedAnswers[idx] !== undefined }
       });
-      learningIntelligence.recordEvent({
+      if (selectedAnswers[idx] !== undefined) learningIntelligence.recordEvent({
         studentId: storageService.getProfile().id,
         eventType: isCorrect ? 'question_correct' : 'question_incorrect',
         module: 'exam', topicId: t, relatedResourceId: q.id,
@@ -151,7 +171,7 @@ export const McqPractice: React.FC = () => {
       if (isCorrect) {
         correctCount++;
         strongMap[t] = (strongMap[t] || 0) + 1;
-      } else {
+      } else if (selectedAnswers[idx] !== undefined) {
         weakMap[t] = (weakMap[t] || 0) + 1;
         mistakes.push({
           question: q.question,
@@ -257,6 +277,12 @@ export const McqPractice: React.FC = () => {
         </div>
 
         {generationError && <p role="alert" className="text-sm text-rose-300">{generationError}</p>}
+        <StudyJobActivity jobs={studyJobs.jobs} error={studyJobs.error} retry={studyJobs.retry} cancel={studyJobs.cancel} />
+        <StudyJobActivity jobs={drillJobs.jobs} error={drillJobs.error} retry={drillJobs.retry} cancel={drillJobs.cancel} />
+        {recoveredExamReady && !isStarted && <div className="rounded-xl border border-cyan-500/30 bg-cyan-950/20 p-4 text-sm text-cyan-100">
+          <p>A generated exam was restored from your Study AI history. Its previous answers and timer were not stored; start a new attempt when you are ready.</p>
+          <button onClick={() => { setCurrentIndex(0); setSelectedAnswers({}); setIsSubmitted(false); setTimeLeft(activeQuestions.length * 75); setTimerActive(true); setIsStarted(true); setRecoveredExamReady(false); }} className="mt-3 rounded-lg bg-cyan-500 px-4 py-2 font-bold text-slate-950">Start restored exam</button>
+        </div>}
         {/* Configuration Controls */}
         {!isStarted && (
           <div className="p-4 rounded-2xl bg-slate-950/60 border border-slate-800/80 flex flex-wrap items-center justify-between gap-3 text-xs">

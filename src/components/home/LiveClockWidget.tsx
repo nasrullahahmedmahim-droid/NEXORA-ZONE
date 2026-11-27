@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { Clock, Globe, Sparkles, Moon, Sun, Sunrise, Sunset, Sliders } from 'lucide-react';
+import { useLiveClockNow } from '../../services/useLiveClockNow';
 
 interface LiveClockProps {
   timeZone?: string;
@@ -16,7 +17,7 @@ export const LiveClockWidget: React.FC<LiveClockProps> = ({
   showGreeting = true,
   className = ''
 }) => {
-  const [now, setNow] = useState<Date>(new Date());
+  const now = useLiveClockNow();
   const [is24Hour, setIs24Hour] = useState<boolean>(initial24Hour);
   const [currentTimeZone, setCurrentTimeZone] = useState<string>(timeZone);
   const [clockMode, setClockMode] = useState<'digital' | 'circular'>('circular');
@@ -24,13 +25,6 @@ export const LiveClockWidget: React.FC<LiveClockProps> = ({
   useEffect(() => {
     setCurrentTimeZone(timeZone);
   }, [timeZone]);
-
-  useEffect(() => {
-    const timer = setInterval(() => {
-      setNow(new Date());
-    }, 1000);
-    return () => clearInterval(timer);
-  }, []);
 
   // Format parts according to selected time zone
   const timeData = useMemo(() => {

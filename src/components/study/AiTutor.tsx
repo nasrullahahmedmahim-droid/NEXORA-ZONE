@@ -536,7 +536,7 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
   };
 
   return (
-    <div className="bg-slate-900/90 border border-slate-800 rounded-3xl flex flex-col h-[740px] shadow-xl overflow-hidden backdrop-blur-md">
+    <div className="bg-slate-900/90 border border-slate-800 rounded-3xl flex min-h-[30rem] h-[min(82dvh,740px)] min-w-0 flex-col shadow-xl overflow-hidden backdrop-blur-md">
       
       {/* Top Header Bar */}
       <div className="p-4 border-b border-slate-800 bg-slate-950/70 flex flex-wrap items-center justify-between gap-3">

@@ -1,14 +1,17 @@
 import React, { useState } from 'react';
 import { UserProfile, Course, StudySession } from '../../types';
 import { storageService } from '../../services/storage';
+import { useProgressMetrics } from '../../services/useProgressMetrics';
 import { User, Mail, GraduationCap, Building2, BookOpen, Flame, Award, BarChart3, TrendingUp, Save, Edit3, LogOut, Sun, Moon } from 'lucide-react';
 
 interface ProfileViewProps {
   profile: UserProfile;
   courses: Course[];
   sessions: StudySession[];
+  timeZone: string;
   onUpdateProfile: (updated: UserProfile) => void;
   onSignOut: () => void;
+  onOpenStudents: () => void;
   theme: 'dark' | 'light';
   onToggleTheme: () => void;
 }
@@ -17,8 +20,10 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   profile,
   courses,
   sessions,
+  timeZone,
   onUpdateProfile,
   onSignOut,
+  onOpenStudents,
   theme,
   onToggleTheme
 }) => {
@@ -32,7 +37,9 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const [avatarUrl, setAvatarUrl] = useState<string>(profile.avatarUrl);
 
   const enrolledCourses = courses.filter((c) => c.isEnrolled);
-  const totalStudyHours = (profile.stats.totalStudyMinutes / 60).toFixed(1);
+  const progress = useProgressMetrics(profile.id, sessions, timeZone);
+  const metrics = progress.snapshot.metrics;
+  const totalStudyHours = (metrics.totalStudyMinutes / 60).toFixed(1);
 
   const handleSave = () => {
     const normalizedStudentId = studentId.trim();
@@ -62,6 +69,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 
   return (
     <div className="space-y-8 max-w-5xl mx-auto">
+      <div className="flex justify-end"><button type="button" onClick={onOpenStudents} className={`inline-flex items-center gap-2 rounded-xl border px-4 py-2.5 text-xs font-bold transition ${theme === 'light' ? 'border-cyan-600/30 bg-cyan-50 text-cyan-800 hover:bg-cyan-100' : 'border-cyan-500/30 bg-cyan-500/10 text-cyan-300 hover:border-cyan-400/60 hover:bg-cyan-500/20'}`}><User className="h-4 w-4" />Other Students</button></div>
       
       {/* Top Profile Card */}
       <div className="bg-slate-900/90 border border-slate-800 rounded-2xl p-6 sm:p-8 shadow-sm relative overflow-hidden">
@@ -190,6 +198,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       </div>
 
       {/* Verified Academic & Gaming Statistics */}
+      {progress.error && <div role="status" className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-2 text-xs text-amber-200"><span>Cloud progress is temporarily unavailable. Showing this device’s saved activity: {progress.error}</span><button onClick={progress.retry} disabled={progress.loading} className="rounded-lg border border-amber-200/40 px-3 py-1.5 font-bold text-amber-100 disabled:opacity-50">{progress.loading ? 'Retrying…' : 'Retry cloud sync'}</button></div>}
+      {progress.loading && <div role="status" className="text-xs text-slate-400">Syncing progress with your NEXORA account…</div>}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
         <div className="p-4 bg-slate-900/90 border border-slate-800 rounded-2xl">
           <div className="flex items-center justify-between text-xs text-slate-400">
@@ -199,7 +209,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           <div className="mt-2 text-2xl font-bold font-mono text-white tabular-nums">
             {totalStudyHours} <span className="text-xs font-normal text-slate-400">hrs</span>
           </div>
-          <div className="text-[11px] text-slate-400 mt-1">{sessions.length} logged sessions</div>
+          <div className="text-[11px] text-slate-400 mt-1">{metrics.loggedStudySessions} saved focus sessions</div>
         </div>
 
         <div className="p-4 bg-slate-900/90 border border-slate-800 rounded-2xl">
@@ -208,9 +218,9 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             <Flame className="w-4 h-4 text-amber-500" />
           </div>
           <div className="mt-2 text-2xl font-bold font-mono text-white tabular-nums">
-            {profile.stats.studyStreakDays} <span className="text-xs font-normal text-slate-400">days</span>
+            {metrics.currentStreak} <span className="text-xs font-normal text-slate-400">days</span>
           </div>
-          <div className="text-[11px] text-slate-400 mt-1">Active daily commitment</div>
+          <div className="text-[11px] text-slate-400 mt-1">10+ focus minutes/day · longest {metrics.longestStreak} days</div>
         </div>
 
         <div className="p-4 bg-slate-900/90 border border-slate-800 rounded-2xl">
@@ -219,27 +229,35 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             <Award className="w-4 h-4 text-indigo-400" />
           </div>
           <div className="mt-2 text-2xl font-bold font-mono text-white tabular-nums">
-            {profile.stats.bestQuizScore}%
+            {metrics.bestQuizPercent === null ? '—' : `${Math.round(metrics.bestQuizPercent)}%`}
           </div>
-          <div className="text-[11px] text-slate-400 mt-1">{profile.stats.quizzesCompleted} quizzes completed</div>
+          <div className="text-[11px] text-slate-400 mt-1">{metrics.completedQuizzes} completed · avg {metrics.averageQuizPercent === null ? '—' : `${Math.round(metrics.averageQuizPercent)}%`}</div>
         </div>
 
         <div className="p-4 bg-slate-900/90 border border-slate-800 rounded-2xl">
           <div className="flex items-center justify-between text-xs text-slate-400">
-            <span>Chess ELO</span>
+            <span>Chess rating</span>
             <BarChart3 className="w-4 h-4 text-emerald-400" />
           </div>
           <div className="mt-2 text-2xl font-bold font-mono text-white tabular-nums">
-            {profile.stats.chessRating}
+            Unrated
           </div>
-          <div className="text-[11px] text-slate-400 mt-1">{profile.stats.chessWins} victories recorded</div>
+          <div className="text-[11px] text-slate-400 mt-1">No rated match history is stored</div>
         </div>
+      </div>
+
+      <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+        <div className="p-3 bg-slate-900/80 border border-slate-800 rounded-xl"><div className="text-[11px] text-slate-400">Flashcards reviewed</div><div className="mt-1 text-lg font-bold text-white">{progress.snapshot.flashcards.totalReviewed}</div></div>
+        <div className="p-3 bg-slate-900/80 border border-slate-800 rounded-xl"><div className="text-[11px] text-slate-400">Review accuracy</div><div className="mt-1 text-lg font-bold text-white">{progress.snapshot.flashcards.totalReviewed ? `${Math.round(progress.snapshot.flashcards.correctReviews / progress.snapshot.flashcards.totalReviewed * 100)}%` : '—'}</div></div>
+        <div className="p-3 bg-slate-900/80 border border-slate-800 rounded-xl"><div className="text-[11px] text-slate-400">Review consistency</div><div className="mt-1 text-lg font-bold text-white">{progress.snapshot.flashcards.totalReviewed ? `${progress.snapshot.flashcards.reviewDays30}/30 days` : '—'}</div></div>
+        <div className="p-3 bg-slate-900/80 border border-slate-800 rounded-xl"><div className="text-[11px] text-slate-400">Flashcards due</div><div className="mt-1 text-lg font-bold text-white">{progress.snapshot.flashcards.due ?? '—'} <span className="text-xs font-normal text-slate-500">({progress.snapshot.flashcards.overdue ?? 0} overdue)</span></div></div>
+        <div className="p-3 bg-slate-900/80 border border-slate-800 rounded-xl"><div className="text-[11px] text-slate-400">QBank papers completed</div><div className="mt-1 text-lg font-bold text-white">{progress.snapshot.cloudBacked ? progress.snapshot.qbank.completedPapers : '—'}</div></div>
       </div>
 
       {/* Enrolled Courses Overview */}
       <div className="bg-slate-900/90 border border-slate-800 rounded-2xl p-6">
         <h3 className="font-bold text-slate-100 text-base mb-4">Enrolled Study Plan ({enrolledCourses.length})</h3>
-        <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3">
+        {enrolledCourses.length === 0 ? <p className="text-sm text-slate-400">No courses are enrolled yet. Add courses in Syllabus Tracker to build your study plan.</p> : <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3">
           {enrolledCourses.map((c) => (
             <div key={c.id} className="p-3.5 bg-slate-950/60 border border-slate-800 rounded-xl space-y-1">
               <div className="flex items-center justify-between text-xs">
@@ -250,7 +268,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               <div className="text-[11px] text-slate-400">{c.semester} · {c.category}</div>
             </div>
           ))}
-        </div>
+        </div>}
       </div>
 
       {/* Account Preferences & Sign Out */}

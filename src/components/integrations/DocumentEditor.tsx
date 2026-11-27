@@ -482,8 +482,8 @@ By applying Case 2 of the Master Theorem, $T(N) = \\Theta(N \\log N)$.
 
       {/* ONLYOFFICE Document Server Config Modal */}
       {showServerModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-md animate-in fade-in duration-150">
-          <div className="w-full max-w-md rounded-3xl border border-slate-800 bg-slate-900 p-6 space-y-4 shadow-2xl">
+        <div className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto p-3 [padding-top:max(.75rem,env(safe-area-inset-top))] [padding-bottom:max(.75rem,env(safe-area-inset-bottom))] bg-slate-950/80 backdrop-blur-md animate-in fade-in duration-150">
+          <div className="my-auto max-h-[calc(100dvh-1.5rem)] w-full max-w-md overflow-y-auto overscroll-contain rounded-3xl border border-slate-800 bg-slate-900 p-4 text-slate-100 shadow-2xl sm:p-6">
             <h3 className="font-bold text-white text-base">ONLYOFFICE Community Server Config</h3>
             <p className="text-xs text-slate-300 leading-relaxed">
               If your university or institution hosts a dedicated ONLYOFFICE Document Server, enter its public API endpoint below to embed real-time co-authoring.

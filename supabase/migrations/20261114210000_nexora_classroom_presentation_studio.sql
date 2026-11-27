@@ -11,7 +11,7 @@ alter table public.nexora_classroom_presentations
 alter table public.nexora_classroom_presentations
   add constraint nexora_classroom_presentations_smartboard_check check ((mode = 'smartboard' and board_id is not null) or mode <> 'smartboard');
 alter table public.nexora_classroom_presentations
-  add column if not exists code_state jsonb not null default '{"language":"python","source":"print(\"Hello, classroom!\")\\n","stdin":"","stdout":"","stderr":"","status":"READY","diagnostics":""}'::jsonb,
+  add column if not exists code_state jsonb not null default '{"language":"python","source":"print(\"Hello, classroom!\")\n","stdin":"","stdout":"","stderr":"","status":"READY","diagnostics":""}'::jsonb,
   add column if not exists code_version bigint not null default 0 check (code_version >= 0);
 do $$ begin
   if not exists (select 1 from pg_constraint where conname = 'nexora_classroom_presentations_code_state_check' and conrelid = 'public.nexora_classroom_presentations'::regclass) then

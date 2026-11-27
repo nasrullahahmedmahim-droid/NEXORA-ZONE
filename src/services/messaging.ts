@@ -2,6 +2,15 @@ import { Conversation, MessageItem, UserProfile } from '../types';
 import { supabase } from './supabase';
 
 export interface DiscoveredStudent { userId: string; displayName: string; avatarUrl?: string }
+export interface DirectoryStudent extends DiscoveredStudent { registrationId: string; department: string; semester: string; university: string; email: string }
+export interface StudentDirectoryPreferences {
+  avatarVisible: boolean;
+  fullNameVisible: boolean;
+  registrationIdVisible: boolean;
+  departmentVisible: boolean;
+  semesterVisible: boolean;
+  universityVisible: boolean;
+}
 
 function requireSupabase() {
   if (!supabase) throw new Error('Messaging needs the Supabase project configured.');
@@ -38,6 +47,47 @@ const toMessage = (row: any, senderName = 'Student', senderAvatar = ''): Message
 });
 
 export const messagingService = {
+  async getMyDirectoryPreferences(): Promise<StudentDirectoryPreferences> {
+    const client = requireSupabase();
+    return directoryRequest<StudentDirectoryPreferences>('/preferences');
+  },
+
+  async setMyDirectoryPreferences(preferences: StudentDirectoryPreferences): Promise<void> {
+    await directoryRequest('/preferences', { method: 'PUT', body: JSON.stringify({ preferences }) });
+  },
+
+  async publishMyDirectoryProfile(profile: UserProfile): Promise<void> {
+    const client = requireSupabase();
+    const userId = await authUserId();
+    if (profile.id !== userId) throw new Error('The signed-in account does not match the active profile.');
+    const user = await client.auth.getUser();
+    const { error } = await client.from('nexora_messaging_profiles').upsert({
+      user_id: userId,
+      display_name: profile.displayName.trim().slice(0, 100),
+      avatar_url: profile.avatarUrl || user.data.user?.user_metadata?.avatar_url || user.data.user?.user_metadata?.picture || null
+    });
+    if (error) {
+      if (error.code === 'PGRST204' || /avatar_url|column/i.test(error.message || '')) throw new Error('Student directory profile setup is required. Apply the messaging profile migrations first.');
+      throw new Error(supabaseErrorMessage(error));
+    }
+  },
+
+  async searchStudentDirectory(query: string, offset = 0, limit = 24): Promise<DirectoryStudent[]> {
+    const normalized = query.trim();
+    if (normalized && normalized.length < 2) return [];
+    const result = await directoryRequest<{ students: any[] }>('', { query: { q: normalized, offset: String(offset), limit: String(limit) } });
+    return (result.students || []).map((row: any) => ({
+      userId: String(row.user_id),
+      displayName: String(row.full_name || ''),
+      avatarUrl: String(row.profile_image || ''),
+      registrationId: String(row.registration_id || ''),
+      department: String(row.department || ''),
+      semester: String(row.semester || ''),
+      university: String(row.university || ''),
+      email: String(row.gmail_address || '')
+    }));
+  },
+
   async publishMyProfile(profile: UserProfile): Promise<void> {
     const client = requireSupabase();
     const userId = await authUserId();
@@ -205,3 +255,18 @@ export const messagingService = {
     return () => { void client.removeChannel(channel); };
   }
 };
+
+async function directoryRequest<T>(path: string, init: RequestInit & { query?: Record<string, string> } = {}): Promise<T> {
+  const client = requireSupabase();
+  const { data: sessionData, error: sessionError } = await client.auth.getSession();
+  const token = sessionData.session?.access_token;
+  if (sessionError || !token) throw new Error('Sign in to use the student directory.');
+  const query = init.query ? `?${new URLSearchParams(init.query)}` : '';
+  const response = await fetch(`/api/student-directory${path}${query}`, {
+    ...init,
+    headers: { Authorization: `Bearer ${token}`, ...(init.body ? { 'Content-Type': 'application/json' } : {}), ...init.headers }
+  });
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(body.error || 'Could not connect to the student directory.');
+  return (body.preferences ?? body) as T;
+}

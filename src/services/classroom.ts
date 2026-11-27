@@ -15,12 +15,11 @@ export interface ScreenAnnotation { id: string; tool: 'pen' | 'highlighter' | 'e
 export type ClassroomPresentationMode = 'meeting' | 'smartboard' | 'code' | 'screen';
 export type ClassroomBoardPermissionMode = 'teacher_only' | 'view_only' | 'collaborative';
 export function canEditPresentedBoard(mode: ClassroomBoardPermissionMode, role: ClassroomMember['role'], granted: boolean): boolean {
-  if (mode === 'view_only') return false;
-  if (mode === 'teacher_only') return role === 'host' || role === 'teacher';
-  return role === 'host' || role === 'teacher' || granted;
+  if (role === 'host' || role === 'teacher') return true;
+  return mode === 'collaborative' && granted;
 }
-export interface ClassroomCodeState { language: 'c' | 'cpp' | 'python'; source: string; stdin: string; stdout: string; stderr: string; status: string; diagnostics: string }
-export const DEFAULT_CLASSROOM_CODE: ClassroomCodeState = { language: 'python', source: 'print("Hello, classroom!")\n', stdin: '', stdout: '', stderr: '', status: 'READY', diagnostics: '' };
+export interface ClassroomCodeState { language: 'c' | 'cpp' | 'python'; source: string; stdin: string; stdout: string; stderr: string; status: string; diagnostics: string; ai_enabled?: boolean }
+export const DEFAULT_CLASSROOM_CODE: ClassroomCodeState = { language: 'python', source: 'print("Hello, classroom!")\n', stdin: '', stdout: '', stderr: '', status: 'READY', diagnostics: '', ai_enabled: false };
 export interface ClassroomDetails {
   classroom: ClassroomRecord;
   membership: ClassroomMember;

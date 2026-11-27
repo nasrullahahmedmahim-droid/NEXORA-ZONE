@@ -62,6 +62,7 @@ import { TypingSpeedGame } from './components/games/TypingSpeedGame';
 // Messages, Profile & About
 import { RealMessagesView as MessagesView } from './components/messages/RealMessagesView';
 import { ProfileView } from './components/profile/ProfileView';
+import { StudentDirectory } from './components/profile/StudentDirectory';
 import { AboutView } from './components/about/AboutView';
 
 // DIU Ecosystem: Question Bank, Routine & Student Dashboard
@@ -101,6 +102,8 @@ export default function App() {
     displayName: 'Guest Student'
   }));
   const [unreadMessages, setUnreadMessages] = useState(0);
+  const [messageTargetUserId, setMessageTargetUserId] = useState('');
+  const handleMessageTargetHandled = useCallback(() => setMessageTargetUserId(''), []);
   useEffect(() => {
     if (profile.id === 'guest') { setUnreadMessages(0); return; }
     let active = true;
@@ -539,7 +542,7 @@ export default function App() {
   }, []);
 
   return (
-    <div className={`min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans transition-[padding,color] duration-300 motion-reduce:transition-none relative selection:bg-cyan-500 selection:text-slate-950 ${sidebarExpanded ? 'md:pl-64' : 'md:pl-[4.5rem]'} ${currentTab === 'study' && studySidebarWidth === 256 ? 'lg:pr-64' : currentTab === 'study' && studySidebarWidth === 64 ? 'lg:pr-16' : 'lg:pr-0'}`}>
+    <div className={`${currentTab === 'classroom' ? 'h-dvh overflow-hidden' : 'min-h-dvh'} min-w-0 w-full bg-slate-950 text-slate-100 flex flex-col font-sans transition-[padding,color] duration-300 motion-reduce:transition-none relative selection:bg-cyan-500 selection:text-slate-950 md:pl-[4.5rem] ${sidebarExpanded ? 'lg:pl-64' : 'lg:pl-[4.5rem]'} ${currentTab === 'study' && studySidebarWidth === 256 ? 'lg:pr-64' : currentTab === 'study' && studySidebarWidth === 64 ? 'lg:pr-16' : 'lg:pr-0'}`}>
       <LiquidMotionLayer />
       
       {/* Dynamic Background: Ambient Glow & Particles Layer */}
@@ -590,8 +593,8 @@ export default function App() {
       </div>}
 
       {/* Main Content Viewport */}
-      <main className="relative z-10 flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 md:py-8 space-y-8">
-        <EngagementTracker module={currentTab} />
+      <main className={`relative z-10 min-w-0 w-full ${currentTab === 'classroom' ? 'flex min-h-0 flex-1 flex-col overflow-hidden p-0' : 'nexora-content flex-1 space-y-8'}`}>
+        {currentTab !== 'classroom' && <EngagementTracker module={currentTab} />}
         
         {/* ==================== 1. HOME TAB ==================== */}
         {currentTab === 'home' && (
@@ -737,7 +740,7 @@ export default function App() {
             <CurriculumPlanner userId={profile.id} />
 
             {/* Progress Overview Analytics */}
-            <ProgressOverview profile={profile} sessions={sessions} />
+            <ProgressOverview profile={profile} sessions={sessions} timeZone={timeZone} />
 
             {/* Personal Academic Tracker (real DIUQBank courses + paper progress) */}
             <AcademicOverview
@@ -771,6 +774,7 @@ export default function App() {
           <div className="animate-in fade-in duration-300">
             <StudentWorkspace
               profile={profile}
+              timeZone={timeZone}
               onNavigateTab={(tab, sub) => {
                 setCurrentTab(tab);
                 if (sub) setStudySubTab(sub as any);
@@ -803,9 +807,9 @@ export default function App() {
         )}
 
         {currentTab === 'coding-lab' && (
-          <div className="animate-in fade-in duration-300">
+          <div className="h-[calc(100dvh-8rem)] min-h-[540px] animate-in fade-in duration-300">
             <Suspense fallback={<div className="rounded-2xl border border-slate-800 bg-slate-900 p-6 text-sm text-slate-400">Opening Coding Lab…</div>}>
-              <CodingLabPage userId={profile.id} displayName={profile.displayName} />
+              <CodingLabPage userId={profile.id} displayName={profile.displayName} compactWorkspace />
             </Suspense>
           </div>
         )}
@@ -863,7 +867,7 @@ export default function App() {
         {/* ==================== 7. MESSAGES TAB ==================== */}
         {currentTab === 'messages' && (
           <div className="animate-in fade-in duration-300">
-            <MessagesView currentUser={profile} />
+            <MessagesView currentUser={profile} targetUserId={messageTargetUserId} onTargetHandled={handleMessageTargetHandled} />
           </div>
         )}
 
@@ -873,7 +877,7 @@ export default function App() {
           </Suspense>
         )}
 
-        {keepClassroomMounted && <div hidden={currentTab !== 'classroom'}><ClassroomErrorBoundary><Suspense fallback={<div className="mx-auto min-h-[50vh] max-w-5xl rounded-3xl border border-slate-800 bg-slate-900 p-8 text-sm text-slate-300">Opening NEXORA Live Classroom…</div>}><LiveClassroom profile={profile} theme={theme} onSignIn={() => setIsAuthModalOpen(true)} /></Suspense></ClassroomErrorBoundary></div>}
+        {keepClassroomMounted && <div hidden={currentTab !== 'classroom'} className={currentTab === 'classroom' ? 'min-h-0 flex-1' : ''}><ClassroomErrorBoundary><Suspense fallback={<div className="mx-auto min-h-[50vh] max-w-5xl rounded-3xl border border-slate-800 bg-slate-900 p-8 text-sm text-slate-300">Opening NEXORA Live Classroom…</div>}><LiveClassroom profile={profile} theme={theme} onSignIn={() => setIsAuthModalOpen(true)} timeZone={timeZone} is24Hour={is24Hour} /></Suspense></ClassroomErrorBoundary></div>}
 
         {/* ==================== 8. PROFILE TAB ==================== */}
         {currentTab === 'profile' && (
@@ -882,13 +886,17 @@ export default function App() {
               profile={profile}
               courses={courses}
               sessions={sessions}
+              timeZone={timeZone}
         onUpdateProfile={(updated) => setProfile(updated)}
               onSignOut={handleSignOut}
+              onOpenStudents={() => handleSelectTab('students')}
               theme={theme}
               onToggleTheme={toggleTheme}
             />
           </div>
         )}
+
+        {currentTab === 'students' && <div className="animate-in fade-in duration-300"><StudentDirectory profile={profile} theme={theme} onBack={() => handleSelectTab('profile')} onMessage={(userId) => { setMessageTargetUserId(userId); handleSelectTab('messages'); }} /></div>}
 
         {/* ==================== 9. ABOUT TAB ==================== */}
         {currentTab === 'about' && (
@@ -941,7 +949,7 @@ export default function App() {
       />
 
       {/* Footer */}
-      <Footer onSelectTab={handleSelectTab} />
+      {currentTab !== 'classroom' && <Footer onSelectTab={handleSelectTab} />}
 
     </div>
   );

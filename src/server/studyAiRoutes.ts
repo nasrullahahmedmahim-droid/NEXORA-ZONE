@@ -318,7 +318,13 @@ router.get('/documents', async (req: UserRequest, res: Response) => {
   }
 
   const docs = rows || [];
-  const docIds = docs.map((d) => d.id);
+  // `pages_data` is the canonical normalized document cache for current
+  // extractions. Fetch chunks only for legacy rows that need reconstruction;
+  // loading thousands of duplicate chunk bodies on every library open is
+  // unnecessary for documents that already have their page payload.
+  const docIds = docs
+    .filter((doc) => !Array.isArray(doc.pages_data) || doc.pages_data.length === 0)
+    .map((doc) => doc.id);
   const chunksByDoc = new Map<string, any[]>();
   if (docIds.length) {
     const { data: chunks } = await db

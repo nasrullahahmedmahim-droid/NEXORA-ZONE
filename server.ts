@@ -20,6 +20,7 @@ import { parseAcademicDocument } from './src/server/documentIntelligence';
 import { retrieveHybridPassages } from './src/server/ragRetrieval';
 import { createStudyJobRouter, startStudyJobWorker, type StudyJob } from './src/server/studyJobs';
 import { createChessRouter } from './src/server/chessRoutes';
+import { createStudentDirectoryRouter } from './src/server/studentDirectoryRoutes';
 
 dotenv.config();
 
@@ -38,6 +39,7 @@ app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 // verifies every Supabase bearer token and authorizes membership server-side.
 app.use('/api/classrooms', createClassroomRouter());
 app.use('/api/chess', createChessRouter());
+app.use('/api/student-directory', createStudentDirectoryRouter());
 
 // Shared AI credentials need a server-enforced backstop. Do not key this limit
 // from client-supplied user IDs, which visitors can change in the request body.
@@ -2069,11 +2071,12 @@ app.delete('/api/study-materials/:id', async (req: Request, res: Response) => {
 // VITE / STATIC MIDDLEWARE
 // ----------------------------------------------------
 app.post('/api/ai/coding-assist', async (req: Request, res: Response) => {
-  const { action, language, source, question = '', execution = null } = req.body || {};
+  const { action, language, source, question = '', execution = null, classroomId } = req.body || {};
   const allowedActions = new Set(['explain', 'debug', 'optimize', 'teach', 'tests', 'complexity', 'hints']);
   if (!allowedActions.has(action) || !['c', 'cpp', 'python'].includes(language)
     || typeof source !== 'string' || !source.trim() || source.length > 40_000
     || typeof question !== 'string' || question.length > 4_000
+    || (classroomId !== undefined && (typeof classroomId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(classroomId)))
     || (execution !== null && (typeof execution !== 'object' || JSON.stringify(execution).length > 8_000))) {
     return res.status(400).json({ error: 'Choose a supported Coding Lab action and provide code under 40 KB.' });
   }
@@ -2087,6 +2090,18 @@ app.post('/api/ai/coding-assist', async (req: Request, res: Response) => {
     hints: 'Give progressive learning hints only. Do not reveal a complete solution unless explicitly asked.'
   };
   try {
+    if (classroomId) {
+      const user = await verifiedDriveUser(req);
+      if (!user) return res.status(401).json({ error: 'Sign in again to use classroom AI.' });
+      const membership = await driveDb(`nexora_classroom_members?classroom_id=eq.${encodeURIComponent(classroomId)}&user_id=eq.${encodeURIComponent(user.id)}&left_at=is.null&select=user_id&limit=1`);
+      if (!membership?.length) return res.status(403).json({ error: 'You are not an active member of this classroom.' });
+      const classrooms = await driveDb(`nexora_classrooms?id=eq.${encodeURIComponent(classroomId)}&status=eq.active&select=id&limit=1`);
+      if (!classrooms?.length) return res.status(409).json({ error: 'This classroom session has ended.' });
+      const presentations = await driveDb(`nexora_classroom_presentations?classroom_id=eq.${encodeURIComponent(classroomId)}&select=mode,code_state&limit=1`);
+      const presentation = presentations?.[0];
+      if (presentation?.mode !== 'code') return res.status(409).json({ error: 'Classroom AI is only available while the Code Environment is active.' });
+      if (presentation.code_state?.ai_enabled !== true) return res.status(403).json({ error: 'The teacher has turned off AI for this classroom.' });
+    }
     const prompt = `You are NEXORA's coding mentor. The code has not necessarily been executed. Never say it compiled or passed unless the supplied execution record proves that. Be accurate about browser WASI limitations. Use clear Markdown, brief headings when useful, and fenced code blocks for code. Do not echo the source unless a correction requires a snippet.\n\nACTION: ${instructions[action]}\nLANGUAGE: ${language}\nSTUDENT REQUEST / COMPILER DIAGNOSTICS: ${question || '(none supplied)'}\n\nLATEST EXECUTION RECORD: ${execution ? JSON.stringify(execution) : '(none supplied)'}\n\nSOURCE CODE:\n<source-code language=\"${language}\">\n${source}\n</source-code>`;
     const answer = await generateOpenRouterText(prompt);
     return res.json({ answer });

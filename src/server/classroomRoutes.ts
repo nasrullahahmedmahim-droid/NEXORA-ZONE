@@ -307,13 +307,13 @@ router.patch('/:id/presentation', async (req: AuthenticatedRequest, res: Respons
     const mode = req.body?.mode;
     const boardId = typeof req.body?.boardId === 'string' ? req.body.boardId : null;
     const shareToken = typeof req.body?.shareToken === 'string' ? req.body.shareToken : null;
-    if (!['meeting', 'smartboard', 'code', 'screen'].includes(mode) || mode === 'smartboard' && (!boardId || !shareToken)) return res.status(400).json({ error: 'Choose a valid classroom presentation mode.' });
+    if (!['meeting', 'smartboard', 'code', 'screen'].includes(mode) || mode === 'smartboard' && !boardId) return res.status(400).json({ error: 'Choose a valid classroom presentation mode.' });
     if (mode === 'smartboard') {
       const { data: board, error: boardError } = await db.from('nexora_whiteboards')
-        .select('id,owner_id,share_token,share_enabled,share_can_edit').eq('id', boardId).maybeSingle();
+        .select('id,owner_id').eq('id', boardId).maybeSingle();
       if (boardError) throw new Error(boardError.message);
-      if (!board || board.owner_id !== req.classroomUser!.id || !board.share_enabled || board.share_can_edit || board.share_token !== shareToken) {
-        return res.status(403).json({ error: 'Present a board you own after enabling read-only sharing for it.' });
+      if (!board || board.owner_id !== req.classroomUser!.id) {
+        return res.status(403).json({ error: 'Only the owner of a saved Smart Board can present it in this classroom.' });
       }
     }
     const { data: previous, error: previousError } = await db.from('nexora_classroom_presentations')
@@ -353,18 +353,27 @@ router.patch('/:id/code', async (req: AuthenticatedRequest, res: Response) => {
   const db = ready(res); if (!db) return;
   const { language, source, stdin, stdout, stderr, status, diagnostics } = req.body || {};
   const expectedVersion = Number(req.body?.expectedVersion);
-  if (!['c', 'cpp', 'python'].includes(language) || typeof source !== 'string' || source.length > 40000 || typeof stdin !== 'string' || stdin.length > 10000 || typeof stdout !== 'string' || stdout.length > 32000 || typeof stderr !== 'string' || stderr.length > 32000 || typeof status !== 'string' || status.length > 40 || typeof diagnostics !== 'string' || diagnostics.length > 12000 || !Number.isSafeInteger(expectedVersion) || expectedVersion < 0) {
+  if (!['c', 'cpp', 'python'].includes(language) || typeof source !== 'string' || source.length > 40000 || typeof stdin !== 'string' || stdin.length > 10000 || typeof stdout !== 'string' || stdout.length > 32000 || typeof stderr !== 'string' || stderr.length > 32000 || typeof status !== 'string' || status.length > 40 || typeof diagnostics !== 'string' || diagnostics.length > 12000 || (req.body?.ai_enabled !== undefined && typeof req.body.ai_enabled !== 'boolean') || !Number.isSafeInteger(expectedVersion) || expectedVersion < 0) {
     return res.status(400).json({ error: 'The shared code state is invalid or too large.' });
   }
   try {
     const roomId = String(req.params.id); const userId = req.classroomUser!.id;
+    const { data: classroom, error: classroomError } = await db.from('nexora_classrooms').select('status').eq('id', roomId).maybeSingle();
+    if (classroomError) throw new Error(classroomError.message);
+    if (!classroom || classroom.status !== 'active') return res.status(409).json({ error: 'This classroom session has ended.' });
     const member = await getMembership(db, roomId, userId);
     if (!canManageClassroom(member, userId) && !member?.can_edit_code) return res.status(403).json({ error: 'Only the teacher or a participant granted code control may update shared code.' });
-    const { data: current, error: readError } = await db.from('nexora_classroom_presentations').select('mode,presenter_id,code_version').eq('classroom_id', roomId).maybeSingle();
+    const { data: current, error: readError } = await db.from('nexora_classroom_presentations').select('mode,presenter_id,code_version,code_state').eq('classroom_id', roomId).maybeSingle();
     if (readError) throw new Error(readError.message);
-    if (!current || current.mode !== 'code' || (current.presenter_id !== userId && !member?.can_edit_code)) return res.status(409).json({ error: 'Code changes are only accepted from the active presenter or a participant with code control.' });
+    if (!current || current.mode !== 'code' || (!canManageClassroom(member, userId) && current.presenter_id !== userId && !member?.can_edit_code)) return res.status(409).json({ error: 'Code changes are only accepted from a teacher, the active presenter, or a participant with code control.' });
     if (Number(current.code_version || 0) !== expectedVersion) return res.status(409).json({ error: 'The shared code changed elsewhere. Reload the latest version.' });
-    const code = { language, source, stdin, stdout, stderr, status, diagnostics };
+    const teacherControls = canManageClassroom(member, userId);
+    const previousCode = current.code_state && typeof current.code_state === 'object' ? current.code_state : {};
+    const requestedAiEnabled = req.body?.ai_enabled === true;
+    if (!teacherControls && (language !== previousCode.language || stdin !== (previousCode.stdin ?? '') || requestedAiEnabled !== (previousCode.ai_enabled === true))) {
+      return res.status(403).json({ error: 'Only a classroom teacher or host can change the shared language, program input, or AI availability.' });
+    }
+    const code = { language, source, stdin, stdout, stderr, status, diagnostics, ai_enabled: teacherControls ? req.body?.ai_enabled === true : previousCode.ai_enabled === true };
     const { data, error } = await db.from('nexora_classroom_presentations').update({ code_state: code, code_version: expectedVersion + 1, updated_at: new Date().toISOString() }).eq('classroom_id', roomId).eq('code_version', expectedVersion).select('code_state,code_version').maybeSingle();
     if (error) throw new Error(error.message);
     if (!data) return res.status(409).json({ error: 'The shared code changed elsewhere. Reload the latest version.' });

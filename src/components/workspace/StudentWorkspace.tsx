@@ -22,15 +22,18 @@ import {
 import { storageService } from '../../services/storage';
 import { UserProfile, DocumentItem, StudyNote, Flashcard, ExamAttempt, LearningRoadmap } from '../../types';
 import { learningIntelligence } from '../../services/learningIntelligence';
+import { useProgressMetrics } from '../../services/useProgressMetrics';
 
 interface StudentWorkspaceProps {
   profile: UserProfile;
+  timeZone?: string;
   onNavigateTab: (tab: string, sub?: string) => void;
   onOpenPdfReader?: (doc: DocumentItem) => void;
 }
 
 export const StudentWorkspace: React.FC<StudentWorkspaceProps> = ({
   profile,
+  timeZone: selectedTimeZone,
   onNavigateTab,
   onOpenPdfReader
 }) => {
@@ -50,15 +53,10 @@ export const StudentWorkspace: React.FC<StudentWorkspaceProps> = ({
   });
   const [isGeneratingRoadmap, setIsGeneratingRoadmap] = useState<boolean>(false);
   const studySessions = storageService.getStudySessions();
-  const totalStudyMinutes = studySessions.reduce((sum, item) => sum + Math.max(0, item.durationMinutes || 0), 0);
-  const studyDays = new Set(studySessions.map((item) => new Date(item.timestamp).toLocaleDateString()));
-  let studyStreakDays = 0;
-  for (let offset = 0; offset < 366; offset += 1) {
-    const day = new Date();
-    day.setDate(day.getDate() - offset);
-    if (!studyDays.has(day.toLocaleDateString())) break;
-    studyStreakDays += 1;
-  }
+  const timeZone = selectedTimeZone || Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+  const progress = useProgressMetrics(profile.id, studySessions, timeZone);
+  const studyStreakDays = progress.snapshot.metrics.currentStreak;
+  const totalStudyMinutes = progress.snapshot.metrics.totalStudyMinutes;
   const bestExamScore = exams.reduce<number | null>((best, exam) => best === null ? exam.percentage : Math.max(best, exam.percentage), null);
 
   useEffect(() => {

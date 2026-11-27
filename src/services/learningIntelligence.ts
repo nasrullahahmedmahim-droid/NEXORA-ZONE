@@ -6,7 +6,7 @@ import { storageService } from './storage';
 export type LearningEventType =
   | 'topic_started' | 'topic_completed' | 'topic_self_reported' | 'course_self_reported_complete' | 'document_opened' | 'document_studied'
   | 'question_attempted' | 'question_answered' | 'question_correct' | 'question_incorrect' | 'paper_solved'
-  | 'flashcard_reviewed' | 'flashcard_deck_generated' | 'note_generated' | 'ai_tutor_interaction' | 'study_session_started'
+  | 'flashcard_reviewed' | 'flashcard_deck_generated' | 'note_generated' | 'ai_tutor_interaction' | 'quiz_completed' | 'study_session_started'
   | 'study_session_paused' | 'study_session_resumed' | 'study_session_completed' | 'module_visit' | 'answer_feedback'
   | 'coding_attempt' | 'coding_test_result';
 
@@ -62,6 +62,8 @@ export type IntentionalStudySession = Omit<StudySession, 'courseId'> & {
   activityType: string;
   startedAt: string;
   endedAt?: string;
+  sourceDeviceId?: string;
+  timeZone?: string;
 };
 
 export interface RecommendationSignals {
@@ -91,7 +93,7 @@ const safeRead = <T,>(key: string, fallback: T): T => {
 };
 const clamp01 = (value: number) => Math.max(0, Math.min(1, Number.isFinite(value) ? value : 0));
 
-function stableEventId(value: string): string {
+export function stableLearningEventId(value: string): string {
   let a = 0x811c9dc5;
   let b = 0x9e3779b9;
   for (let index = 0; index < value.length; index += 1) {
@@ -100,6 +102,17 @@ function stableEventId(value: string): string {
     b = Math.imul(b ^ (code + index), 0x85ebca6b);
   }
   return `evt_${(a >>> 0).toString(16).padStart(8, '0')}${(b >>> 0).toString(16).padStart(8, '0')}`;
+}
+
+function getSourceDeviceId(): string {
+  try {
+    const key = 'nexora_progress_device_id';
+    const existing = localStorage.getItem(key);
+    if (existing) return existing;
+    const value = `device_${crypto.randomUUID?.() || `${Date.now()}_${Math.random().toString(36).slice(2)}`}`;
+    localStorage.setItem(key, value);
+    return value;
+  } catch { return 'browser-session'; }
 }
 
 async function currentOwner(studentId: string): Promise<string | null> {
@@ -180,6 +193,7 @@ async function syncStudyRecord(session: IntentionalStudySession): Promise<void> 
     topic_id: session.topicId || null, activity_type: session.activityType,
     status: session.status, started_at: session.startedAt, ended_at: session.endedAt || null,
     active_seconds: session.activeSeconds, pause_duration_seconds: session.pauseDurationSeconds,
+    source_device_id: session.sourceDeviceId || getSourceDeviceId(), time_zone: session.timeZone || Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
     updated_at: new Date().toISOString()
   });
   if (error) console.warn('[NEXORA] Study session cloud sync deferred:', error.message);
@@ -253,7 +267,7 @@ export const learningIntelligence = {
     const normalized: LearningEvent = {
       ...event,
       module: normalizeNaliModule(event.module),
-      id: event.idempotencyKey ? stableEventId(`${event.studentId}:${event.idempotencyKey}`) : `evt_${crypto.randomUUID?.() || `${Date.now()}_${Math.random().toString(36).slice(2)}`}`,
+      id: event.idempotencyKey ? stableLearningEventId(`${event.studentId}:${event.idempotencyKey}`) : `evt_${crypto.randomUUID?.() || `${Date.now()}_${Math.random().toString(36).slice(2)}`}`,
       timestamp: event.timestamp || new Date().toISOString(),
       metadata: event.metadata ? Object.fromEntries(Object.entries(event.metadata).slice(0, 30)) : undefined,
       eventVersion: event.eventVersion || 1,
@@ -437,6 +451,8 @@ export const learningIntelligence = {
       status: 'running' as const,
       timestamp: now,
       startedAt: now,
+      sourceDeviceId: getSourceDeviceId(),
+      timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
       notes: input.topic || undefined
     };
     this.saveIntentionalStudySessions([...existing, session]);

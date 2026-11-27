@@ -37,7 +37,7 @@ create table if not exists public.nexora_classroom_presentations (
   version bigint not null default 0 check (version >= 0),
   annotation_state jsonb not null default '[]'::jsonb check (jsonb_typeof(annotation_state) = 'array' and octet_length(annotation_state::text) <= 250000),
   annotation_version bigint not null default 0 check (annotation_version >= 0),
-  code_state jsonb not null default '{"language":"python","source":"print(\"Hello, classroom!\")\\n","stdin":"","stdout":"","stderr":"","status":"READY","diagnostics":""}'::jsonb check (jsonb_typeof(code_state) = 'object' and octet_length(code_state::text) <= 100000),
+  code_state jsonb not null default '{"language":"python","source":"print(\"Hello, classroom!\")\n","stdin":"","stdout":"","stderr":"","status":"READY","diagnostics":""}'::jsonb check (jsonb_typeof(code_state) = 'object' and octet_length(code_state::text) <= 100000),
   code_version bigint not null default 0 check (code_version >= 0),
   updated_at timestamptz not null default now(),
   check ((mode = 'smartboard' and board_id is not null) or mode <> 'smartboard')

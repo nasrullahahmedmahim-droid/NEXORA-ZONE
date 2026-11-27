@@ -272,6 +272,7 @@ export const storageService = {
       profile.stats.bestQuizScore = attempt.percentage;
     }
     this.saveProfile(profile);
+    if (typeof window !== 'undefined') window.dispatchEvent(new Event('nexora:quiz-attempt-added'));
   },
 
   getRoadmap(): LearningRoadmap | null {

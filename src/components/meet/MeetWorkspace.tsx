@@ -249,7 +249,10 @@ export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn, class
     const generation = ++openBoardGenerationRef.current;
     const previousBoardId = activeCloudBoardIdRef.current;
     if (previousBoardId) await flushCloudSave(previousBoardId);
-    if (shareToken) await whiteboardService.acceptShare(shareToken);
+    // Classroom access is authorized by the authenticated classroom membership
+    // and the database RLS predicate. A classroom presentation token can be
+    // rotated/revoked independently and must not block in-class access.
+    if (shareToken && !classroomId) await whiteboardService.acceptShare(shareToken);
     const fullBoard = await whiteboardService.getBoard(board.id);
     const access = await whiteboardService.getAccess(fullBoard.id, profile.id);
     if (typeof classroomEdit === 'boolean') access.canEdit = classroomEdit;
@@ -271,7 +274,14 @@ export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn, class
     const url = new URL(window.location.href);
     url.searchParams.set('meetBoard', fullBoard.id);
     url.searchParams.delete('smartBoard');
-    if (shareToken) url.searchParams.set('meetShare', shareToken); else url.searchParams.delete('meetShare');
+    if (classroomId) {
+      // The classroom route restores its active presentation after refresh;
+      // don't turn its private presentation token into a standalone share URL.
+      url.searchParams.delete('meetBoard');
+      url.searchParams.delete('meetShare');
+    } else {
+      if (shareToken) url.searchParams.set('meetShare', shareToken); else url.searchParams.delete('meetShare');
+    }
     window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
     const recently = JSON.parse(localStorage.getItem(`nexora_meet_recent_${profile.id}`) || '[]') as string[];
     localStorage.setItem(`nexora_meet_recent_${profile.id}`, JSON.stringify([board.id, ...recently.filter((id) => id !== board.id)].slice(0, 12)));
@@ -358,9 +368,8 @@ export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn, class
     if (!isSignedIn || !classroomBoardId) return;
     let cancelled = false;
     void (async () => {
-      if (classroomShareToken) await whiteboardService.acceptShare(classroomShareToken);
       const board = await whiteboardService.getBoard(classroomBoardId);
-      if (!cancelled) await openBoard(board, classroomShareToken, classroomCanEdit);
+      if (!cancelled) await openBoard(board, undefined, classroomCanEdit);
     })().catch((cause) => { if (!cancelled) setError(cause instanceof Error ? cause.message : 'Could not open the classroom Smart Board.'); });
     return () => {
       cancelled = true;
@@ -370,7 +379,7 @@ export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn, class
   }, [isSignedIn, classroomBoardId, classroomShareToken, classroomCanEdit, openBoard]);
 
   useEffect(() => {
-    if (!isSignedIn) return;
+    if (!isSignedIn || classroomId) return;
     const url = new URL(window.location.href);
     const id = url.searchParams.get('meetBoard');
     const token = url.searchParams.get('meetShare') || undefined;
@@ -380,7 +389,7 @@ export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn, class
       const board = await whiteboardService.getBoard(id);
       await openBoard(board);
     })().catch((cause) => setError(cause instanceof Error ? cause.message : 'This shared board is not available to your account.'));
-  }, [isSignedIn, selected?.id, openBoard]);
+  }, [isSignedIn, classroomId, selected?.id, openBoard]);
 
   useEffect(() => {
     const id = new URL(window.location.href).searchParams.get('smartBoard');
@@ -681,11 +690,11 @@ export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn, class
     <footer className="flex justify-between border-t border-slate-800 px-4 py-2 text-[10px] text-slate-500"><span>Your work is stored in this browser. Collaboration is optional.</span><span>{saveLabel}</span></footer>
   </section>;
 
-  if (selected && elements) return <section className="flex min-h-[calc(100dvh-11rem)] flex-col overflow-hidden rounded-2xl border border-slate-800 bg-slate-900 shadow-2xl">
+  if (selected && elements) return <section className={`${classroomBoardId ? 'h-full min-h-0' : 'min-h-[calc(100dvh-11rem)]'} flex min-w-0 flex-col overflow-hidden rounded-2xl border border-slate-800 bg-slate-900 shadow-2xl`}>
     {actionDialog}
     <header className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 px-3 py-3 sm:px-5">
       <div className="flex min-w-0 items-center gap-3">
-        <button title="Back to board library" aria-label="Back to board library" onClick={closeBoard} className="rounded-lg p-2 text-slate-400 hover:bg-slate-800 hover:text-white"><ArrowLeft size={18} /></button>
+        {!classroomBoardId && <button title="Back to board library" aria-label="Back to board library" onClick={closeBoard} className="rounded-lg p-2 text-slate-400 hover:bg-slate-800 hover:text-white"><ArrowLeft size={18} /></button>}
         <div className="min-w-0"><div className="flex items-center gap-2"><h1 className="max-w-[45vw] truncate text-sm font-bold text-white sm:text-base">{selected.title}</h1>{!canEdit && <span className="flex items-center gap-1 rounded-full bg-slate-800 px-2 py-1 text-[10px] text-slate-300"><LockKeyhole size={11} /> Viewer</span>}</div>
           <div className="mt-1 flex items-center gap-2 text-[11px] text-slate-400"><span className={`h-1.5 w-1.5 rounded-full ${network === 'connected' ? 'bg-emerald-400' : network === 'error' ? 'bg-rose-400' : 'bg-amber-400'}`} />{network === 'connected' ? 'Live sync · ~1.5s' : network === 'reconnecting' ? 'Reconnecting…' : network === 'error' ? 'Live sync unavailable · edits save locally until reconnected' : 'Connecting…'}<span className="text-slate-600">·</span><span>{saveLabel}</span>{network === 'error' && <button onClick={() => void openBoard(selected, classroomShareToken || undefined, classroomCanEdit)} className="rounded border border-rose-700/60 px-2 py-0.5 text-rose-200">Reconnect</button>}</div>
         </div>
@@ -712,7 +721,7 @@ export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn, class
       <span className="text-[10px] text-slate-400">Pen size</span>
       {[2, 4, 8].map((width) => <button key={width} disabled={!canEdit} onClick={() => setBoardStroke(boardColor, width)} aria-label={`Pen size ${width}`} aria-pressed={boardWidth === width} className={`rounded-lg border px-2.5 py-1.5 text-xs disabled:opacity-40 ${boardWidth === width ? 'border-cyan-500 bg-cyan-950 text-cyan-100' : 'border-slate-700 text-slate-300'}`}>{width}px</button>)}
     </div>}
-    <div className="relative min-h-[560px] flex-1 bg-white [&_.excalidraw]:h-full [&_.excalidraw]:min-h-[560px] [&_.excalidraw__canvas]:touch-none" onPointerMove={(event) => {
+    <div className={`relative flex-1 bg-white [&_.excalidraw]:h-full [&_.excalidraw__canvas]:touch-none ${classroomBoardId ? 'min-h-0 [&_.excalidraw]:min-h-0' : 'min-h-[560px] [&_.excalidraw]:min-h-[560px]'}`} onPointerMove={(event) => {
       if (!channelRef.current) return;
       const box = event.currentTarget.getBoundingClientRect();
       cursorQueuedRef.current = { x: (event.clientX - box.left) / box.width, y: (event.clientY - box.top) / box.height };
@@ -724,14 +733,14 @@ export const MeetWorkspace: React.FC<Props> = ({ profile, theme, onSignIn, class
       <StableExcalidraw key={selected.id} theme={theme} viewModeEnabled={!canEdit} UIOptions={CLOUD_EXCALIDRAW_UI_OPTIONS} initialData={cloudInitialData} excalidrawAPI={bindExcalidrawApi} onChange={stableSceneChange} />
       {Object.values(cursors).filter((cursor) => cursor.cursor).map((cursor) => <span key={cursor.userId} className="pointer-events-none absolute z-10 rounded bg-cyan-800/90 px-2 py-1 text-[10px] text-white shadow" style={{ left: `${(cursor.cursor?.x || 0) * 100}%`, top: `${(cursor.cursor?.y || 0) * 100}%` }}>{cursor.displayName}</span>)}
     </div>
-    <footer className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800 px-4 py-2 text-[10px] text-slate-500"><span>{canEdit ? 'Editable scene · changes autosave to your NEXORA account' : 'View only · ask the board owner for edit access'} · Images disabled until storage quota and access are reviewed</span><span>Equations, code snippets, and editable table shapes can be inserted from the toolbar.</span></footer>
+    {!classroomBoardId && <footer className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800 px-4 py-2 text-[10px] text-slate-500"><span>{canEdit ? 'Editable scene · changes autosave to your NEXORA account' : 'View only · ask the board owner for edit access'} · Images disabled until storage quota and access are reviewed</span><span>Equations, code snippets, and editable table shapes can be inserted from the toolbar.</span></footer>}
   </section>;
 
   if (classroomBoardId) return <section className="grid min-h-[45vh] place-items-center rounded-xl border border-slate-800 bg-slate-950 p-6 text-center">
     <div><div className="text-sm font-semibold text-cyan-100">{!isSignedIn ? 'Sign in to open the classroom Smart Board' : error ? 'The classroom Smart Board could not connect' : 'Opening the shared classroom Smart Board…'}</div>
       {error && <p role="alert" className="mx-auto mt-2 max-w-xl text-xs leading-5 text-amber-200">{error}</p>}
       {!isSignedIn ? <button onClick={onSignIn} className="mt-4 rounded-lg bg-cyan-300 px-4 py-2 text-xs font-bold text-slate-950">Continue with your NEXORA account</button>
-        : error && <button onClick={() => { setError(''); void whiteboardService.getBoard(classroomBoardId).then((board) => openBoard(board, classroomShareToken, classroomCanEdit)).catch((cause) => setError(cause instanceof Error ? cause.message : 'Could not reconnect to the classroom Smart Board.')); }} className="mt-4 rounded-lg border border-cyan-800 px-4 py-2 text-xs font-semibold text-cyan-100">Retry shared board</button>}
+        : error && <button onClick={() => { setError(''); void whiteboardService.getBoard(classroomBoardId).then((board) => openBoard(board, undefined, classroomCanEdit)).catch((cause) => setError(cause instanceof Error ? cause.message : 'Could not reconnect to the classroom Smart Board.')); }} className="mt-4 rounded-lg border border-cyan-800 px-4 py-2 text-xs font-semibold text-cyan-100">Retry shared board</button>}
     </div>
   </section>;
 

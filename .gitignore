@@ -12,3 +12,7 @@ coverage/
 
 # Generated, version-pinned browser compiler assets (copied from npm packages before dev/build).
 public/vendor/coding-runtimes/
+
+# Local package cache and launcher runtime state
+.pnpm-store/
+/logs/launcher-process.json

@@ -88,8 +88,9 @@ export const whiteboardService = {
 
   async getBoard(boardId: string): Promise<WhiteboardRecord> {
     const { data, error } = await client().from('nexora_whiteboards')
-      .select('id,owner_id,title,created_at,updated_at,share_enabled,share_can_edit,canvas_state').eq('id', boardId).single();
-    if (error || !data) throw new Error(error ? messageOf(error) : 'This board is unavailable to your account.');
+      .select('id,owner_id,title,created_at,updated_at,share_enabled,share_can_edit,canvas_state').eq('id', boardId).maybeSingle();
+    if (error) throw new Error(messageOf(error));
+    if (!data) throw new Error('This board is unavailable to your account. If it is part of a classroom, the classroom Smart Board member-access migration must be applied to the configured Supabase project.');
     return data as WhiteboardRecord;
   },
 
@@ -165,7 +166,11 @@ export const whiteboardService = {
     if (board.owner_id === userId) return { canEdit: true };
     const { data, error } = await client().from('nexora_whiteboard_permissions')
       .select('can_edit').eq('board_id', boardId).eq('user_id', userId).maybeSingle();
-    if (error || !data) throw new Error(error ? messageOf(error) : 'You do not have permission to open this board.');
+    if (error) throw new Error(messageOf(error));
+    // A classroom presentation may authorize this member through classroom
+    // membership without creating an individual whiteboard share row. The
+    // caller provides the server-derived classroom edit decision.
+    if (!data) return { canEdit: false };
     return { canEdit: Boolean(data.can_edit) };
   },
 

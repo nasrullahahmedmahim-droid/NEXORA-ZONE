@@ -34,7 +34,9 @@ test('presented Smart Board modes enforce host, viewer, and granted collaborator
   assert.equal(canEditPresentedBoard('teacher_only', 'host', false), true);
   assert.equal(canEditPresentedBoard('teacher_only', 'teacher', false), true);
   assert.equal(canEditPresentedBoard('teacher_only', 'student', true), false);
-  assert.equal(canEditPresentedBoard('view_only', 'host', false), false);
+  assert.equal(canEditPresentedBoard('view_only', 'host', false), true);
+  assert.equal(canEditPresentedBoard('view_only', 'teacher', false), true);
+  assert.equal(canEditPresentedBoard('view_only', 'student', true), false);
   assert.equal(canEditPresentedBoard('collaborative', 'teacher', false), true);
   assert.equal(canEditPresentedBoard('collaborative', 'student', true), true);
   assert.equal(canEditPresentedBoard('collaborative', 'student', false), false);

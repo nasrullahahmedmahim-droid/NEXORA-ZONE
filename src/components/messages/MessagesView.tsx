@@ -179,7 +179,7 @@ export const MessagesView: React.FC<MessagesViewProps> = ({ currentUser }) => {
   };
 
   return (
-    <div className="bg-slate-900/90 border border-slate-800 rounded-2xl h-[700px] shadow-sm overflow-hidden grid grid-cols-1 md:grid-cols-12">
+    <div className="bg-slate-900/90 border border-slate-800 rounded-2xl h-[min(76dvh,760px)] min-h-[24rem] min-w-0 shadow-sm overflow-hidden grid grid-cols-1 md:grid-cols-12">
       
       {/* Left Column: Conversation List */}
       <div className="md:col-span-4 border-r border-slate-800 bg-slate-950/60 flex flex-col h-full">

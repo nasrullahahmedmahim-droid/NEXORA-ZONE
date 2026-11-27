@@ -3,9 +3,9 @@ import { Conversation, MessageItem, UserProfile } from '../../types';
 import { messagingService, DiscoveredStudent } from '../../services/messaging';
 import { isSupabaseConfigured } from '../../services/supabase';
 import { storageService } from '../../services/storage';
-import { Loader2, MessageSquare, RefreshCw, Search, Send, UserPlus, X } from 'lucide-react';
+import { ArrowLeft, Loader2, MessageSquare, RefreshCw, Search, Send, UserPlus, X } from 'lucide-react';
 
-export const RealMessagesView: React.FC<{ currentUser: UserProfile }> = ({ currentUser }) => {
+export const RealMessagesView: React.FC<{ currentUser: UserProfile; targetUserId?: string; onTargetHandled?: () => void }> = ({ currentUser, targetUserId, onTargetHandled }) => {
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [selectedId, setSelectedId] = useState('');
   const [messages, setMessages] = useState<MessageItem[]>([]);
@@ -41,11 +41,11 @@ export const RealMessagesView: React.FC<{ currentUser: UserProfile }> = ({ curre
       return;
     }
     let active = true;
-    messagingService.publishMyProfile(currentUser).then(() => { if (active) void refreshConversations(); }).catch((cause) => {
+    messagingService.publishMyProfile(currentUser).then(() => { if (active && !targetUserId) void refreshConversations(); }).catch((cause) => {
       if (active) setError(cause instanceof Error ? cause.message : 'Sign in to use Messages.');
     });
     return () => { active = false; };
-  }, [currentUser.id, currentUser.displayName, currentUser.avatarUrl, refreshConversations]);
+  }, [currentUser.id, currentUser.displayName, currentUser.avatarUrl, refreshConversations, targetUserId]);
 
   useEffect(() => {
     if (!activeConversation) { setMessages([]); return; }
@@ -69,6 +69,23 @@ export const RealMessagesView: React.FC<{ currentUser: UserProfile }> = ({ curre
   }, [activeConversation?.id, refreshConversations]);
 
   useEffect(() => { messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' }); }, [messages.length]);
+
+  useEffect(() => {
+    if (!targetUserId || !isSupabaseConfigured) return;
+    let active = true;
+    setIsLoading(true); setError('');
+    messagingService.startDirectConversation(targetUserId).then(async (conversationId) => {
+      const items = await messagingService.listConversations();
+      if (!active) return;
+      setConversations(items); setSelectedId(conversationId); setIsDiscovering(false); setNotice('');
+    }).catch((cause) => {
+      if (active) setError(cause instanceof Error ? cause.message : 'Could not open the direct conversation.');
+    }).finally(() => {
+      if (active) setIsLoading(false);
+      onTargetHandled?.();
+    });
+    return () => { active = false; };
+  }, [targetUserId, onTargetHandled]);
 
   const visibleConversations = useMemo(() => conversations.filter((item) => item.participantName.toLowerCase().includes(conversationSearch.trim().toLowerCase())), [conversations, conversationSearch]);
 
@@ -116,8 +133,8 @@ export const RealMessagesView: React.FC<{ currentUser: UserProfile }> = ({ curre
     return Number.isNaN(date.getTime()) ? '' : date.toLocaleString([], { dateStyle: 'short', timeStyle: 'short' });
   };
 
-  return <div className="relative grid h-[700px] grid-cols-1 overflow-hidden rounded-2xl border border-slate-800 bg-slate-900/90 shadow-sm md:grid-cols-12">
-    <aside className="flex h-full flex-col border-r border-slate-800 bg-slate-950/60 md:col-span-4">
+  return <div className="relative grid h-[min(76dvh,760px)] min-h-[24rem] min-w-0 grid-cols-1 overflow-hidden rounded-2xl border border-slate-800 bg-slate-900/90 shadow-sm md:grid-cols-12">
+    <aside className={`${activeConversation ? 'hidden md:flex' : 'flex'} min-w-0 flex-col border-r border-slate-800 bg-slate-950/60 md:col-span-4`}>
       <div className="border-b border-slate-800 p-4">
         <div className="mb-3 flex items-center justify-between gap-2">
           <div className="flex items-center gap-2"><MessageSquare className="h-4 w-4 text-cyan-400" /><h3 className="text-sm font-bold text-slate-100">Messages</h3></div>
@@ -137,9 +154,9 @@ export const RealMessagesView: React.FC<{ currentUser: UserProfile }> = ({ curre
       </div>
     </aside>
 
-    <main className="flex h-full flex-col bg-slate-900/40 md:col-span-8">
+    <main className={`${activeConversation ? 'flex' : 'hidden md:flex'} min-w-0 flex-col bg-slate-900/40 md:col-span-8`}>
       {activeConversation ? <>
-        <header className="flex items-center gap-3 border-b border-slate-800 bg-slate-950/40 p-4"><ConversationAvatar urls={activeConversation.participantAvatars || [activeConversation.participantAvatar || '']} name={activeConversation.participantName} size="h-9 w-9" /><div><h4 className="text-sm font-bold text-white">{activeConversation.participantName}</h4><p className="text-[10px] text-slate-500">{activeConversation.participantId.includes(',') ? 'Group conversation' : 'Direct conversation'}</p></div></header>
+        <header className="flex min-w-0 items-center gap-3 border-b border-slate-800 bg-slate-950/40 p-3 sm:p-4"><button type="button" onClick={() => setSelectedId('')} aria-label="Back to conversations" className="grid h-10 w-10 shrink-0 place-items-center rounded-xl text-slate-300 hover:bg-slate-800 md:hidden"><ArrowLeft className="h-5 w-5" /></button><ConversationAvatar urls={activeConversation.participantAvatars || [activeConversation.participantAvatar || '']} name={activeConversation.participantName} size="h-9 w-9" /><div className="min-w-0"><h4 className="truncate text-sm font-bold text-white">{activeConversation.participantName}</h4><p className="text-[10px] text-slate-500">{activeConversation.participantId.includes(',') ? 'Group conversation' : 'Direct conversation'}</p></div></header>
         <div className="flex-1 space-y-3 overflow-y-auto p-4">
           {!messages.length && <div className="py-12 text-center"><p className="text-sm font-semibold text-slate-200">Start the conversation.</p><p className="mt-1 text-xs text-slate-500">Send a message to begin chatting.</p></div>}
           {messages.map((message) => { const mine = message.senderId === currentUser.id; const name = mine ? currentUser.displayName : message.senderName; const image = mine ? currentUser.avatarUrl : message.senderAvatar; return <div key={message.id} className={`flex items-end gap-2 ${mine ? 'justify-end' : 'justify-start'}`}>{!mine && <span className="h-8 w-8 shrink-0 overflow-hidden rounded-full border border-slate-700">{avatar(image, name, 'h-full w-full')}</span>}<div className={`max-w-[80%] rounded-2xl p-3 text-xs leading-relaxed md:text-sm ${mine ? 'rounded-br-sm bg-cyan-500 font-medium text-slate-950' : 'rounded-bl-sm border border-slate-800 bg-slate-950/80 text-slate-200'}`}><p className="whitespace-pre-wrap break-words">{message.content}</p><time className={`mt-1 block text-right text-[10px] ${mine ? 'text-slate-800' : 'text-slate-500'}`}>{formatTime(message.timestamp)}</time></div>{mine && <span className="h-8 w-8 shrink-0 overflow-hidden rounded-full border border-slate-700">{avatar(image, name, 'h-full w-full')}</span>}</div>; })}

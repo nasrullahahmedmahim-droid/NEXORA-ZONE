@@ -283,9 +283,16 @@ export const apiService = {
     throw new Error(data?.error || 'No response returned from AI');
   },
 
-  async askCodingAssistant(params: { action: 'explain' | 'debug' | 'optimize' | 'teach' | 'tests' | 'complexity' | 'hints'; language: 'c' | 'cpp' | 'python'; source: string; question?: string; execution?: { status: string; stdout: string; stderr: string; diagnostics: string; durationMs: number; provider: string; exitCode: number | null } | null }): Promise<{ answer: string; provider?: string }> {
+  async askCodingAssistant(params: { action: 'explain' | 'debug' | 'optimize' | 'teach' | 'tests' | 'complexity' | 'hints'; language: 'c' | 'cpp' | 'python'; source: string; question?: string; execution?: { status: string; stdout: string; stderr: string; diagnostics: string; durationMs: number; provider: string; exitCode: number | null } | null; classroomId?: string }): Promise<{ answer: string; provider?: string }> {
+    let authorization: Record<string, string> = {};
+    if (params.classroomId) {
+      if (!supabase) throw new Error('NEXORA sign-in is unavailable because Supabase is not configured.');
+      const { data, error } = await supabase.auth.getSession();
+      if (error || !data.session?.access_token) throw new Error('Sign in again to use classroom AI.');
+      authorization = { Authorization: `Bearer ${data.session.access_token}` };
+    }
     const response = await fetch('/api/ai/coding-assist', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(params)
+      method: 'POST', headers: { 'Content-Type': 'application/json', ...authorization }, body: JSON.stringify(params)
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data?.error || `Coding AI request failed (${response.status})`);

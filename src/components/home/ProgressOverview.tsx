@@ -1,42 +1,27 @@
 import React, { useEffect, useState } from 'react';
 import { UserProfile, StudySession } from '../../types';
-import { Flame, Award, BarChart3, TrendingUp } from 'lucide-react';
+import { Flame, Award, BarChart3, TrendingUp, BookOpen } from 'lucide-react';
 import { learningIntelligence } from '../../services/learningIntelligence';
+import { useProgressMetrics } from '../../services/useProgressMetrics';
 
 interface ProgressOverviewProps {
   profile: UserProfile;
   sessions: StudySession[];
+  timeZone: string;
 }
 
-export const ProgressOverview: React.FC<ProgressOverviewProps> = ({ profile, sessions }) => {
+export const ProgressOverview: React.FC<ProgressOverviewProps> = ({ profile, sessions, timeZone }) => {
+  const progress = useProgressMetrics(profile.id, sessions, timeZone);
+  const metrics = progress.snapshot.metrics;
   const [engagementSessions, setEngagementSessions] = useState(learningIntelligence.getEngagementSessions());
   useEffect(() => {
     const refresh = () => setEngagementSessions(learningIntelligence.getEngagementSessions());
     window.addEventListener('nexora:engagement-updated', refresh);
-    return () => window.removeEventListener('nexora:engagement-updated', refresh);
+    window.addEventListener('nexora:study-sessions-updated', refresh);
+    return () => { window.removeEventListener('nexora:engagement-updated', refresh); window.removeEventListener('nexora:study-sessions-updated', refresh); };
   }, []);
   // Aggregate study sessions by last 7 days
-  const days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-  const todayIdx = new Date().getDay();
-
-  // Create last 7 days array
-  const last7Days = Array.from({ length: 7 }, (_, i) => {
-    const d = new Date();
-    d.setDate(d.getDate() - (6 - i));
-    const dayName = days[d.getDay()];
-    const dateStr = d.toDateString();
-
-    const minutes = sessions
-      .filter((s) => new Date(s.timestamp).toDateString() === dateStr)
-      .reduce((acc, s) => acc + s.durationMinutes, 0);
-
-    return {
-      day: dayName,
-      dateStr,
-      minutes,
-      isToday: i === 6
-    };
-  });
+  const last7Days = metrics.dailyStudyMinutes.map((day) => ({ day: day.label, minutes: day.minutes, isToday: day.isToday }));
 
   const maxMinutes = Math.max(60, ...last7Days.map((d) => d.minutes));
   const weeklyTotalMinutes = last7Days.reduce((acc, d) => acc + d.minutes, 0);
@@ -51,14 +36,7 @@ export const ProgressOverview: React.FC<ProgressOverviewProps> = ({ profile, ses
   monthStart.setHours(0, 0, 0, 0);
   const monthlyEngagementSeconds = engagementSessions.filter((session) => new Date(session.startedAt).getTime() >= monthStart.getTime()).reduce((sum, session) => sum + session.activeSeconds, 0);
   const todayEngagementSessions = engagementSessions.filter((session) => new Date(session.startedAt).toDateString() === todayKey).length;
-  const studyDays = new Set(sessions.map((session) => new Date(session.timestamp).toDateString()));
-  const today = new Date();
-  if (!studyDays.has(today.toDateString())) today.setDate(today.getDate() - 1);
-  let streakDays = 0;
-  while (studyDays.has(today.toDateString())) {
-    streakDays++;
-    today.setDate(today.getDate() - 1);
-  }
+  const streakDays = metrics.currentStreak;
 
   return (
     <div className="bg-slate-900/90 border border-slate-800 rounded-2xl p-6 shadow-sm">
@@ -78,6 +56,8 @@ export const ProgressOverview: React.FC<ProgressOverviewProps> = ({ profile, ses
           <span>Streak: <strong className="text-amber-400 tabular-nums">{streakDays} days</strong></span>
         </div>
       </div>
+
+      {(progress.error || progress.loading) && <div role="status" className={`mt-3 flex flex-wrap items-center justify-between gap-2 text-xs ${progress.error ? 'text-amber-300' : 'text-slate-400'}`}><span>{progress.error ? `Cloud sync unavailable; showing this device’s saved records. ${progress.error}` : 'Syncing progress with your NEXORA account…'}</span>{progress.error && <button onClick={progress.retry} disabled={progress.loading} className="rounded-lg border border-amber-200/30 px-2.5 py-1.5 font-bold text-amber-200 disabled:opacity-50">{progress.loading ? 'Retrying…' : 'Retry cloud sync'}</button>}</div>}
 
       <div className="mt-6 grid grid-cols-1 lg:grid-cols-12 gap-6 items-end">
         
@@ -100,20 +80,26 @@ export const ProgressOverview: React.FC<ProgressOverviewProps> = ({ profile, ses
               <Award className="w-4 h-4 text-indigo-400" />
             </div>
             <div className="mt-2 text-2xl font-bold font-mono tabular-nums text-white">
-              {profile.stats.bestQuizScore}%
+              {metrics.bestQuizPercent === null ? '—' : `${Math.round(metrics.bestQuizPercent)}%`}
             </div>
-            <p className="text-[11px] text-slate-400 mt-1">{profile.stats.quizzesCompleted} quizzes taken</p>
+            <p className="text-[11px] text-slate-400 mt-1">{metrics.completedQuizzes} completed · avg {metrics.averageQuizPercent === null ? '—' : `${Math.round(metrics.averageQuizPercent)}%`}</p>
+          </div>
+
+          <div className="p-3.5 bg-slate-950/70 border border-slate-800/80 rounded-xl">
+            <div className="flex items-center justify-between text-xs text-slate-400"><span>Flashcard reviews</span><BookOpen className="w-4 h-4 text-cyan-400" /></div>
+            <div className="mt-2 text-2xl font-bold font-mono tabular-nums text-white">{progress.snapshot.flashcards.totalReviewed}</div>
+            <p className="text-[11px] text-slate-400 mt-1">{progress.snapshot.flashcards.totalReviewed ? `${Math.round(progress.snapshot.flashcards.correctReviews / progress.snapshot.flashcards.totalReviewed * 100)}% review accuracy` : 'No review history yet'}</p>
           </div>
 
           <div className="p-3.5 bg-slate-950/70 border border-slate-800/80 rounded-xl">
             <div className="flex items-center justify-between text-xs text-slate-400">
-              <span>Chess Rating</span>
+              <span>Chess rating</span>
               <BarChart3 className="w-4 h-4 text-cyan-400" />
             </div>
             <div className="mt-2 text-2xl font-bold font-mono tabular-nums text-white">
-              {profile.stats.chessRating}
+              Unrated
             </div>
-            <p className="text-[11px] text-slate-400 mt-1">{profile.stats.chessWins} victories recorded</p>
+            <p className="text-[11px] text-slate-400 mt-1">No rated match history</p>
           </div>
 
           <div className="p-3.5 bg-slate-950/70 border border-slate-800/80 rounded-xl">
@@ -122,7 +108,7 @@ export const ProgressOverview: React.FC<ProgressOverviewProps> = ({ profile, ses
               <TrendingUp className="w-4 h-4 text-emerald-400" />
             </div>
             <div className="mt-2 text-2xl font-bold font-mono tabular-nums text-white">
-              {profile.stats.typingBestWpm} <span className="text-xs font-normal text-slate-400">WPM</span>
+              {profile.stats.typingBestWpm > 0 ? profile.stats.typingBestWpm : '—'} <span className="text-xs font-normal text-slate-400">WPM</span>
             </div>
             <p className="text-[11px] text-slate-400 mt-1">CS speed passage record</p>
           </div>
@@ -131,8 +117,8 @@ export const ProgressOverview: React.FC<ProgressOverviewProps> = ({ profile, ses
         {/* 7-Day Visual Activity Bar Chart */}
         <div className="lg:col-span-7 p-4 bg-slate-950/70 border border-slate-800/80 rounded-xl">
           <div className="flex items-center justify-between text-xs mb-3">
-            <span className="font-semibold text-slate-300">Active NEXORA Time (Minutes)</span>
-            <span className="text-slate-400 font-mono">Past 7 Days</span>
+            <span className="font-semibold text-slate-300">Verified focus study (minutes)</span>
+            <span className="text-slate-400 font-mono">10 minutes qualifies a streak day</span>
           </div>
 
           <div className="h-36 flex items-end justify-between gap-2 pt-4 px-2">

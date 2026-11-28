@@ -48,6 +48,10 @@ interface QuestionBankViewProps {
 
 const PAGE_SIZE = 20;
 
+function supportsSolvedTracking(examTypeName?: string | null): boolean {
+  return Boolean(examTypeName?.trim());
+}
+
 function questionToBookmark(q: QBankQuestionDetail | QBankQuestionPage['items'][number]): QBankBookmark {
   return qbankService.bookmarkToItem(q as any);
 }
@@ -214,7 +218,7 @@ export const QuestionBankView: React.FC<QuestionBankViewProps> = ({ profile, foc
   };
 
   const toggleSolved = async (q: QBankQuestionPage['items'][number] | QBankQuestionDetail) => {
-    if (!/^(midterm|mid|final|final exam)$/i.test(q.examType?.name?.trim() || '')) return;
+    if (!supportsSolvedTracking(q.examType?.name)) return;
     const nowSolved = !solvedIds.has(q.id);
     setSolveError(null);
     setSavingSolvedIds((prev) => new Set(prev).add(q.id));
@@ -422,17 +426,22 @@ export const QuestionBankView: React.FC<QuestionBankViewProps> = ({ profile, foc
         <div className="flex flex-col items-end gap-1.5 shrink-0">
           <label
             className="flex items-center gap-1.5 cursor-pointer select-none"
-            title={solvedIds.has(q.id) ? 'Mark as unsolved' : 'Mark paper as solved'}
+            title={!supportsSolvedTracking(q.examType?.name)
+              ? 'This DIUQBank record has no exam type and cannot be marked.'
+              : solvedIds.has(q.id) ? 'Mark as unsolved' : 'Mark paper as solved'}
             onClick={(e) => e.stopPropagation()}
           >
             <input
               type="checkbox"
               checked={solvedIds.has(q.id)}
               onChange={() => void toggleSolved(q)}
-              disabled={savingSolvedIds.has(q.id) || !/^(midterm|mid|final|final exam)$/i.test(q.examType?.name?.trim() || '')}
+              aria-label={supportsSolvedTracking(q.examType?.name) ? 'Mark paper as solved' : 'Paper cannot be marked because exam type is missing'}
+              disabled={savingSolvedIds.has(q.id) || !supportsSolvedTracking(q.examType?.name)}
               className="accent-emerald-500 w-3.5 h-3.5 cursor-pointer"
             />
-            <span className="text-[9px] font-mono text-slate-500">{savingSolvedIds.has(q.id) ? 'saving…' : solvedIds.has(q.id) ? (userId && userId !== 'guest' ? 'saved · sync pending' : 'saved on device') : 'solved'}</span>
+            <span className="text-[9px] font-mono text-slate-500">{supportsSolvedTracking(q.examType?.name)
+              ? savingSolvedIds.has(q.id) ? 'saving…' : solvedIds.has(q.id) ? (userId && userId !== 'guest' ? 'saved' : 'saved on device') : 'solved'
+              : 'unavailable'}</span>
           </label>
           <button
             onClick={() => toggleBookmark(q)}

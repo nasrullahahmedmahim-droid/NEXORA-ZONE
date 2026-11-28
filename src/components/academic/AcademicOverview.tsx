@@ -74,14 +74,14 @@ export const AcademicOverview: React.FC<AcademicOverviewProps> = ({ profile, onO
       {error && <div role="alert" className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-200 text-xs flex gap-2"><AlertTriangle className="w-4 h-4 shrink-0" /><span>{error}</span></div>}
 
       {!hasProfile ? (
-        <div className="p-6 rounded-2xl border border-dashed border-slate-700 text-center space-y-2"><BookOpen className="w-7 h-7 mx-auto text-slate-600" /><p className="text-sm font-bold text-slate-200">Track real DIUQBank papers</p><p className="text-xs text-slate-400 max-w-md mx-auto">Choose a DIUQBank department and historical exam session. NEXORA discovers courses and Midterm/Final paper records directly from that session.</p></div>
+        <div className="p-6 rounded-2xl border border-dashed border-slate-700 text-center space-y-2"><BookOpen className="w-7 h-7 mx-auto text-slate-600" /><p className="text-sm font-bold text-slate-200">Track real DIUQBank papers</p><p className="text-xs text-slate-400 max-w-md mx-auto">Choose a DIUQBank department and historical exam session. NEXORA discovers exam records directly from that session.</p></div>
       ) : progress && (
         <>
           <div className="p-4 rounded-2xl bg-slate-950/60 border border-slate-800">
             <div className="flex items-center justify-between text-xs mb-2"><span className="text-slate-300 font-medium">Session Question Bank Completion</span><span className="font-mono tabular-nums text-cyan-400 font-bold">{progress.solved} / {progress.eligible} papers · {progress.percent ?? 0}%</span></div>
             <div className="w-full bg-slate-800 h-2 rounded-full overflow-hidden"><div className="bg-gradient-to-r from-cyan-500 to-indigo-500 h-full transition-all duration-500" style={{ width: `${progress.percent ?? 0}%` }} /></div>
             <div className="flex flex-wrap gap-4 text-[10px] text-slate-400 mt-2"><span>Midterm {progress.midterm.solved}/{progress.midterm.eligible}</span><span>Final {progress.final.solved}/{progress.final.eligible}</span><span>{progress.remaining} remaining</span></div>
-            <p className="text-[10px] text-slate-500 mt-2">Counts unique DIUQBank question records, not duplicate PDFs. Only explicitly marked Midterm/Final records count. Other exam types are excluded.</p>
+            <p className="text-[10px] text-slate-500 mt-2">Counts unique solved DIUQBank records across exam types, not duplicate PDFs. Midterm and Final subtotals are shown separately.</p>
           </div>
           {progress.courses.length ? <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">{progress.courses.map((course) => (
             <div key={course.courseId} className="p-4 rounded-2xl bg-slate-950/60 border border-slate-800 space-y-2.5">

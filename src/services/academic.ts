@@ -22,6 +22,10 @@ function isMissingAcademicTable(error: any): boolean {
   return error?.code === 'PGRST205' || error?.code === '42P01' || /could not find the table .* in the schema cache/i.test(error?.message || '');
 }
 
+function isMissingAcademicColumn(error: any): boolean {
+  return error?.code === 'PGRST204' || error?.code === '42703' || /could not find the .* column/i.test(error?.message || '');
+}
+
 function paperKey(questionId: number): string {
   return `diuqbank:question:${questionId}`;
 }
@@ -83,6 +87,37 @@ function toCloudRow(userId: string, record: SolvedPaperRecord) {
   };
 }
 
+function toCoreCloudRow(userId: string, record: SolvedPaperRecord) {
+  const row = toCloudRow(userId, record);
+  return {
+    user_id: row.user_id,
+    question_paper_id: row.question_paper_id,
+    course_id: row.course_id,
+    semester_id: row.semester_id,
+    exam_type_id: row.exam_type_id,
+    solved: row.solved,
+    solved_at: row.solved_at,
+    updated_at: row.updated_at
+  };
+}
+
+function mergeSolvedRecords(localRecords: SolvedPaperRecord[], cloudRecords: SolvedPaperRecord[]): SolvedPaperRecord[] {
+  const recordsByQuestion = new Map<number, { record: SolvedPaperRecord; source: 'local' | 'cloud' }>();
+  for (const [source, records] of [['local', localRecords], ['cloud', cloudRecords]] as const) {
+    for (const record of records) {
+      const current = recordsByQuestion.get(record.questionId);
+      const currentTime = Date.parse(current?.record.updatedAt || '');
+      const recordTime = Date.parse(record.updatedAt || '');
+      // Preserve a newer local toggle while an earlier cloud read is in flight.
+      // Keep local metadata if a fallback core-schema cloud row has the same timestamp.
+      if (!current || recordTime > currentTime || (recordTime === currentTime && source === 'local')) {
+        recordsByQuestion.set(record.questionId, { record, source });
+      }
+    }
+  }
+  return [...recordsByQuestion.values()].map(({ record }) => record);
+}
+
 /** Pure deterministic aggregation: one unique QBank question record is one paper slot. */
 export function calculateSemesterProgress(
   profile: AcademicProfile,
@@ -93,7 +128,8 @@ export function calculateSemesterProgress(
   const paperById = new Map<number, any>();
   for (const item of items) {
     const type = normalizeExamType(item.examType?.name || '');
-    if (!type || item.department?.id !== profile.departmentId || item.semester?.id !== profile.qbankSemesterId) continue;
+    const examTypeName = type === 'midterm' ? 'Midterm' : type === 'final' ? 'Final' : String(item.examType?.name || '').trim();
+    if (!examTypeName || item.department?.id !== profile.departmentId || item.semester?.id !== profile.qbankSemesterId) continue;
     paperById.set(item.id, {
       questionId: item.id,
       paperKey: paperKey(item.id),
@@ -102,7 +138,7 @@ export function calculateSemesterProgress(
       semesterId: item.semester.id,
       semesterName: item.semester.name,
       examTypeId: item.examType.id,
-      examTypeName: type === 'midterm' ? 'Midterm' : 'Final',
+      examTypeName,
       submissionCount: item.submissionCounts?.published || 0,
       solved: Boolean(solvedById.get(item.id)?.solved),
       solvedAt: solvedById.get(item.id)?.solvedAt
@@ -228,7 +264,7 @@ export const academicService = {
     const { data, error } = await supabase.from(COMPLETION_TABLE).select('*').eq('user_id', userId);
     if (error && isMissingAcademicTable(error)) return this.getSolvedRecords(userId);
     if (error) throw error;
-    const records = (data || []).map(toLocalRecord);
+    const records = mergeSolvedRecords(this.getSolvedRecords(userId), (data || []).map(toLocalRecord));
     storageService.saveSolvedPapers(records, userId);
     return records;
   },
@@ -279,7 +315,10 @@ export const academicService = {
     if (isSignedInId(userId) && supabase) {
       const { data: session } = await supabase.auth.getSession();
       if (session.session?.user.id !== userId) throw new Error('Sign in again to save Question Bank progress to this account.');
-      const { error } = await supabase.from(COMPLETION_TABLE).upsert(toCloudRow(userId, record), { onConflict: 'user_id,question_paper_id' });
+      let { error } = await supabase.from(COMPLETION_TABLE).upsert(toCloudRow(userId, record), { onConflict: 'user_id,question_paper_id' });
+      if (error && isMissingAcademicColumn(error)) {
+        ({ error } = await supabase.from(COMPLETION_TABLE).upsert(toCoreCloudRow(userId, record), { onConflict: 'user_id,question_paper_id' }));
+      }
       if (error && !isMissingAcademicTable(error)) throw error;
     }
 
@@ -289,13 +328,18 @@ export const academicService = {
     storageService.saveSolvedPapers(next, userId);
     if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('nexora:academic-profile-changed', { detail: { userId } }));
     mapCache.clear();
-    learningIntelligence.recordEvent({
-      studentId: userId || storageService.getProfile().id,
-      eventType: 'paper_solved', courseId: record.courseId, module: 'qbank',
-      relatedResourceId: String(record.questionId),
-      metadata: { semesterId: record.semesterId, examTypeId: record.examTypeId, solved }
-    });
     emitProgressChanged(userId);
+    try {
+      learningIntelligence.recordEvent({
+        studentId: userId || storageService.getProfile().id,
+        eventType: 'paper_solved', courseId: record.courseId, module: 'qbank',
+        relatedResourceId: String(record.questionId),
+        metadata: { semesterId: record.semesterId, examTypeId: record.examTypeId, solved }
+      });
+    } catch (error) {
+      // A secondary NALI event must not undo or hide a saved QBank completion.
+      console.warn('[NEXORA] Saved QBank completion; NALI event sync was deferred:', error);
+    }
     return next;
   },
 

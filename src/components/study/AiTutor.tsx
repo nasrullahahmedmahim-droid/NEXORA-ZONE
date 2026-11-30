@@ -12,7 +12,6 @@ import { MaterialSavePanel } from './MaterialSavePanel';
 import {
   Send,
   Bot,
-  User,
   Sparkles,
   Code2,
   BookOpen,
@@ -44,6 +43,17 @@ function controllerAborted(error: unknown): boolean {
   return error instanceof DOMException && error.name === 'AbortError';
 }
 
+type PendingAttachment = { id: string; file: File; previewUrl: string; status: 'selected' | 'preparing' };
+
+function fileAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => typeof reader.result === 'string' ? resolve(reader.result) : reject(new Error(`Could not read ${file.name}.`));
+    reader.onerror = () => reject(new Error(`Could not read ${file.name}.`));
+    reader.readAsDataURL(file);
+  });
+}
+
 export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage?: number }> = ({ workspaceDocument, workspacePage }) => {
   const [ownerId, setOwnerId] = useState(() => storageService.getProfile()?.id || 'guest');
   const [profileAvatarUrl, setProfileAvatarUrl] = useState(() => storageService.getProfile()?.avatarUrl || DEFAULT_STUDENT_AVATAR);
@@ -60,6 +70,7 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
   const [mode, setMode] = useState<'explanation' | 'step-by-step' | 'code-breakdown' | 'exam-oriented'>('step-by-step');
   const [inputQuery, setInputQuery] = useState<string>('');
   const [isLoading, setIsLoading] = useState<boolean>(false);
+  const [isPreparingAttachments, setIsPreparingAttachments] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [showNaliMemory, setShowNaliMemory] = useState(false);
   const [answerFeedback, setAnswerFeedback] = useState<Record<string, boolean>>({});
@@ -68,6 +79,8 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
   const [attachedImages, setAttachedImages] = useState<Array<{ base64: string; mimeType: string; name: string }>>([]);
   // Document attachment (PDF/DOCX/PPTX/TXT/MD/images) — extracted once, reused as AI context
   const [attachedDocs, setAttachedDocs] = useState<DocumentItem[]>(() => documentService.list(ownerId).filter((doc) => (initialTutorSessions[0]?.documentIds || []).includes(doc.id)));
+  const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
+  const pendingAttachmentsRef = useRef<PendingAttachment[]>([]);
   const [docProcessing, setDocProcessing] = useState<string | null>(null);
   const [docPickerOpen, setDocPickerOpen] = useState(false);
   const [libraryDocs, setLibraryDocs] = useState<DocumentItem[]>([]);
@@ -119,6 +132,10 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
       activeRequestId.current = null;
       sendingRef.current = false;
       setIsLoading(false);
+      setIsPreparingAttachments(false);
+      pendingAttachmentsRef.current.forEach((attachment) => URL.revokeObjectURL(attachment.previewUrl));
+      pendingAttachmentsRef.current = [];
+      setPendingAttachments([]);
       const profile = storageService.getProfile();
       setOwnerId(profile?.id || 'guest');
       setProfileAvatarUrl(profile?.avatarUrl || DEFAULT_STUDENT_AVATAR);
@@ -126,6 +143,7 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
     window.addEventListener('nexora:account-data-restored', accountChanged);
     return () => {
       window.removeEventListener('nexora:account-data-restored', accountChanged);
+      pendingAttachmentsRef.current.forEach((attachment) => URL.revokeObjectURL(attachment.previewUrl));
       requestController.current?.controller.abort();
     };
   }, []);
@@ -178,6 +196,10 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
     activeRequestId.current = null;
     sendingRef.current = false;
     setIsLoading(false);
+    setIsPreparingAttachments(false);
+    pendingAttachmentsRef.current.forEach((attachment) => URL.revokeObjectURL(attachment.previewUrl));
+    pendingAttachmentsRef.current = [];
+    setPendingAttachments([]);
     setMessages([]);
     setAttachedDocs([]);
     setAttachedImages([]);
@@ -193,6 +215,10 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
     activeRequestId.current = null;
     sendingRef.current = false;
     setIsLoading(false);
+    setIsPreparingAttachments(false);
+    pendingAttachmentsRef.current.forEach((attachment) => URL.revokeObjectURL(attachment.previewUrl));
+    pendingAttachmentsRef.current = [];
+    setPendingAttachments([]);
     setMessages(session.messages);
     setAttachedDocs(documentService.list(ownerId).filter((doc) => session.documentIds.includes(doc.id)));
     setAttachedImages([]);
@@ -211,26 +237,30 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
   const selectedDepartment = taxonomy?.departments.find((department) => department.id === departmentId);
   const selectedSubject = selectedCourse?.name || 'No course selected';
 
+  const queueFiles = (files: File[]) => {
+    const alreadyAttached = attachedImages.length + attachedDocs.length + pendingAttachmentsRef.current.length;
+    const remaining = Math.max(0, 5 - alreadyAttached);
+    const notices: string[] = [];
+    if (files.length > remaining) notices.push('You can attach up to 5 files per message.');
+    const supported = new Set(['pdf', 'docx', 'pptx', 'txt', 'md', 'markdown', 'png', 'jpg', 'jpeg', 'webp']);
+    const accepted: PendingAttachment[] = [];
+    for (const file of files.slice(0, remaining)) {
+      const extension = file.name.split('.').pop()?.toLowerCase() || '';
+      if (!supported.has(extension)) { notices.push(`${file.name}: unsupported file type.`); continue; }
+      const maxBytes = file.type.startsWith('image/') ? 10 * 1024 * 1024 : 25 * 1024 * 1024;
+      if (file.size <= 0 || file.size > maxBytes) { notices.push(`${file.name}: file must be under ${file.type.startsWith('image/') ? '10' : '25'} MB.`); continue; }
+      accepted.push({ id: newTutorSessionId(), file, previewUrl: URL.createObjectURL(file), status: 'selected' });
+    }
+    if (accepted.length) {
+      const next = [...pendingAttachmentsRef.current, ...accepted];
+      pendingAttachmentsRef.current = next;
+      setPendingAttachments(next);
+    }
+    setDocProcessing(notices.join(' · ') || null);
+  };
+
   const handleImageSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = Array.from(e.target.files || []);
-    const remaining = Math.max(0, 5 - attachedImages.length - attachedDocs.length);
-    if (files.length > remaining) alert('You can attach up to 5 files per message.');
-    files.slice(0, remaining).forEach((file) => {
-      if (file.size > 10 * 1024 * 1024) {
-        alert(`${file.name} is too large. Images must be under 10MB.`);
-        return;
-      }
-      void (async () => {
-        setDocProcessing(`Saving ${file.name}…`);
-        const uploaded = await documentService.upload(file, storageService.getProfile()?.id);
-        if (!uploaded.document) { setDocProcessing(uploaded.error || `Could not process ${file.name}.`); return; }
-        setAttachedDocs((prev) => [...prev.filter((doc) => doc.id !== uploaded.document!.id), uploaded.document!].slice(0, 5));
-        const reader = new FileReader();
-        reader.onload = () => setAttachedImages((prev) => [...prev, { base64: reader.result as string, mimeType: file.type || 'image/png', name: file.name }].slice(0, 5));
-        reader.readAsDataURL(file);
-        setDocProcessing(null);
-      })().catch((error: any) => setDocProcessing(error?.message || `Could not save ${file.name}.`));
-    });
+    queueFiles(Array.from(e.target.files || []));
     e.target.value = '';
   };
 
@@ -238,28 +268,9 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
     setAttachedImages((prev) => prev.filter((image) => image.name !== name));
   };
 
-  const handleDocSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = Array.from(e.target.files || []);
-    const remaining = Math.max(0, 5 - attachedImages.length - attachedDocs.length);
-    if (files.length > remaining) alert('You can attach up to 5 files per message.');
-    const selected = files.slice(0, remaining);
-    if (!selected.length) return;
-    setDocProcessing(`Processing ${selected.length} file${selected.length === 1 ? '' : 's'}…`);
-    try {
-      const results = await Promise.all(selected.map((file) => documentService.upload(file, storageService.getProfile()?.id, (stage) => {
-        setDocProcessing(stage === 'extracting' ? `Extracting ${file.name}…` : `Processing ${file.name}…`);
-      })));
-      const docs = results.flatMap((res) => res.document ? [res.document] : []);
-      if (docs.length) setAttachedDocs((prev) => [...prev, ...docs.filter((doc) => !prev.some((item) => item.id === doc.id))].slice(0, 5));
-      const errors = results.flatMap((res, index) => res.error ? [`${selected[index].name}: ${res.error}`] : []);
-      if (errors.length) setDocProcessing(errors.join(' · '));
-      else setDocProcessing(`${docs.length} file${docs.length === 1 ? '' : 's'} ready`);
-    } catch (err: any) {
-      setDocProcessing(err?.message || 'Document processing failed');
-    } finally {
-      setTimeout(() => setDocProcessing(null), 5000);
-      if (docInputRef.current) docInputRef.current.value = '';
-    }
+  const handleDocSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
+    queueFiles(Array.from(e.target.files || []));
+    e.target.value = '';
   };
 
   const pickFromLibrary = async (doc: DocumentItem) => {
@@ -288,8 +299,10 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
 
   const handleSendMessage = async (queryToSend?: string) => {
     const textToSend = (queryToSend || inputQuery).trim();
-    if ((!textToSend && !attachedImages.length && !attachedDocs.length) || isLoading || sendingRef.current) return;
+    const pendingAtSend = pendingAttachmentsRef.current;
+    if ((!textToSend && !attachedImages.length && !attachedDocs.length && !pendingAtSend.length) || isLoading || sendingRef.current) return;
     sendingRef.current = true;
+    setIsLoading(true);
     const requestId = newTutorSessionId();
     const conversationId = tutorSessionId;
     const requestOwnerId = ownerId;
@@ -297,8 +310,51 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
     const controller = new AbortController();
     requestController.current = { controller, conversationId, ownerId: requestOwnerId };
 
-    const currentImages = attachedImages;
-    const currentDocs = attachedDocs;
+    let preparedDocs: DocumentItem[] = [];
+    let preparedImages: Array<{ base64: string; mimeType: string; name: string }> = [];
+    if (pendingAtSend.length) {
+      setIsPreparingAttachments(true);
+      const pendingIds = new Set(pendingAtSend.map((attachment) => attachment.id));
+      setPendingAttachments((current) => current.map((attachment) => pendingIds.has(attachment.id) ? { ...attachment, status: 'preparing' } : attachment));
+      setDocProcessing(`Preparing ${pendingAtSend.length} attachment${pendingAtSend.length === 1 ? '' : 's'} for this message…`);
+      try {
+        const settled = await Promise.allSettled(pendingAtSend.map(async (attachment) => {
+          const result = await documentService.upload(attachment.file, requestOwnerId, (stage) => {
+            if (activeRequestId.current !== requestId || controller.signal.aborted) return;
+            setDocProcessing(stage === 'extracting' ? `Extracting ${attachment.file.name}…` : `Preparing ${attachment.file.name}…`);
+          });
+          if (!result.document || result.error) throw new Error(`${attachment.file.name}: ${result.error || 'could not be processed.'}`);
+          const imageData = attachment.file.type.startsWith('image/') ? await fileAsDataUrl(attachment.file) : '';
+          return { doc: result.document, image: imageData ? { base64: imageData, mimeType: attachment.file.type || 'image/png', name: attachment.file.name } : null };
+        }));
+        const failed = settled.find((item): item is PromiseRejectedResult => item.status === 'rejected');
+        if (failed) throw failed.reason;
+        const prepared = settled.map((item) => (item as PromiseFulfilledResult<{ doc: DocumentItem; image: { base64: string; mimeType: string; name: string } | null }>).value);
+        if (activeRequestId.current !== requestId || controller.signal.aborted || tutorSessionId !== conversationId || ownerId !== requestOwnerId) return;
+        preparedDocs = prepared.map((item) => item.doc);
+        preparedImages = prepared.flatMap((item) => item.image ? [item.image] : []);
+        setAttachedDocs((current) => [...current.filter((doc) => !preparedDocs.some((ready) => ready.id === doc.id)), ...preparedDocs].slice(-5));
+        setAttachedImages((current) => [...current, ...preparedImages].slice(-5));
+        const remaining = pendingAttachmentsRef.current.filter((attachment) => !pendingIds.has(attachment.id));
+        pendingAtSend.forEach((attachment) => URL.revokeObjectURL(attachment.previewUrl));
+        pendingAttachmentsRef.current = remaining;
+        setPendingAttachments(remaining);
+        setDocProcessing(null);
+        setIsPreparingAttachments(false);
+      } catch (error: any) {
+        if (activeRequestId.current !== requestId) return;
+        setPendingAttachments((current) => current.map((attachment) => pendingIds.has(attachment.id) ? { ...attachment, status: 'selected' } : attachment));
+        setDocProcessing(error?.message || 'Attachment preparation failed. Your files are still attached; try sending again.');
+        setIsLoading(false);
+        setIsPreparingAttachments(false);
+        activeRequestId.current = null;
+        if (requestController.current?.controller === controller) requestController.current = null;
+        sendingRef.current = false;
+        return;
+      }
+    }
+    const currentImages = [...attachedImages, ...preparedImages];
+    const currentDocs = [...attachedDocs.filter((doc) => !preparedDocs.some((ready) => ready.id === doc.id)), ...preparedDocs];
     const defaultPrompt = currentDocs.length
       ? `Please analyze ${currentDocs.map((doc) => `"${doc.name}"${workspaceDocument?.id === doc.id && workspacePage ? ` at page ${workspacePage}` : ''}`).join(', ')}.`
       : 'Please analyze the attached image/problem.';
@@ -308,7 +364,7 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
       content: textToSend || defaultPrompt,
       timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
       imagePreview: currentImages[0]?.base64,
-      attachmentNames: [...currentImages.map((image) => image.name), ...currentDocs.map((doc) => doc.name)],
+      attachmentNames: Array.from(new Set([...currentImages.map((image) => image.name), ...currentDocs.map((doc) => doc.name)])),
       documentIds: currentDocs.map((doc) => doc.id)
     };
 
@@ -650,25 +706,12 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
             key={msg.id}
             className={`flex items-start gap-3 ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}
           >
-            {msg.role === 'model' ? (
+            {msg.role === 'model' && (
               <div className="mt-0.5 flex w-8 shrink-0 flex-col items-center gap-1">
                 <div className="grid h-8 w-8 place-items-center overflow-hidden rounded-full border border-cyan-500/30 bg-cyan-500/10">
                   <NexoraLogo size="sm" showWordmark={false} className="[&>div:first-child]:h-7 [&>div:first-child]:w-7" />
                 </div>
                 <span className="text-center text-[8px] font-semibold leading-tight text-cyan-300">NEXORA AI</span>
-              </div>
-            ) : (
-              <div className="mt-0.5 h-8 w-8 shrink-0 overflow-hidden rounded-full border border-cyan-500/30 bg-slate-900">
-                <img
-                  src={profileAvatarUrl || DEFAULT_STUDENT_AVATAR}
-                  alt="Your account"
-                  className="h-full w-full object-cover"
-                  onError={(event) => {
-                    if (event.currentTarget.src !== new URL(DEFAULT_STUDENT_AVATAR, window.location.origin).href) {
-                      event.currentTarget.src = DEFAULT_STUDENT_AVATAR;
-                    }
-                  }}
-                />
               </div>
             )}
 
@@ -766,8 +809,17 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
             </div>
 
             {msg.role === 'user' && (
-              <div className="w-8 h-8 rounded-xl bg-indigo-500/20 border border-indigo-500/30 flex items-center justify-center shrink-0 mt-0.5">
-                <User className="w-4 h-4 text-indigo-400" />
+              <div className="mt-0.5 h-8 w-8 shrink-0 overflow-hidden rounded-full border border-cyan-500/30 bg-slate-900">
+                <img
+                  src={profileAvatarUrl || DEFAULT_STUDENT_AVATAR}
+                  alt="Your account"
+                  className="h-full w-full object-cover"
+                  onError={(event) => {
+                    if (event.currentTarget.src !== new URL(DEFAULT_STUDENT_AVATAR, window.location.origin).href) {
+                      event.currentTarget.src = DEFAULT_STUDENT_AVATAR;
+                    }
+                  }}
+                />
               </div>
             )}
           </div>
@@ -780,14 +832,14 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
             </div>
             <div className="p-3.5 bg-slate-950/90 border border-slate-800 rounded-2xl rounded-tl-sm text-xs text-cyan-300 flex items-center gap-2.5 shadow-md">
               <RefreshCw className="w-4 h-4 animate-spin text-cyan-400" />
-              <span>Analyzing academic invariants and synthesizing mathematical solution...</span>
+              <span>{isPreparingAttachments ? 'Preparing your selected attachments…' : 'Analyzing academic invariants and synthesizing mathematical solution...'}</span>
             </div>
           </div>
         )}
       </div>
 
       {/* Image Preview Thumbnail (if attached) */}
-      {(attachedImages.length > 0 || attachedDocs.length > 0) && (
+      {(attachedImages.length > 0 || attachedDocs.length > 0 || pendingAttachments.length > 0) && (
         <div className="px-4 py-2 bg-slate-950/90 border-t border-slate-800 flex flex-wrap items-center gap-2">
           {attachedImages.map((image) => (
             <div key={image.name} className="flex items-center gap-2 px-2 py-1 rounded-lg bg-slate-900 border border-cyan-500/30 max-w-[220px]">
@@ -802,7 +854,14 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
               <button type="button" onClick={() => setAttachedDocs((prev) => prev.filter((item) => item.id !== doc.id))} aria-label={`Remove ${doc.name}`} className="hover:text-white cursor-pointer"><X className="w-3 h-3" /></button>
             </div>
           ))}
-          <span className="text-[10px] text-slate-500 ml-auto">{attachedImages.length + attachedDocs.length}/5 files</span>
+          {pendingAttachments.map((attachment) => (
+            <div key={attachment.id} className="flex items-center gap-2 px-2 py-1 rounded-lg bg-slate-900 border border-cyan-500/30 max-w-[240px]">
+              {attachment.file.type.startsWith('image/') ? <img src={attachment.previewUrl} alt="" className="w-9 h-9 rounded object-cover" /> : <FileText className="w-4 h-4 shrink-0 text-cyan-300" />}
+              <span className="min-w-0"><span className="block text-[10px] text-slate-200 truncate">{attachment.file.name}</span><span className="block text-[9px] text-slate-500">{(attachment.file.size / 1024).toFixed(0)} KB · {attachment.status === 'preparing' ? 'Preparing…' : (attachment.file.name.split('.').pop() || 'file').toUpperCase()}</span></span>
+              <button type="button" disabled={isLoading} onClick={() => { const next = pendingAttachmentsRef.current.filter((item) => item.id !== attachment.id); pendingAttachmentsRef.current = next; setPendingAttachments(next); URL.revokeObjectURL(attachment.previewUrl); }} aria-label={`Remove ${attachment.file.name}`} className="text-slate-400 hover:text-rose-400 disabled:opacity-40"><X className="w-3.5 h-3.5" /></button>
+            </div>
+          ))}
+          <span className="text-[10px] text-slate-500 ml-auto">{attachedImages.length + attachedDocs.length + pendingAttachments.length}/5 files</span>
         </div>
       )}
 
@@ -833,7 +892,7 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
         <button
           type="button"
           onClick={() => docInputRef.current?.click()}
-          disabled={Boolean(docProcessing)}
+          disabled={isLoading}
           className="p-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-400 hover:text-emerald-400 transition-colors cursor-pointer shrink-0 disabled:opacity-50"
           title="Add up to 5 files (PDF/DOCX/PPTX/TXT/MD/images)"
         >
@@ -863,7 +922,8 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
         <button
           type="button"
           onClick={() => fileInputRef.current?.click()}
-          className="p-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-400 hover:text-cyan-400 transition-colors cursor-pointer shrink-0"
+          disabled={isLoading}
+          className="p-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-400 hover:text-cyan-400 transition-colors cursor-pointer shrink-0 disabled:opacity-50"
           title="Attach image of problem / circuit / handwriting"
         >
           <Image className="w-4 h-4" />
@@ -883,11 +943,11 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
           className="flex-1 min-h-11 max-h-40 resize-y bg-slate-900 border border-slate-800 rounded-xl px-4 py-2.5 text-xs sm:text-sm text-white placeholder-slate-400 outline-none focus:border-cyan-500 transition-colors"
         />
 
-        {isLoading && <button type="button" onClick={() => { requestController.current?.controller.abort(); }} className="p-2.5 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-300" title="Stop generation" aria-label="Stop generation"><Square className="w-4 h-4" /></button>}
+        {isLoading && <button type="button" disabled={isPreparingAttachments} onClick={() => { requestController.current?.controller.abort(); }} className="p-2.5 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-300 disabled:opacity-40" title={isPreparingAttachments ? 'Preparing selected attachments' : 'Stop generation'} aria-label="Stop generation"><Square className="w-4 h-4" /></button>}
 
         <button
           type="submit"
-          disabled={(!inputQuery.trim() && !attachedImages.length && !attachedDocs.length) || isLoading}
+          disabled={(!inputQuery.trim() && !attachedImages.length && !attachedDocs.length && !pendingAttachments.length) || isLoading}
           className="p-2.5 bg-gradient-to-r from-cyan-500 to-sky-500 hover:from-cyan-400 hover:to-sky-400 text-slate-950 rounded-xl transition-all disabled:opacity-50 cursor-pointer shrink-0 shadow-md"
         >
           <Send className="w-4 h-4" />

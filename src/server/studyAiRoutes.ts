@@ -137,7 +137,22 @@ async function ensureConversationOwnership(
       updated_at: new Date().toISOString()
     });
     if (insertError) {
-      return { ok: false, status: 403, error: 'Conversation could not be created for this account.' };
+      // A simultaneous first write for the same conversation can win the
+      // insert between our lookup and create. Re-check ownership before
+      // treating that unique-key race as an authorization failure.
+      if (insertError.code === '23505') {
+        const { data: raced, error: rereadError } = await db
+          .from('study_ai_conversations')
+          .select('id,user_id,title')
+          .eq('id', conversationId)
+          .maybeSingle();
+        if (rereadError) {
+          return { ok: false, status: 503, error: 'Conversation ownership could not be verified after a concurrent create.' };
+        }
+        if (raced?.user_id === userId) return { ok: true, existingTitle: raced.title || title || 'New conversation' };
+        if (raced) return { ok: false, status: 403, error: 'This conversation belongs to another account.' };
+      }
+      return { ok: false, status: 503, error: 'Conversation could not be created for this account.' };
     }
     return { ok: true, existingTitle: title || 'New conversation' };
   }

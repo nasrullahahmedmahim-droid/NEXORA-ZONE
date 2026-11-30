@@ -5,6 +5,7 @@ import { documentService } from '../../services/documents';
 import { storageService } from '../../services/storage';
 import { apiService } from '../../services/api';
 import { AiTutor } from '../study/AiTutor';
+import { StudyAtmosphereBackground } from '../layout/StudyAtmosphereBackground';
 
 const CodingLab = lazy(() => import('../coding/CodingLab').then((module) => ({ default: module.CodingLab })));
 const MeetWorkspace = lazy(() => import('../meet/MeetWorkspace').then((module) => ({ default: module.MeetWorkspace })));
@@ -97,7 +98,9 @@ export const StudyWorkspace: React.FC<Props> = ({ profile, theme, onSignIn }) =>
   ];
   const recentDocuments = useMemo(() => documents.slice(0, 12), [documents]);
 
-  return <div className="nexora-liquid-surface relative mx-auto min-h-[78vh] max-w-[1500px] overflow-hidden rounded-3xl border border-slate-700/70 bg-slate-950/90 shadow-2xl shadow-cyan-950/20">
+  return <div className="nexora-liquid-surface relative isolate mx-auto min-h-[78vh] max-w-[1500px] overflow-hidden rounded-3xl border border-slate-700/70 bg-transparent shadow-2xl shadow-cyan-950/20">
+    <StudyAtmosphereBackground className="absolute inset-0" />
+    <div className="relative z-10">
     <input ref={fileRef} type="file" multiple accept=".pdf,.pptx,.docx,.jpg,.jpeg,.png,.webp,.txt,.md,.csv,.xlsx" className="hidden" onChange={(event) => { if (event.target.files) void uploadFiles(event.target.files); event.target.value = ''; }} />
     <header className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 bg-slate-900/75 px-4 py-3 sm:px-6">
       <div className="flex items-center gap-3"><span className="grid h-9 w-9 place-items-center rounded-xl border border-cyan-400/25 bg-cyan-500/10 text-cyan-300"><BookOpen size={18} /></span><div><h1 className="text-sm font-bold text-white">My Study Workspace</h1><p className="text-[10px] text-slate-400">Saved for {profile.displayName}</p></div></div>
@@ -133,6 +136,7 @@ export const StudyWorkspace: React.FC<Props> = ({ profile, theme, onSignIn }) =>
           </div>}
         </div>
       </main>
+    </div>
     </div>
   </div>;
 };

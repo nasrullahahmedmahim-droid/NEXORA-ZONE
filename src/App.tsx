@@ -14,6 +14,7 @@ import { messagingService } from './services/messaging';
 // Layout & Branding
 import { Navbar } from './components/layout/Navbar';
 import { LiquidMotionLayer } from './components/layout/LiquidMotionLayer';
+import { StudyAtmosphereBackground } from './components/layout/StudyAtmosphereBackground';
 import { Footer } from './components/layout/Footer';
 import { OpeningIntro } from './components/branding/OpeningIntro';
 import { LoginWelcomeIntro } from './components/branding/LoginWelcomeIntro';
@@ -544,6 +545,9 @@ export default function App() {
   return (
     <div className={`${currentTab === 'classroom' ? 'h-dvh overflow-hidden' : 'min-h-dvh'} min-w-0 w-full bg-slate-950 text-slate-100 flex flex-col font-sans transition-[padding,color] duration-300 motion-reduce:transition-none relative selection:bg-cyan-500 selection:text-slate-950 md:pl-[4.5rem] ${sidebarExpanded ? 'lg:pl-64' : 'lg:pl-[4.5rem]'} ${currentTab === 'study' && studySidebarWidth === 256 ? 'lg:pr-64' : currentTab === 'study' && studySidebarWidth === 64 ? 'lg:pr-16' : 'lg:pr-0'}`}>
       <LiquidMotionLayer />
+
+      {theme === 'dark' && ['home', 'coding-lab', 'games', 'messages', 'about', 'calculator'].includes(currentTab) && <StudyAtmosphereBackground className="fixed inset-0" src="/assets/home-rain-background.mp4" overlayClassName="bg-slate-950/85" />}
+      {currentTab === 'study' && <StudyAtmosphereBackground className="fixed inset-0" />}
       
       {/* Dynamic Background: Ambient Glow & Particles Layer */}
       {ambientParticles && (

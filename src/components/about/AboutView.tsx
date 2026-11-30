@@ -10,7 +10,11 @@ import {
   GraduationCap,
   Cpu,
   Layers,
-  Heart
+  Heart,
+  Facebook,
+  Instagram,
+  Youtube,
+  ExternalLink
 } from 'lucide-react';
 
 interface AboutViewProps {
@@ -71,21 +75,21 @@ export const AboutView: React.FC<AboutViewProps> = ({ onReplayIntro, onPreviewWe
         <div className="flex items-center gap-2.5">
           <Users className="w-5 h-5 text-cyan-400" />
           <h2 className="text-xl sm:text-2xl font-black tracking-tight text-white">
-            Meet the Creators &amp; Manager
+            Meet the Creator &amp; Team
           </h2>
         </div>
         <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
-          NEXORA was created by Nasrullah Ahmed, a Computer Science & Engineering student at Daffodil International University.
+          NEXORA was originated and created by Nasrullah Ahmed Mahim, who established the product vision and leads its development, coordination, strategy, and branding with contributions from the team.
         </p>
 
         <div className="grid grid-cols-1 gap-6">
           
-          {/* Creator 1: Nasrullah */}
+          {/* Founder and original inventor: Nasrullah */}
           <div className="p-6 rounded-2xl bg-slate-900/90 border border-slate-800 hover:border-cyan-500/40 transition-all shadow-lg flex flex-col sm:flex-row gap-5 items-center sm:items-start text-center sm:text-left">
             <div className="relative shrink-0">
               <img
                 src="/assets/aistudio/nasrullah_17925714.jpg"
-                alt="Nasrullah - DIU CSE Batch 70"
+                alt="Nasrullah Ahmed Mahim - Founder and Original Inventor of NEXORA"
                 referrerPolicy="no-referrer"
                 className="w-24 h-24 sm:w-28 sm:h-28 rounded-2xl object-cover object-top ring-2 ring-cyan-500/50 shadow-md"
               />
@@ -96,7 +100,8 @@ export const AboutView: React.FC<AboutViewProps> = ({ onReplayIntro, onPreviewWe
 
             <div className="space-y-2 flex-1">
               <div>
-                <h3 className="text-lg font-bold text-white">Nasrullah Ahmed</h3>
+                <h3 className="text-lg font-bold text-white">NASRULLAH AHMED MAHIM</h3>
+                <p className="mt-1 text-sm font-semibold text-cyan-300">Founder &amp; Original Inventor of NEXORA</p>
                 <div className="flex flex-wrap items-center justify-center sm:justify-start gap-1.5 text-xs text-cyan-400 font-mono mt-0.5">
                   <GraduationCap className="w-3.5 h-3.5" />
                   <span>Department: Computer Science &amp; Engineering</span>
@@ -107,19 +112,33 @@ export const AboutView: React.FC<AboutViewProps> = ({ onReplayIntro, onPreviewWe
                 <p><span className="text-slate-500">Registration ID:</span> 253-15-774</p>
                 <p><span className="text-slate-500">University:</span> Daffodil International University</p>
               </div>
+              <div className="pt-1">
+                <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-400">NEXORA responsibilities</h4>
+                <p className="mt-1 text-xs leading-relaxed text-slate-300">AI Builder · Project Manager · Lead Project Architect · AI Product Developer · Visionary &amp; Concept Creator · Project Strategist · Technology &amp; Innovation Lead · Marketing &amp; Branding Lead</p>
+                <p className="mt-1 text-xs text-slate-400">Originated the NEXORA concept and established its vision; leads product direction and coordinates development with the team.</p>
+              </div>
+              <div className="pt-1">
+                <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-400">Social profiles</h4>
+                <div className="mt-2 flex flex-wrap justify-center gap-2 sm:justify-start">
+                  <a href="https://www.facebook.com/share/1Dn5GiU9XY/" target="_blank" rel="noopener noreferrer" aria-label="Facebook profile" className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 px-2.5 py-1.5 text-xs text-slate-200 transition-colors hover:border-cyan-500/50 hover:text-cyan-300"><Facebook size={14} />Facebook<ExternalLink size={11} /></a>
+                  <a href="https://www.youtube.com/@NasrullahAhmed666" target="_blank" rel="noopener noreferrer" aria-label="YouTube main primary channel" className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 px-2.5 py-1.5 text-xs text-slate-200 transition-colors hover:border-cyan-500/50 hover:text-cyan-300"><Youtube size={14} />YouTube · Main</a>
+                  <a href="https://www.youtube.com/@Nasrullah-666" target="_blank" rel="noopener noreferrer" aria-label="YouTube secondary channel" className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 px-2.5 py-1.5 text-xs text-slate-200 transition-colors hover:border-cyan-500/50 hover:text-cyan-300"><Youtube size={14} />YouTube · Secondary</a>
+                  <a href="https://www.instagram.com/nasrullah_evaan?cnvx=MTMzNnZzaDdoZ25haA==" target="_blank" rel="noopener noreferrer" aria-label="Instagram profile" className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 px-2.5 py-1.5 text-xs text-slate-200 transition-colors hover:border-cyan-500/50 hover:text-cyan-300"><Instagram size={14} />Instagram<ExternalLink size={11} /></a>
+                </div>
+              </div>
             </div>
           </div>
 
-          {/* Project Manager: Mehedi Hasan Rifat */}
+          {/* Contest teammate: Mehedi Hasan Rifat */}
           <div className="p-6 rounded-2xl bg-slate-900/90 border border-slate-800 hover:border-indigo-500/40 transition-all shadow-lg flex flex-col sm:flex-row gap-5 items-center sm:items-start text-center sm:text-left">
             <div className="relative shrink-0">
               <img
                 src="/assets/aistudio/mehedi_hasan_rifat.jpeg"
-                alt="Mehedi Hasan Rifat, Project Manager"
+                alt="Mehedi Hasan Rifat, Team-mate for the Contest"
                 className="w-24 h-24 sm:w-28 sm:h-28 rounded-2xl object-cover object-top ring-2 ring-indigo-400/40 shadow-md"
               />
               <span className="absolute -bottom-1 -right-1 px-2 py-0.5 rounded-full bg-indigo-400 text-[10px] font-bold text-slate-950 font-mono">
-                MANAGER
+                TEAMMATE
               </span>
             </div>
 
@@ -133,7 +152,7 @@ export const AboutView: React.FC<AboutViewProps> = ({ onReplayIntro, onPreviewWe
               </div>
 
               <div className="space-y-1 text-xs text-slate-300">
-                <p><span className="text-slate-500">Role:</span> Project Manager</p>
+                <p><span className="text-slate-500">Role:</span> Team-mate for the Contest</p>
                 <p><span className="text-slate-500">University:</span> Daffodil International University</p>
               </div>
             </div>

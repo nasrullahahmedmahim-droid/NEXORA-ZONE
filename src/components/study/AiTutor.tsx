@@ -78,7 +78,9 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
   // Multimodal image attachment
   const [attachedImages, setAttachedImages] = useState<Array<{ base64: string; mimeType: string; name: string }>>([]);
   // Document attachment (PDF/DOCX/PPTX/TXT/MD/images) — extracted once, reused as AI context
-  const [attachedDocs, setAttachedDocs] = useState<DocumentItem[]>(() => documentService.list(ownerId).filter((doc) => (initialTutorSessions[0]?.documentIds || []).includes(doc.id)));
+  // These are only the files selected for the next message. Historical
+  // attachments stay on their sent messages and are not re-added to composer.
+  const [attachedDocs, setAttachedDocs] = useState<DocumentItem[]>([]);
   const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
   const pendingAttachmentsRef = useRef<PendingAttachment[]>([]);
   const [docProcessing, setDocProcessing] = useState<string | null>(null);
@@ -153,7 +155,7 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
     const ownerSessions = readTutorSessions(window.localStorage, ownerId);
     const session = ownerSessions[0] || readTutorSession(window.localStorage, ownerId);
     setMessages(session.messages);
-    setAttachedDocs(documentService.list(ownerId).filter((doc) => session.documentIds.includes(doc.id)));
+    setAttachedDocs([]);
     setTutorSessionId(session.id);
     setSessions(ownerSessions);
     setSessionOwner(ownerId);
@@ -169,11 +171,6 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
       setSessions(remoteSessions);
       setTutorSessionId(selected.id);
       setMessages(selected.messages);
-      setAttachedDocs((remote[0].documents || []).filter(Boolean).map((doc: any) => ({
-        id: doc.id, studentId: ownerId, name: doc.original_filename, type: doc.mime_type, size: doc.file_size,
-        pageCount: doc.page_count, pages: [], extractedText: '', uploadedAt: new Date().toISOString(),
-        parsedStructure: { headings: [], extractionStatus: doc.extraction_status, cloudIndexed: true }
-      })));
     }).catch(() => undefined);
     return () => { active = false; };
   }, [ownerId]);
@@ -183,7 +180,8 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
     const timer = window.setTimeout(() => {
       const title = messages.find((message) => message.role === 'user')?.content.slice(0, 72) || 'New conversation';
       const persisted = readTutorSessions(window.localStorage, ownerId);
-      const next = upsertTutorSession(persisted, { id: tutorSessionId, messages, documentIds: attachedDocs.map((doc) => doc.id), title, updatedAt: new Date().toISOString() });
+      const documentIds = Array.from(new Set([...attachedDocs.map((doc) => doc.id), ...messages.flatMap((message) => message.documentIds || [])]));
+      const next = upsertTutorSession(persisted, { id: tutorSessionId, messages, documentIds, title, updatedAt: new Date().toISOString() });
       setSessions(next);
       writeTutorSessions(window.localStorage, ownerId, next);
     }, 400);
@@ -220,14 +218,9 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
     pendingAttachmentsRef.current = [];
     setPendingAttachments([]);
     setMessages(session.messages);
-    setAttachedDocs(documentService.list(ownerId).filter((doc) => session.documentIds.includes(doc.id)));
+    setAttachedDocs([]);
     setAttachedImages([]);
     setTutorSessionId(session.id);
-    try {
-      const remote = await apiService.listStudyConversations();
-      const stored = remote?.find((item) => item.id === sessionId);
-      if (stored && ownerId === storageService.getProfile()?.id) setAttachedDocs((stored.documents || []).filter(Boolean).map((doc: any) => ({ id: doc.id, studentId: ownerId, name: doc.original_filename, type: doc.mime_type, size: doc.file_size, pageCount: doc.page_count, pages: [], extractedText: '', uploadedAt: new Date().toISOString(), parsedStructure: { headings: [], extractionStatus: doc.extraction_status, cloudIndexed: true } })));
-    } catch { /* Locally cached documents remain available when cloud history is offline. */ }
   };
 
   const departmentCourses = useMemo(() => taxonomy?.courses
@@ -423,6 +416,7 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
     }
 
     setAttachedImages([]);
+    setAttachedDocs([]);
     if (fileInputRef.current) fileInputRef.current.value = '';
     learningIntelligence.recordEvent({ studentId: requestOwnerId, eventType: 'ai_tutor_interaction', module: 'ai_tutor', courseId: selectedCourse?.id, topicId: selectedCourse?.name || undefined, metadata: { hasAttachments: Boolean(currentImages.length || currentDocs.length), messageLength: textToSend.length } });
 

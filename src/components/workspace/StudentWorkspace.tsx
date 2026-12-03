@@ -17,12 +17,21 @@ import {
   Target,
   Download,
   Trash2,
-  ExternalLink
+  ExternalLink,
+  Network
 } from 'lucide-react';
 import { storageService } from '../../services/storage';
 import { UserProfile, DocumentItem, StudyNote, Flashcard, ExamAttempt, LearningRoadmap } from '../../types';
-import { learningIntelligence } from '../../services/learningIntelligence';
+import { buildDigitalTwin, learningIntelligence } from '../../services/learningIntelligence';
+import { evaluateBktBaseline } from '../../services/nali';
 import { useProgressMetrics } from '../../services/useProgressMetrics';
+import { FocusGuardian } from '../home/FocusGuardian';
+import { KnowledgeGraphPanel } from './KnowledgeGraphPanel';
+import { AcademicNavigatorPanel } from './AcademicNavigatorPanel';
+import { MistakeAutopsyPanel } from './MistakeAutopsyPanel';
+import { AcademicRecoveryPanel } from './AcademicRecoveryPanel';
+import { ResearchIntelligencePanel } from './ResearchIntelligencePanel';
+import { AcademicAchievementsPanel } from './AcademicAchievementsPanel';
 
 interface StudentWorkspaceProps {
   profile: UserProfile;
@@ -38,13 +47,14 @@ export const StudentWorkspace: React.FC<StudentWorkspaceProps> = ({
   onOpenPdfReader
 }) => {
   const [activeSection, setActiveSection] = useState<
-    'documents' | 'notes' | 'flashcards' | 'exams' | 'roadmaps' | 'progress'
+    'documents' | 'notes' | 'flashcards' | 'exams' | 'roadmaps' | 'progress' | 'knowledge' | 'research'
   >('roadmaps');
 
   const [documents, setDocuments] = useState<DocumentItem[]>([]);
   const [notes, setNotes] = useState<StudyNote[]>([]);
   const [flashcards, setFlashcards] = useState<Flashcard[]>([]);
   const [exams, setExams] = useState<ExamAttempt[]>([]);
+  const [studySessions, setStudySessions] = useState(() => storageService.getStudySessions());
   const [roadmap, setRoadmap] = useState<LearningRoadmap | null>(null);
   const [roadmapMessage, setRoadmapMessage] = useState('');
   const [weeklyAvailability, setWeeklyAvailability] = useState<number>(() => {
@@ -52,12 +62,16 @@ export const StudentWorkspace: React.FC<StudentWorkspaceProps> = ({
     return Number.isFinite(saved) && saved >= 0 ? saved : 0;
   });
   const [isGeneratingRoadmap, setIsGeneratingRoadmap] = useState<boolean>(false);
-  const studySessions = storageService.getStudySessions();
+  const [twinCorrection, setTwinCorrection] = useState<{ topic: string; target: string }>({ topic: '', target: '' });
+  const [twinMessage, setTwinMessage] = useState('');
   const timeZone = selectedTimeZone || Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
   const progress = useProgressMetrics(profile.id, studySessions, timeZone);
   const studyStreakDays = progress.snapshot.metrics.currentStreak;
   const totalStudyMinutes = progress.snapshot.metrics.totalStudyMinutes;
   const bestExamScore = exams.reduce<number | null>((best, exam) => best === null ? exam.percentage : Math.max(best, exam.percentage), null);
+  const twin = buildDigitalTwin({ mastery: learningIntelligence.getMastery(), events: learningIntelligence.getProfileLearningEvents().filter((event) => event.studentId === profile.id) });
+  const twinModel = evaluateBktBaseline();
+  const twinRecommendations = learningIntelligence.getRecommendations();
 
   useEffect(() => {
     const refresh = () => {
@@ -67,6 +81,7 @@ export const StudentWorkspace: React.FC<StudentWorkspaceProps> = ({
       setNotes(storageService.getNotes());
       setFlashcards(storageService.getFlashcards());
       setExams(storageService.getExams());
+      setStudySessions(storageService.getStudySessions());
       const saved = storageService.getRoadmap();
       setRoadmap(saved?.studentId === profile.id && saved.title === 'Your learning plan' ? saved : null);
     };
@@ -207,7 +222,9 @@ export const StudentWorkspace: React.FC<StudentWorkspaceProps> = ({
           { id: 'notes', label: `My Notes (${notes.length})`, icon: FileText },
           { id: 'flashcards', label: `My Flashcards (${flashcards.length})`, icon: Layers },
           { id: 'exams', label: `My Exams (${exams.length})`, icon: Award },
-          { id: 'progress', label: 'Learning Progress & Weak Areas', icon: BarChart3 }
+          { id: 'knowledge', label: 'Knowledge Graph', icon: Network },
+          { id: 'research', label: 'Research Intelligence', icon: Sparkles },
+          { id: 'progress', label: 'Learning Progress & Digital Twin', icon: BarChart3 }
         ].map((tab) => {
           const Icon = tab.icon;
           const isActive = activeSection === tab.id;
@@ -231,6 +248,7 @@ export const StudentWorkspace: React.FC<StudentWorkspaceProps> = ({
       {/* 1. My Learning Roadmap */}
       {activeSection === 'roadmaps' && (
         <div className="space-y-6">
+          <AcademicNavigatorPanel profile={profile} academic={storageService.getAcademicProfile(profile.id)} documents={documents} notes={notes} flashcards={flashcards} mastery={learningIntelligence.getMastery()} onNavigateTab={onNavigateTab} />
           {roadmap ? (
             <div className="p-6 sm:p-8 rounded-3xl bg-slate-900/90 border border-slate-800 space-y-6 shadow-xl">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-800 pb-4">
@@ -494,6 +512,7 @@ export const StudentWorkspace: React.FC<StudentWorkspaceProps> = ({
             ))}
             {!exams.length && <EmptyState title="No examination attempts yet" detail="Completed practice attempts will appear here. Official exams are not fabricated." />}
           </div>
+          <MistakeAutopsyPanel profile={profile} />
         </div>
       )}
 
@@ -519,8 +538,27 @@ export const StudentWorkspace: React.FC<StudentWorkspaceProps> = ({
               <div className="text-slate-400 text-[10px] mt-1">Parsed Documents</div>
             </div>
           </div>
+          <section className="space-y-4 rounded-2xl border border-cyan-900/60 bg-slate-950/50 p-4 sm:p-5">
+            <header><h4 className="text-sm font-bold text-cyan-200">NALI Digital Learning Twin</h4><p className="mt-1 text-[11px] text-slate-400">Per-topic estimates use verified practice evidence. Reading, tutor questions, timers, and webcam signals do not count as mastery.</p></header>
+            <div className="grid gap-2 sm:grid-cols-3">{[
+              ['Unseen', twin.filter((item) => item.state === 'unseen').length],
+              ['Weak evidence', twin.filter((item) => item.state === 'weak-evidence').length],
+              ['Demonstrated', twin.filter((item) => item.state === 'demonstrated').length]
+            ].map(([label, count]) => <div key={label} className="rounded-xl border border-slate-800 bg-slate-900/70 p-3"><div className="text-xl font-black text-white">{count}</div><div className="text-[10px] text-slate-400">{label}</div></div>)}</div>
+            <div className="space-y-2">{twin.map((item) => <article key={`${item.courseId || 'course'}:${item.topicId}`} className="rounded-xl border border-slate-800 bg-slate-900/75 p-3"><div className="flex flex-wrap items-center justify-between gap-2"><div><strong className="text-xs text-white">{item.topicId}</strong><span className="ml-2 text-[10px] text-slate-500">{item.courseId ? `Course ${item.courseId}` : 'Unassigned course'} · {item.state} · {item.confidenceLabel} confidence</span></div><span className="text-xs font-bold text-cyan-200">{Math.round(item.probability * 100)}% estimated mastery</span></div><p className="mt-1 text-[11px] text-slate-400">{item.explanation}</p><p className="mt-1 text-[10px] text-slate-500">{item.correctCount ?? 0} correct / {item.incorrectCount ?? 0} incorrect · {item.evidenceReferences?.length || 0} evidence refs · Last assessed {item.lastEvidenceAt ? new Date(item.lastEvidenceAt).toLocaleDateString() : 'unknown'}{item.nextReviewAt ? ` · Suggested review ${new Date(item.nextReviewAt).toLocaleDateString()}` : ''}</p>{item.recentResults.length > 0 && <p className="mt-1 text-[10px] text-slate-500">Recent results: {item.recentResults.map((result) => `${result.correct ? 'correct' : 'incorrect'} (${result.module})`).join(' · ')}</p>}{item.forgotten && <span className="mt-2 inline-flex rounded-md bg-amber-950/50 px-2 py-1 text-[10px] text-amber-200">Stale evidence · reassess this topic</span>}{item.mappingCorrection && <span className="mt-2 block text-[10px] text-emerald-300">Mapping corrected: {item.mappingCorrection}</span>}</article>)}{!twin.length && <EmptyState title="Your Twin is warming up" detail="Complete topic-tagged practice in Exam Arena or Flashcards to establish a topic-specific estimate. One lucky answer will remain weak evidence." />}</div>
+            {twin.length > 0 && <form className="grid gap-2 sm:grid-cols-[1fr_1fr_auto]" onSubmit={(event) => { event.preventDefault(); try { const mapped = learningIntelligence.correctMasteryMapping({ studentId: profile.id, fromTopicId: twinCorrection.topic, toTopicId: twinCorrection.target }); setTwinMessage(`Moved ${mapped.evidenceCount} observations to ${mapped.topicId}; the original events retain correction metadata.`); setTwinCorrection({ topic: '', target: '' }); } catch (cause) { setTwinMessage(cause instanceof Error ? cause.message : 'Could not correct the topic mapping.'); } }}><select aria-label="Incorrect topic mapping" value={twinCorrection.topic} onChange={(event) => setTwinCorrection((current) => ({ ...current, topic: event.target.value }))} className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"><option value="">Correct a wrong topic mapping…</option>{twin.map((item) => <option key={`${item.courseId}:${item.topicId}`} value={item.topicId}>{item.topicId}</option>)}</select><input aria-label="Correct topic name" value={twinCorrection.target} onChange={(event) => setTwinCorrection((current) => ({ ...current, target: event.target.value }))} placeholder="Correct topic name" maxLength={160} className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"/><button disabled={!twinCorrection.topic || !twinCorrection.target.trim()} className="rounded-lg bg-indigo-300 px-3 py-2 text-xs font-bold text-slate-950 disabled:opacity-40">Remap evidence</button></form>}
+            {twinMessage && <p role="status" className="text-[11px] text-cyan-200">{twinMessage}</p>}
+            <div className="rounded-xl border border-indigo-900/60 bg-indigo-950/20 p-3"><p className="text-[11px] font-semibold text-indigo-200">NALI practice recommendations</p>{twinRecommendations.slice(0, 5).map((item) => <p key={item.conceptId} className="mt-1 text-[10px] text-slate-300">{item.conceptId}: {item.reason} · {Math.round(item.mastery * 100)}% mastery, {Math.round(item.confidence * 100)}% confidence</p>)}{!twinRecommendations.length && <p className="mt-1 text-[10px] text-slate-500">Recommendations appear after practice evidence is recorded.</p>}</div>
+            <details className="rounded-xl border border-slate-800 bg-slate-900/60 p-3"><summary className="cursor-pointer text-[11px] font-semibold text-slate-300">Model assumptions and calibration status</summary><p className="mt-2 text-[10px] text-slate-400">{twinModel.model}. {twinModel.note}</p><ul className="mt-2 list-inside list-disc space-y-1 text-[10px] text-slate-500">{twinModel.assumptions.map((item) => <li key={item}>{item}</li>)}</ul></details>
+          </section>
+          <AcademicRecoveryPanel profile={profile} concepts={twin} attempts={exams} cards={flashcards} documents={documents} onNavigateTab={onNavigateTab}/>
+          <AcademicAchievementsPanel attempts={exams}/>
+          <FocusGuardian key={profile.id} ownerId={profile.id} onStartFocusRoom={() => onNavigateTab('focus-room')}/>
         </div>
       )}
+
+      {activeSection === 'knowledge' && <KnowledgeGraphPanel ownerId={profile.id} documents={documents} masteryTopics={learningIntelligence.getMastery()} />}
+      {activeSection === 'research' && <ResearchIntelligencePanel profile={profile}/>}
 
     </div>
   );

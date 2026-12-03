@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { NexoraLogo } from '../branding/NexoraLogo';
 import { UserProfile } from '../../types';
-import { Menu, X, Sun, Moon, Sparkles, BookOpen, Gamepad2, MessageSquare, User, Info, Sliders, FolderOpen, GraduationCap, CalendarDays, Code2, Calculator, Presentation, PenTool, PanelLeftClose, PanelLeftOpen, Pin, PinOff, LogOut } from 'lucide-react';
+import { Menu, X, Sun, Moon, Sparkles, BookOpen, Gamepad2, MessageSquare, User, Info, Sliders, FolderOpen, GraduationCap, CalendarDays, Code2, Calculator, Presentation, PenTool, PanelLeftClose, PanelLeftOpen, Pin, PinOff, LogOut, LayoutGrid } from 'lucide-react';
 import { appPathForTab } from '../../services/appRouting';
 import { WhiteMusicPlayer } from '../audio/WhiteMusicPlayer';
 
@@ -14,6 +14,7 @@ interface NavbarProps {
   onOpenAuthModal: () => void;
   onOpenSettings?: () => void;
   onSignOut: () => void;
+  isSigningOut?: boolean;
   unreadMessages?: number;
   onExpandedChange?: (expanded: boolean) => void;
 }
@@ -27,6 +28,7 @@ export const Navbar: React.FC<NavbarProps> = ({
   onOpenAuthModal,
   onOpenSettings,
   onSignOut,
+  isSigningOut = false,
   unreadMessages = 0,
   onExpandedChange
 }) => {
@@ -104,6 +106,7 @@ export const Navbar: React.FC<NavbarProps> = ({
     { id: 'routine', label: 'Routine', icon: CalendarDays },
     { id: 'qbank', label: 'QBank', icon: GraduationCap },
     { id: 'workspace', label: 'Workspace', icon: FolderOpen },
+    { id: 'features', label: 'Feature Pages', icon: LayoutGrid },
     { id: 'study', label: 'Study AI', icon: Sparkles },
     { id: 'coding-lab', label: 'Coding Lab', icon: Code2 },
     { id: 'calculator', label: 'Calculator', icon: Calculator },
@@ -148,7 +151,7 @@ export const Navbar: React.FC<NavbarProps> = ({
           <button type="button" onClick={() => { onSelectTab('profile'); setAccountMenuOpen(false); if (mobile) setMobileMenuOpen(false); }} className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-slate-200 hover:bg-slate-800"><User className="h-3.5 w-3.5"/>Profile</button>
           {onOpenSettings && <button type="button" onClick={() => { onOpenSettings(); setAccountMenuOpen(false); }} className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-slate-200 hover:bg-slate-800"><Sliders className="h-3.5 w-3.5"/>Settings</button>}
           <button type="button" onClick={() => { setAccountMenuOpen(false); onOpenAuthModal(); }} className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-slate-200 hover:bg-slate-800"><User className="h-3.5 w-3.5"/>Account & sync</button>
-          <button type="button" onClick={() => { setAccountMenuOpen(false); onSignOut(); }} className="mt-1 flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-rose-300 hover:bg-rose-950/40"><LogOut className="h-3.5 w-3.5"/>Sign out</button>
+          <button type="button" disabled={isSigningOut} onClick={onSignOut} aria-busy={isSigningOut} className="mt-1 flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-rose-300 hover:bg-rose-950/40 disabled:cursor-wait disabled:opacity-60"><LogOut className="h-3.5 w-3.5"/>{isSigningOut ? 'Signing out…' : 'Sign out'}</button>
         </div>}
       </div> : <button onClick={onOpenAuthModal} className={`grid shrink-0 place-items-center rounded-xl bg-white text-xs font-bold text-slate-950 transition-colors hover:bg-cyan-100 ${mobile ? 'h-9 w-9' : 'h-7 w-7'}`} aria-label="Sign in" title="Sign in"><User className="h-4 w-4"/></button>}
   </div>;

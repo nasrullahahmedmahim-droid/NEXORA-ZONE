@@ -54,7 +54,7 @@ function fileAsDataUrl(file: File): Promise<string> {
   });
 }
 
-export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage?: number }> = ({ workspaceDocument, workspacePage }) => {
+export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage?: number; readingBoundaryPage?: number; initialPrompt?: string; simpleMode?: boolean }> = ({ workspaceDocument, workspacePage, readingBoundaryPage, initialPrompt, simpleMode = false }) => {
   const [ownerId, setOwnerId] = useState(() => storageService.getProfile()?.id || 'guest');
   const [profileAvatarUrl, setProfileAvatarUrl] = useState(() => storageService.getProfile()?.avatarUrl || DEFAULT_STUDENT_AVATAR);
   const [initialTutorSessions] = useState(() => readTutorSessions(window.localStorage, ownerId));
@@ -75,6 +75,8 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
   const [showNaliMemory, setShowNaliMemory] = useState(false);
   const [answerFeedback, setAnswerFeedback] = useState<Record<string, boolean>>({});
 
+  useEffect(() => { if (initialPrompt) setInputQuery(initialPrompt); }, [initialPrompt]);
+
   // Multimodal image attachment
   const [attachedImages, setAttachedImages] = useState<Array<{ base64: string; mimeType: string; name: string }>>([]);
   // Document attachment (PDF/DOCX/PPTX/TXT/MD/images) — extracted once, reused as AI context
@@ -94,6 +96,7 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
   const [showConfig, setShowConfig] = useState<boolean>(false);
 
   const [messages, setMessages] = useState<ChatMessage[]>(initialTutorSessions[0]?.messages || []);
+  const focusSimpleSessionInitialized = useRef(false);
   const requestController = useRef<{ controller: AbortController; conversationId: string; ownerId: string } | null>(null);
   const activeRequestId = useRef<string | null>(null);
   const sendingRef = useRef(false);
@@ -152,6 +155,15 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
 
   useEffect(() => {
     if (sessionOwner === ownerId) return;
+    if (simpleMode) {
+      setMessages([]);
+      setAttachedDocs([]);
+      setAttachedImages([]);
+      setTutorSessionId(newTutorSessionId());
+      setSessions([]);
+      setSessionOwner(ownerId);
+      return;
+    }
     const ownerSessions = readTutorSessions(window.localStorage, ownerId);
     const session = ownerSessions[0] || readTutorSession(window.localStorage, ownerId);
     setMessages(session.messages);
@@ -159,9 +171,16 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
     setTutorSessionId(session.id);
     setSessions(ownerSessions);
     setSessionOwner(ownerId);
-  }, [ownerId, sessionOwner]);
+  }, [ownerId, sessionOwner, simpleMode]);
 
   useEffect(() => {
+    if (!simpleMode || focusSimpleSessionInitialized.current) return;
+    focusSimpleSessionInitialized.current = true;
+    startNewConversation();
+  }, [simpleMode]);
+
+  useEffect(() => {
+    if (simpleMode) return;
     let active = true;
     apiService.listStudyConversations().then((remote) => {
       if (!active || !remote?.length || storageService.getProfile()?.id !== ownerId) return;
@@ -173,7 +192,7 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
       setMessages(selected.messages);
     }).catch(() => undefined);
     return () => { active = false; };
-  }, [ownerId]);
+  }, [ownerId, simpleMode]);
 
   useEffect(() => {
     if (sessionOwner !== ownerId) return;
@@ -384,10 +403,11 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
         if (storageService.getProfile()?.id && !attached) throw new Error('Sign in again to attach these documents to this conversation.');
         const workspacePageHint = workspaceDocument && workspacePage ? ` ${workspaceDocument.name} page ${workspacePage}` : '';
         const retrievalQuery = `${textToSend || defaultPrompt}${workspacePageHint}`;
-        const cloudPassages = await apiService.retrieveStudyContext(currentDocs.map((doc) => doc.id), retrievalQuery, conversationId, controller.signal);
+        const boundary = workspaceDocument && readingBoundaryPage != null ? { documentId: workspaceDocument.id, pageNumber: readingBoundaryPage } : undefined;
+        const cloudPassages = await apiService.retrieveStudyContext(currentDocs.map((doc) => doc.id), retrievalQuery, conversationId, controller.signal, boundary);
         if (activeRequestId.current !== requestId || controller.signal.aborted) return;
         retrievedPassages = cloudPassages === null
-          ? documentService.retrieveForDocuments(currentDocs.map((doc) => doc.id), retrievalQuery, 20)
+          ? documentService.retrieveForDocuments(currentDocs.map((doc) => doc.id), retrievalQuery, 20, boundary)
           : cloudPassages;
         // An empty array is an authoritative result (the query may not match).
         // Do not silently substitute a broad summary and claim it answered the question.
@@ -439,9 +459,11 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
         const mathAssignment = /\b(?:solve|answer|work\s*out|complete|do)\b.*\b(?:all|every|each|part\s*(?:\d+|one|two|three)|questions?|problems?|ode|maths?|mathematics)\b|\b(?:all|every)\s+(?:part\s*(?:\d+|one|two|three)|questions?|problems?|ode|maths?|mathematics)\b/i.test(textToSend);
         const profileId = requestOwnerId;
         const persistentSignals = await learningIntelligence.getPersistentLearningSignals(profileId);
+        if (controller.signal.aborted || activeRequestId.current !== requestId) return;
         const learningEvents = persistentSignals.events.slice(-120);
         const taskType = classifyStudyTask(textToSend, currentDocs.length > 0, currentImages.length > 0);
         const persistentMemories = await learningIntelligence.getRelevantMemories(textToSend, selectedCourse?.id ? String(selectedCourse.id) : undefined, selectedCourse?.name || undefined, 8);
+        if (controller.signal.aborted || activeRequestId.current !== requestId) return;
         const mastery = persistentSignals.mastery.filter((state) => state.classification !== 'insufficient-evidence').slice(0, 12);
         const mistakeCounts = new Map<string, number>();
         learningEvents.filter((event) => event.eventType === 'question_incorrect' || event.metadata?.correct === false).forEach((event) => {
@@ -540,7 +562,7 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
       }));
 
       const res = await apiService.askAiTutor({
-        subject: [selectedDepartment?.name, semester ? `Semester ${semester}` : '', selectedCourse?.name].filter(Boolean).join(' · ') || 'No academic course selected',
+        subject: simpleMode ? 'No academic course selected' : [selectedDepartment?.name, semester ? `Semester ${semester}` : '', selectedCourse?.name].filter(Boolean).join(' · ') || 'No academic course selected',
         question: textToSend || defaultPrompt,
         mode,
         history,
@@ -586,7 +608,7 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
   };
 
   return (
-    <div className="bg-slate-900/90 border border-slate-800 rounded-3xl flex min-h-[30rem] h-[min(82dvh,740px)] min-w-0 flex-col shadow-xl overflow-hidden backdrop-blur-md">
+    <div className="bg-slate-900/55 border border-slate-800/80 rounded-3xl flex min-h-[30rem] h-[min(82dvh,740px)] min-w-0 flex-col shadow-xl overflow-hidden backdrop-blur-md">
       
       {/* Top Header Bar */}
       <div className="p-4 border-b border-slate-800 bg-slate-950/70 flex flex-wrap items-center justify-between gap-3">
@@ -596,12 +618,12 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
           </div>
           <div>
             <div className="flex items-center gap-2">
-              <h3 className="font-bold text-slate-100 text-sm">Real AI Study Assistant</h3>
+              <h3 className="font-bold text-slate-100 text-sm">{simpleMode ? 'AI Study Helper' : 'Real AI Study Assistant'}</h3>
               <span className="px-2 py-0.5 rounded-full bg-cyan-500/10 border border-cyan-500/20 text-[10px] font-mono text-cyan-300 font-semibold uppercase">
                 @NEXORA AI
               </span>
             </div>
-            <p className="text-[11px] text-slate-400">Multimodal reasoning · Step-by-step problem solver</p>
+            <p className="text-[11px] text-slate-400">{simpleMode ? 'Ask a question, paste text, or attach a document or image.' : 'Multimodal reasoning · Step-by-step problem solver'}</p>
           </div>
         </div>
         <button type="button" onClick={() => setShowNaliMemory(true)} className="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-slate-300 hover:text-cyan-300 hover:border-cyan-500/40 text-xs inline-flex items-center gap-1.5" title="Review or remove your saved learning memories">
@@ -612,7 +634,7 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
         </button>
 
         {/* Controls: Subject, Mode, Provider Settings */}
-        <div className="flex flex-wrap items-center gap-2 text-xs">
+        {!simpleMode && <div className="flex flex-wrap items-center gap-2 text-xs">
           <select
             aria-label="Study department"
             value={departmentId}
@@ -673,11 +695,11 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
           >
             <Settings className="w-4 h-4" />
           </button>
-        </div>
-        <p className="w-full text-[10px] text-slate-500">
+        </div>}
+        {!simpleMode && <p className="w-full text-[10px] text-slate-500">
           Courses load from the selected department’s DIU catalogue. Semester is included as study context; the catalogue does not publish verified course-to-semester mappings.
-        </p>
-      </div>
+        </p>}
+        </div>
 
       {/* Provider information */}
       {showConfig && (
@@ -686,7 +708,7 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
         </div>
       )}
 
-      {sessions.length > 0 && <div className="px-4 py-2 border-b border-slate-800 flex gap-2 overflow-x-auto">{sessions.map((session) => <button key={session.id} type="button" onClick={() => openConversation(session.id)} title={session.title} className={`max-w-48 truncate px-2.5 py-1 rounded-lg text-[10px] border ${session.id === tutorSessionId ? 'border-cyan-500/50 text-cyan-200 bg-cyan-500/10' : 'border-slate-700 text-slate-400 hover:text-slate-200'}`}>{session.title || 'New conversation'}</button>)}</div>}
+      {!simpleMode && sessions.length > 0 && <div className="px-4 py-2 border-b border-slate-800 flex gap-2 overflow-x-auto">{sessions.map((session) => <button key={session.id} type="button" onClick={() => openConversation(session.id)} title={session.title} className={`max-w-48 truncate px-2.5 py-1 rounded-lg text-[10px] border ${session.id === tutorSessionId ? 'border-cyan-500/50 text-cyan-200 bg-cyan-500/10' : 'border-slate-700 text-slate-400 hover:text-slate-200'}`}>{session.title || 'New conversation'}</button>)}</div>}
 
       {/* Messages Scroll Area */}
       <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-5">
@@ -711,13 +733,15 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
 
             <div className="space-y-2 max-w-[88%]">
               {/* Optional user attached image thumbnail */}
-              {msg.imagePreview && (
+      {msg.imagePreview && (
                 <div className="p-1 rounded-xl bg-slate-950 border border-slate-800 inline-block overflow-hidden shadow-md">
                   <img
                     src={msg.imagePreview}
                     alt="Problem attachment"
                     className="max-h-48 rounded-lg object-contain"
+                    onError={(event) => { event.currentTarget.style.display = 'none'; const fallback = event.currentTarget.parentElement?.querySelector('[data-image-fallback]'); if (fallback) fallback.classList.remove('hidden'); }}
                   />
+                  <p data-image-fallback className="hidden px-3 py-2 text-xs text-amber-200">This image preview could not be loaded.</p>
                 </div>
               )}
               {msg.attachmentNames && msg.attachmentNames.length > 0 && (

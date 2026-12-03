@@ -168,8 +168,12 @@ export const documentService = {
     return text.slice(0, maxChars);
   },
 
-  retrieveForDocuments(docIds: string[], query: string, topK = 8): RetrievedDocumentPassage[] {
-    const docs = storageService.getDocuments().filter((doc) => docIds.includes(doc.id));
+  retrieveForDocuments(docIds: string[], query: string, topK = 8, readingBoundary?: { documentId: string; pageNumber: number }): RetrievedDocumentPassage[] {
+    const docs = storageService.getDocuments().filter((doc) => docIds.includes(doc.id)).map((doc) => {
+      if (!readingBoundary || doc.id !== readingBoundary.documentId) return doc;
+      const pages = (doc.pages || []).filter((page) => page.pageNumber <= readingBoundary.pageNumber);
+      return { ...doc, pages, extractedText: pages.map((page) => page.text).join('\n\n') };
+    });
     return retrieveDocumentPassages(docs, query, topK);
   },
 

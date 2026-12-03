@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { classifyStudyTask, normalizeNaliModule, rankLearningMemories, recommendNext, scheduleSm2, updateBkt, validateLearningEvent } from '../src/services/nali';
+import { classifyStudyTask, evaluateBktBaseline, normalizeNaliModule, rankLearningMemories, recommendNext, scheduleSm2, updateBkt, validateLearningEvent } from '../src/services/nali';
+import { buildDigitalTwin } from '../src/services/learningIntelligence';
 
 test('NALI deterministically classifies academic task types from the user prompt and active sources', () => {
   assert.equal(classifyStudyTask('Explain what is recursion?'), 'concept_explanation');
@@ -60,4 +61,16 @@ test('memory ranking favors the active topic and query while bounding semantic f
   assert.equal(rankLearningMemories(memories, 'recursion base cases', undefined, 'recursion')[0], memories[0]);
   const fallback = rankLearningMemories([{ ...memories[2], content: 'Unrelated preference' }], 'unmatched', undefined, undefined);
   assert.equal(fallback.length, 1);
+});
+
+test('Digital Twin distinguishes unseen, weak, demonstrated, and stale skill evidence', () => {
+  const now = Date.parse('2026-12-01T00:00:00Z');
+  const base = { topicId: 'algebra', courseId: 'math', probability: .72, evidenceCount: 7, uniqueQuestionCount: 7, attemptedQuestionIds: ['q1'], confidence: .75, classification: 'proficient' as const, lastEvidenceAt: '2026-09-01T00:00:00Z', correctCount: 5, incorrectCount: 2 };
+  const twin = buildDigitalTwin({ now, mastery: [base, { ...base, topicId: 'geometry', evidenceCount: 2, uniqueQuestionCount: 2, confidence: .3, lastEvidenceAt: '2026-11-30T00:00:00Z' }, { ...base, topicId: 'unseen', evidenceCount: 0, uniqueQuestionCount: 0, attemptedQuestionIds: [], confidence: 0, lastEvidenceAt: undefined }], events: [{ id: 'e1', studentId: 'a', eventType: 'question_incorrect', timestamp: '2026-11-30T00:00:00Z', topicId: 'geometry', relatedResourceId: 'q2', module: 'exam', metadata: { correct: false } }] });
+  assert.equal(twin.find((item) => item.topicId === 'algebra')?.state, 'demonstrated');
+  assert.equal(twin.find((item) => item.topicId === 'algebra')?.forgotten, true);
+  assert.equal(twin.find((item) => item.topicId === 'geometry')?.state, 'weak-evidence');
+  assert.equal(twin.find((item) => item.topicId === 'geometry')?.recentResults[0]?.correct, false);
+  assert.equal(twin.find((item) => item.topicId === 'unseen')?.state, 'unseen');
+  assert.equal(evaluateBktBaseline().qualityMetricsAvailable, false);
 });

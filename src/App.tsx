@@ -18,6 +18,8 @@ import { StudyAtmosphereBackground } from './components/layout/StudyAtmosphereBa
 import { Footer } from './components/layout/Footer';
 import { OpeningIntro } from './components/branding/OpeningIntro';
 import { LoginWelcomeIntro } from './components/branding/LoginWelcomeIntro';
+import { PublicLandingPage } from './components/branding/PublicLandingPage';
+import { SignInPage } from './components/branding/SignInPage';
 import { NexoraLogo } from './components/branding/NexoraLogo';
 
 // Modals
@@ -39,6 +41,8 @@ import { StudyMode } from './components/home/StudyMode';
 // Student Workspace
 import { StudentWorkspace } from './components/workspace/StudentWorkspace';
 import { StudyWorkspace } from './components/workspace/StudyWorkspace';
+import { DedicatedFeaturePage, type DedicatedFeatureId } from './components/workspace/DedicatedFeaturePage';
+import { NexoraFeatureCatalog } from './components/workspace/NexoraFeatureCatalog';
 
 // Study AI Components
 import { AiTutor } from './components/study/AiTutor';
@@ -77,6 +81,13 @@ const ClassWizCalculator = lazy(() => import('./components/calculator/ClassWizCa
 const MeetWorkspace = lazy(() => import('./components/meet/MeetWorkspace').then((module) => ({ default: module.MeetWorkspace })));
 const LiveClassroom = lazy(() => import('./components/classroom/LiveClassroom').then((module) => ({ default: module.LiveClassroom })));
 
+function withTimeout<T>(task: Promise<T>, timeoutMs: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = window.setTimeout(() => reject(new Error('Timed out')), timeoutMs);
+    task.then((value) => { window.clearTimeout(timer); resolve(value); }, (error) => { window.clearTimeout(timer); reject(error); });
+  });
+}
+
 // Icons
 import {
   Sparkles,
@@ -95,6 +106,7 @@ import {
 } from 'lucide-react';
 
 export default function App() {
+  const [authReady, setAuthReady] = useState<boolean>(() => !supabase);
   const [profile, setProfile] = useState<UserProfile>(() => ({
     ...DEFAULT_PROFILE,
     email: '',
@@ -187,6 +199,9 @@ export default function App() {
   const [isImportModalOpen, setIsImportModalOpen] = useState<boolean>(false);
   const [isSettingsModalOpen, setIsSettingsModalOpen] = useState<boolean>(false);
   const [accountSyncError, setAccountSyncError] = useState<string>('');
+  const [signOutNotice, setSignOutNotice] = useState('');
+  const [signingOut, setSigningOut] = useState(false);
+  const signingOutRef = useRef(false);
   const [driveReadyUserId, setDriveReadyUserId] = useState<string>('');
 
   // Cozy Settings
@@ -259,6 +274,7 @@ export default function App() {
       };
       storageService.saveProfile(updated);
       setProfile(updated);
+      setAuthReady(true);
     };
 
     const activateAccount = async (user: User) => {
@@ -283,7 +299,7 @@ export default function App() {
         setDriveReadyUserId(user.id);
         stopSync = startAccountDataSync(user.id, (error) => {
           console.error('Account progress sync failed:', error);
-          setAccountSyncError(`Progress sync failed: ${error instanceof Error ? error.message : 'check the Supabase account-sync table and row security policies.'}`);
+          setAccountSyncError(`Progress sync failed: ${error instanceof Error ? error.message : 'run supabase/SUPABASE_ACCOUNT_SYNC.sql in the Supabase SQL Editor and confirm the nexora_user_data_owner_only policy.'}`);
         });
       } catch (error) {
         if (disposed || version !== activationVersion) return;
@@ -291,7 +307,7 @@ export default function App() {
         activeUserId = '';
         setDriveReadyUserId('');
         console.error('Could not load this account’s saved progress.', error);
-        setAccountSyncError(`Progress sync failed: ${error instanceof Error ? error.message : 'apply SUPABASE_ACCOUNT_SYNC.sql in the Supabase SQL Editor and verify its owner-only RLS policy.'}`);
+        setAccountSyncError(`Progress sync failed: ${error instanceof Error ? error.message : 'run supabase/SUPABASE_ACCOUNT_SYNC.sql in the Supabase SQL Editor and confirm the nexora_user_data_owner_only policy.'}`);
       } finally {
         if (version === activationVersion) syncingUserId = '';
       }
@@ -300,12 +316,14 @@ export default function App() {
     const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
       if (session?.user) {
         authResolved = true;
+        setAuthReady(true);
         window.clearTimeout(initialSessionTimer);
         // Put the authenticated identity in React immediately. Progress restore may take
         // longer (or fail because the sync table is not installed), but login must stick.
         applyAuthUser(session.user);
         if (event === 'SIGNED_IN') {
           setIsAuthModalOpen(false);
+          setSignOutNotice('');
           try {
             const pending = JSON.parse(sessionStorage.getItem('nexora_oauth_return_to') || 'null') as { path?: string; createdAt?: number } | null;
             sessionStorage.removeItem('nexora_oauth_return_to');
@@ -324,7 +342,6 @@ export default function App() {
         window.setTimeout(async () => {
           if (disposed) return;
           await activateAccount(session.user);
-          if (!disposed && event === 'SIGNED_IN' && activeUserId === session.user.id) setShowLoginWelcome(true);
         }, 0);
       } else {
         // INITIAL_SESSION can briefly be null while Supabase consumes the OAuth callback.
@@ -340,11 +357,13 @@ export default function App() {
             if (data.session?.user) {
               authResolved = true;
               applyAuthUser(data.session.user);
+              setAuthReady(true);
               await activateAccount(data.session.user);
               return;
             }
             if (error) console.error('Could not confirm the initial Supabase session.', error);
             authResolved = true;
+            setAuthReady(true);
             activationVersion++;
             activeUserId = '';
             syncingUserId = '';
@@ -358,6 +377,7 @@ export default function App() {
           return;
         }
         authResolved = true;
+        setAuthReady(true);
         activationVersion++;
         activeUserId = '';
         syncingUserId = '';
@@ -399,6 +419,7 @@ export default function App() {
 
       const { data, error } = await supabase.auth.getSession();
       authResolved = true;
+      setAuthReady(true);
       if (error) {
         console.error('Could not restore the Supabase session.', error);
         setAccountSyncError(`Google session could not be restored: ${error.message}`);
@@ -460,21 +481,43 @@ export default function App() {
   };
 
   const handleSignOut = async () => {
+    if (signingOutRef.current) return;
+    signingOutRef.current = true;
+    setSigningOut(true);
+    setSignOutNotice('');
     setDriveReadyUserId('');
-    if (supabase && profile.id !== 'guest') {
-      try {
-        await flushAccountData(profile.id);
-        const { error } = await supabase.auth.signOut();
-        if (error) throw error;
-      } catch (error) {
-        setAccountSyncError(`Could not safely sign out because progress did not sync: ${error instanceof Error ? error.message : 'try again when connected.'}`);
-        return;
+    const warnings: string[] = [];
+    try {
+      if (supabase && profile.id !== 'guest') {
+        try {
+          await withTimeout(flushAccountData(profile.id), 1600);
+        } catch (error) {
+          console.warn('Final account sync did not finish before sign-out:', error);
+          warnings.push('You are signed out, but the final cloud sync did not complete. Recent unsynced changes may not be available on another device.');
+        }
+
+        // Scope "local" clears this browser session before attempting remote token revocation,
+        // so account sign-out does not depend on Supabase database availability or quota.
+        try {
+          const { error } = await withTimeout(supabase.auth.signOut({ scope: 'local' }), 1800);
+          if (error) warnings.push('This browser is signed out, but Supabase could not confirm remote session revocation.');
+        } catch (error) {
+          console.warn('Supabase local sign-out acknowledgement failed:', error);
+          warnings.push('This browser session was cleared, but Supabase did not confirm remote session revocation.');
+        }
       }
+
+      const freshProfile: UserProfile = { ...DEFAULT_PROFILE, id: 'guest', displayName: 'Guest Student', email: '' };
+      setProfile(freshProfile);
+      storageService.saveProfile(freshProfile);
+      setIsAuthModalOpen(false);
+      setSignOutNotice(warnings.join(' '));
+    } catch (error) {
+      setSignOutNotice(`Could not sign out: ${error instanceof Error ? error.message : 'Please retry.'}`);
+    } finally {
+      signingOutRef.current = false;
+      setSigningOut(false);
     }
-    const freshProfile: UserProfile = { ...DEFAULT_PROFILE, id: 'guest', displayName: 'Guest Student', email: '' };
-    setProfile(freshProfile);
-    storageService.saveProfile(freshProfile);
-    setIsAuthModalOpen(false);
   };
 
   const replayIntro = () => {
@@ -505,6 +548,15 @@ export default function App() {
     if (tab === 'classroom') setKeepClassroomMounted(true);
     const nextPath = appPathForTab(tab, window.location.pathname);
     if (window.location.pathname !== nextPath) window.history.pushState({ tab }, '', nextPath);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleOpenSignIn = (nextPath?: string) => {
+    const safePath = nextPath?.startsWith('/') && !nextPath.startsWith('//') ? nextPath : '/';
+    const signInUrl = `/sign-in?next=${encodeURIComponent(safePath)}`;
+    setCurrentTab('sign-in');
+    setIsAuthModalOpen(false);
+    if (`${window.location.pathname}${window.location.search}` !== signInUrl) window.history.pushState({ tab: 'sign-in' }, '', signInUrl);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
@@ -542,12 +594,30 @@ export default function App() {
     return () => window.removeEventListener('popstate', syncRoute);
   }, []);
 
-  return (
-    <div className={`${currentTab === 'classroom' ? 'h-dvh overflow-hidden' : 'min-h-dvh'} min-w-0 w-full bg-slate-950 text-slate-100 flex flex-col font-sans transition-[padding,color] duration-300 motion-reduce:transition-none relative selection:bg-cyan-500 selection:text-slate-950 md:pl-[4.5rem] ${sidebarExpanded ? 'lg:pl-64' : 'lg:pl-[4.5rem]'} ${currentTab === 'study' && studySidebarWidth === 256 ? 'lg:pr-64' : currentTab === 'study' && studySidebarWidth === 64 ? 'lg:pr-16' : 'lg:pr-0'}`}>
-      <LiquidMotionLayer />
+  useEffect(() => {
+    if (profile.id === 'guest' || !['sign-in','nexora-universe'].includes(currentTab)) return;
+    const next = new URLSearchParams(window.location.search).get('next');
+    const safeNext = next?.startsWith('/') && !next.startsWith('//') ? next : '/';
+    const target = new URL(safeNext, window.location.origin);
+    const tab = resolveAppRoute(target.pathname, target.search).tab;
+    const route = tab === 'sign-in' || tab === 'nexora-universe' ? '/' : `${target.pathname}${target.search}${target.hash}`;
+    const destination = new URL(route, window.location.origin);
+    window.history.replaceState(window.history.state, '', `${destination.pathname}${destination.search}${destination.hash}`);
+    setCurrentTab(resolveAppRoute(destination.pathname, destination.search).tab);
+  }, [profile.id, currentTab]);
 
-      {theme === 'dark' && ['home', 'coding-lab', 'games', 'messages', 'about', 'calculator'].includes(currentTab) && <StudyAtmosphereBackground className="fixed inset-0" src="/assets/home-rain-background.mp4" overlayClassName="bg-slate-950/85" />}
-      {currentTab === 'study' && <StudyAtmosphereBackground className="fixed inset-0" />}
+  const liveWallpaper = <StudyAtmosphereBackground theme={theme} className="fixed inset-0" src="/assets/study-workspace-rain.mp4" overlayClassName={theme === 'dark' ? 'bg-slate-950/25' : 'bg-white/15'} />;
+
+  if (supabase && !authReady) return <>{liveWallpaper}<div className="relative z-10 grid min-h-screen place-items-center bg-slate-950/25 text-sm text-cyan-100 backdrop-blur-[1px]"><div className="flex items-center gap-3"><span className="h-2 w-2 animate-ping rounded-full bg-cyan-300"/>Restoring your NEXORA session…</div></div></>;
+  if (profile.id !== 'guest' && ['sign-in','nexora-universe'].includes(currentTab)) return <>{liveWallpaper}<div className="relative z-10 grid min-h-screen place-items-center bg-slate-950/25 text-sm text-cyan-100 backdrop-blur-[1px]">Opening your NEXORA workspace…</div></>;
+  if (currentTab === 'sign-in') return <>{liveWallpaper}<div className="relative z-10"><SignInPage onContinue={() => setIsAuthModalOpen(true)} onExplore={() => handleSelectTab('nexora-universe')}/>{signOutNotice && <div role="status" className="fixed inset-x-4 top-4 z-[120] mx-auto max-w-2xl rounded-xl border border-amber-400/30 bg-slate-950/80 px-4 py-3 text-sm text-amber-100 shadow-2xl">{signOutNotice}</div>}<AuthModal isOpen={isAuthModalOpen} onClose={() => setIsAuthModalOpen(false)} profile={profile} onSignOut={handleSignOut} isSigningOut={signingOut} syncError={accountSyncError}/></div></>;
+  if (profile.id === 'guest' && ['home','nexora-universe'].includes(currentTab) && (currentTab === 'nexora-universe' || (window.location.pathname.replace(/\/+$/, '') || '/') === '/')) return <><PublicLandingPage onSignIn={handleOpenSignIn}/>{signOutNotice && <div role="status" className="fixed inset-x-4 top-4 z-[120] mx-auto max-w-2xl rounded-xl border border-amber-400/30 bg-slate-950/95 px-4 py-3 text-sm text-amber-100 shadow-2xl">{signOutNotice}</div>}</>;
+
+  return (
+    <>
+    {liveWallpaper}
+    <div className={`${currentTab === 'classroom' ? 'h-dvh overflow-hidden' : 'min-h-dvh'} relative z-10 min-w-0 w-full bg-transparent text-slate-100 flex flex-col font-sans transition-[padding,color] duration-300 motion-reduce:transition-none selection:bg-cyan-500 selection:text-slate-950 md:pl-[4.5rem] ${sidebarExpanded ? 'lg:pl-64' : 'lg:pl-[4.5rem]'} ${currentTab === 'study' && studySidebarWidth === 256 ? 'lg:pr-64' : currentTab === 'study' && studySidebarWidth === 64 ? 'lg:pr-16' : 'lg:pr-0'}`}>
+      <LiquidMotionLayer />
       
       {/* Dynamic Background: Ambient Glow & Particles Layer */}
       {ambientParticles && (
@@ -565,6 +635,7 @@ export default function App() {
           onComplete={() => {
             setShowIntro(false);
             setForceIntro(false);
+            window.dispatchEvent(new Event('nexora:resume-wallpaper'));
           }}
         />
       )}
@@ -573,7 +644,10 @@ export default function App() {
       {showLoginWelcome && (
         <LoginWelcomeIntro
           displayName={profile.displayName}
-          onComplete={() => setShowLoginWelcome(false)}
+          onComplete={() => {
+            setShowLoginWelcome(false);
+            window.dispatchEvent(new Event('nexora:resume-wallpaper'));
+          }}
         />
       )}
 
@@ -587,9 +661,15 @@ export default function App() {
         onOpenAuthModal={() => setIsAuthModalOpen(true)}
         onOpenSettings={() => setIsSettingsModalOpen(true)}
         onSignOut={handleSignOut}
+        isSigningOut={signingOut}
         unreadMessages={unreadMessages}
         onExpandedChange={handleSidebarExpandedChange}
       />
+
+      {signOutNotice && <div role="status" className="relative z-20 mx-auto mt-3 flex w-[min(94%,80rem)] items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-950/50 px-4 py-3 text-xs text-amber-100">
+        <span>{signOutNotice}</span>
+        <button type="button" onClick={() => setSignOutNotice('')} aria-label="Dismiss sign-out notice" className="rounded-lg px-2 py-1 text-amber-200 hover:bg-amber-900/50">Dismiss</button>
+      </div>}
 
       {accountSyncError && <div role="alert" className="relative z-20 mx-auto mt-3 flex w-[min(94%,80rem)] flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-950/50 px-4 py-3 text-xs text-amber-200">
         <span>Account sync needs attention. {accountSyncError}</span>
@@ -597,7 +677,7 @@ export default function App() {
       </div>}
 
       {/* Main Content Viewport */}
-      <main className={`relative z-10 min-w-0 w-full ${currentTab === 'classroom' ? 'flex min-h-0 flex-1 flex-col overflow-hidden p-0' : 'nexora-content flex-1 space-y-8'}`}>
+      <main className={`relative ${currentTab === 'classroom' ? 'z-0 flex min-h-0 flex-1 flex-col overflow-hidden p-0' : ['focus-room','study-workspace'].includes(currentTab) ? 'z-10 flex-1 space-y-8' : 'z-10 nexora-content flex-1 space-y-8'} min-w-0 w-full`}>
         {currentTab !== 'classroom' && <EngagementTracker module={currentTab} />}
         
         {/* ==================== 1. HOME TAB ==================== */}
@@ -715,6 +795,7 @@ export default function App() {
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
               <div className="lg:col-span-5">
                 <StudyTimer
+                  ownerId={profile.id}
                   onSessionComplete={handleSessionComplete}
                   activeCourseCode={academicCourses[0]?.name || 'Independent'}
                   activeCourseTitle={academicCourses[0]?.name || 'Independent Study'}
@@ -788,7 +869,10 @@ export default function App() {
           </div>
         )}
 
-        {currentTab === 'study-workspace' && <StudyWorkspace profile={profile} theme={theme} onSignIn={() => setIsAuthModalOpen(true)} />}
+        {currentTab === 'study-workspace' && <StudyWorkspace profile={profile} theme={theme} onSignIn={() => setIsAuthModalOpen(true)} initialTool="reader" />}
+        {currentTab === 'focus-room' && <StudyWorkspace profile={profile} theme={theme} onSignIn={() => setIsAuthModalOpen(true)} forceFocusMode />}
+        {currentTab === 'features' && <NexoraFeatureCatalog onOpen={handleSelectTab}/>}
+        {(['booknote','pomodoro','study-locker','focus-guardian','knowledge-graph','learning-twin','academic-navigator','viva','academic-achievements','research-intelligence','mistake-dna','academic-recovery'] as string[]).includes(currentTab) && <DedicatedFeaturePage key={currentTab} id={currentTab as DedicatedFeatureId} profile={profile} theme={theme} onSignIn={() => setIsAuthModalOpen(true)} onNavigateTab={handleSelectTab} onSessionComplete={handleSessionComplete}/>}
 
         {/* ==================== 3. STUDY AI TAB ==================== */}
         {currentTab === 'study' && (
@@ -891,8 +975,9 @@ export default function App() {
               courses={courses}
               sessions={sessions}
               timeZone={timeZone}
-        onUpdateProfile={(updated) => setProfile(updated)}
+              onUpdateProfile={(updated) => setProfile(updated)}
               onSignOut={handleSignOut}
+              isSigningOut={signingOut}
               onOpenStudents={() => handleSelectTab('students')}
               theme={theme}
               onToggleTheme={toggleTheme}
@@ -927,6 +1012,7 @@ export default function App() {
         onClose={() => setIsAuthModalOpen(false)}
         profile={profile}
         onSignOut={handleSignOut}
+        isSigningOut={signingOut}
         syncError={accountSyncError}
       />
 
@@ -956,5 +1042,6 @@ export default function App() {
       {currentTab !== 'classroom' && <Footer onSelectTab={handleSelectTab} />}
 
     </div>
+    </>
   );
 }

@@ -38,15 +38,8 @@ export const LoginWelcomeIntro: React.FC<LoginWelcomeIntroProps> = ({
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
           transition={{ duration: 0.5 }}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/95 backdrop-blur-xl p-4 select-none"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/35 backdrop-blur-sm p-4 select-none"
         >
-          <div
-            aria-hidden="true"
-            className="absolute inset-0 bg-cover bg-center opacity-30"
-            style={{ backgroundImage: "url('/assets/aistudio/image_d5c48141.png')" }}
-          />
-          <div aria-hidden="true" className="absolute inset-0 bg-slate-950/65" />
-
           {/* Subtle floating ambient background particles */}
           <div className="absolute inset-0 overflow-hidden pointer-events-none">
             <div className="absolute top-1/4 left-1/4 w-96 h-96 bg-cyan-500/10 rounded-full blur-[120px] animate-pulse" />

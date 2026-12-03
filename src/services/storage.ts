@@ -512,7 +512,13 @@ export const storageService = {
 
   hasSeenIntro(): boolean {
     try {
-      return sessionStorage.getItem(STORAGE_KEYS.INTRO_SEEN) === 'true';
+      if (localStorage.getItem(STORAGE_KEYS.INTRO_SEEN) === 'true') return true;
+      // Migrate the previous per-tab marker so existing users do not get replayed.
+      if (sessionStorage.getItem(STORAGE_KEYS.INTRO_SEEN) === 'true') {
+        localStorage.setItem(STORAGE_KEYS.INTRO_SEEN, 'true');
+        return true;
+      }
+      return false;
     } catch {
       return false;
     }
@@ -520,7 +526,7 @@ export const storageService = {
 
   setSeenIntro(): void {
     try {
-      sessionStorage.setItem(STORAGE_KEYS.INTRO_SEEN, 'true');
+      localStorage.setItem(STORAGE_KEYS.INTRO_SEEN, 'true');
     } catch (e) {
       console.error('Failed to set intro state', e);
     }

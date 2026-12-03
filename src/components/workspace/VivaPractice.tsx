@@ -1,0 +1,80 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { BookOpenCheck, Mic, MicOff, RotateCcw, Send, Volume2 } from 'lucide-react';
+import type { DocumentItem, UserProfile } from '../../types';
+import { storageService } from '../../services/storage';
+import { answerVivaTurn, createVivaSession, getVivaDocument, readVivaSessions, type VivaMode, type VivaSession } from '../../services/viva';
+
+const MODES: Array<{ id: VivaMode; label: string }> = [
+  { id: 'theory', label: 'Theory' }, { id: 'mathematics', label: 'Mathematics' }, { id: 'programming', label: 'Programming' },
+  { id: 'research-defense', label: 'Research defense' }, { id: 'project-defense', label: 'Project defense' }
+];
+
+export const VivaPractice: React.FC<{ profile: UserProfile }> = ({ profile }) => {
+  const [documents, setDocuments] = useState<DocumentItem[]>(() => storageService.getDocuments().filter((doc) => doc.studentId === profile.id));
+  const [sessions, setSessions] = useState<VivaSession[]>(() => readVivaSessions(profile.id));
+  const [topic, setTopic] = useState(''); const [mode, setMode] = useState<VivaMode>('theory'); const [difficulty, setDifficulty] = useState<'easy'|'medium'|'hard'>('medium');
+  const [documentId, setDocumentId] = useState(''); const [duration, setDuration] = useState(15); const [answer, setAnswer] = useState('');
+  const [busy, setBusy] = useState(false); const [error, setError] = useState(''); const [notice, setNotice] = useState(''); const [speechState, setSpeechState] = useState<'idle'|'listening'|'recording'|'transcribing'|'unavailable'>('idle');
+  const recorder = useRef<MediaRecorder | null>(null); const recordingStream = useRef<MediaStream | null>(null); const audioChunks = useRef<Blob[]>([]); const voiceTimer = useRef<number | null>(null);
+  const active = sessions.find((session) => session.status === 'active');
+  const sourceDocument = useMemo(() => getVivaDocument(profile.id, active?.sourceDocumentId || documentId || undefined, documents), [profile.id, active?.sourceDocumentId, documentId, documents]);
+  useEffect(() => { const refresh = () => { setDocuments(storageService.getDocuments().filter((doc) => doc.studentId === profile.id)); setSessions(readVivaSessions(profile.id)); }; window.addEventListener('nexora:viva-updated', refresh); window.addEventListener('nexora:account-data-restored', refresh); return () => { window.removeEventListener('nexora:viva-updated', refresh); window.removeEventListener('nexora:account-data-restored', refresh); }; }, [profile.id]);
+  const start = async () => { setBusy(true); setError(''); setNotice(''); try { const session = await createVivaSession({ ownerId: profile.id, topic, mode, difficulty, durationMinutes: duration, document: getVivaDocument(profile.id, documentId || undefined, documents) }); setSessions(readVivaSessions(profile.id)); setNotice(`Practice session started. Your answers and transcript stay in this browser account.`); setAnswer(''); } catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not start oral practice.'); } finally { setBusy(false); } };
+  const submit = async () => { if (!active || !answer.trim()) return; setBusy(true); setError(''); setNotice(''); try { const result = await answerVivaTurn(profile.id, active, answer, sourceDocument); setSessions(readVivaSessions(profile.id)); setAnswer(''); setNotice(result.feedback || 'Feedback saved.'); } catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not assess this answer.'); } finally { setBusy(false); } };
+  useEffect(() => () => { if (voiceTimer.current) window.clearTimeout(voiceTimer.current); recorder.current?.stop(); recordingStream.current?.getTracks().forEach((track) => track.stop()); }, []);
+  const startSpeech = () => {
+    const Recognition = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+    if (!Recognition) { setSpeechState('unavailable'); setNotice('Live browser speech recognition is unavailable here. Record a short answer for secure transcription, or type it.'); return; }
+    const recognition = new Recognition(); recognition.lang = 'en-US'; recognition.interimResults = true;
+    setSpeechState('listening'); recognition.onresult = (event: any) => { const transcript = Array.from(event.results).slice(event.resultIndex).filter((result: any) => result.isFinal).map((result: any) => result[0]?.transcript || '').join(' ').trim(); if (transcript) setAnswer((current) => `${current}${current ? ' ' : ''}${transcript}`); };
+    recognition.onerror = () => { setSpeechState('unavailable'); setNotice('Live recognition is unavailable. You can record a short answer for transcription or type it.'); };
+    recognition.onend = () => setSpeechState((current) => current === 'listening' ? 'idle' : current); try { recognition.start(); } catch { setSpeechState('unavailable'); setNotice('Live recognition could not start. Record a short answer for transcription or type it.'); }
+  };
+  const recordAnswer = async () => {
+    if (recorder.current?.state === 'recording') { recorder.current.stop(); return; }
+    setError(''); setNotice('');
+    try {
+      if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') throw new Error('This browser cannot record audio. Type your answer or use a desktop browser with microphone support.');
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true }); recordingStream.current = stream;
+      const mimeType = ['audio/webm;codecs=opus','audio/webm','audio/mp4'].find((type) => MediaRecorder.isTypeSupported(type));
+      if (!mimeType) throw new Error('This browser cannot create a supported voice recording. Type your answer instead.');
+      const next = new MediaRecorder(stream, { mimeType }); recorder.current = next; audioChunks.current = [];
+      next.ondataavailable = (event) => { if (event.data.size) audioChunks.current.push(event.data); };
+      next.onerror = () => { setSpeechState('idle'); setError('Recording failed. Check microphone permission or type your answer.'); stream.getTracks().forEach((track) => track.stop()); };
+      next.onstop = async () => {
+        if (voiceTimer.current) window.clearTimeout(voiceTimer.current); stream.getTracks().forEach((track) => track.stop()); setSpeechState('transcribing');
+        try {
+          const blob = new Blob(audioChunks.current, { type: mimeType }); if (!blob.size) throw new Error('No audio was captured. Try again or type your answer.');
+          const audioDataUrl = await new Promise<string>((resolve, reject) => { const reader = new FileReader(); reader.onload = () => typeof reader.result === 'string' ? resolve(reader.result) : reject(new Error('Could not read the recording.')); reader.onerror = () => reject(new Error('Could not read the recording.')); reader.readAsDataURL(blob); });
+          const response = await fetch('/api/ai/transcribe', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ audioDataUrl }) }); const result = await response.json().catch(() => ({}));
+          if (!response.ok) throw new Error(result.error || 'Voice transcription is unavailable. Type your answer instead.');
+          if (!String(result.transcript || '').trim()) throw new Error('No clear words were detected. Try again in a quieter place or type your answer.');
+          setAnswer((current) => `${current}${current ? ' ' : ''}${String(result.transcript).trim()}`); setNotice('Transcript added. Raw audio was sent to the configured AI provider for transcription and is not saved by NEXORA.');
+        } catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not transcribe the recording. Type your answer instead.'); }
+        finally { setSpeechState('idle'); recorder.current = null; recordingStream.current = null; }
+      };
+      next.start(500); setSpeechState('recording'); setNotice('Recording locally for up to 45 seconds. Press Stop to transcribe. Audio is sent to the configured AI provider only after you stop.');
+      voiceTimer.current = window.setTimeout(() => { if (next.state === 'recording') next.stop(); }, 45_000);
+    } catch (cause) { recordingStream.current?.getTracks().forEach((track) => track.stop()); recordingStream.current = null; setSpeechState('idle'); setError(cause instanceof Error ? cause.message : 'Microphone permission is unavailable. Type your answer instead.'); }
+  };
+  const activeTurn = active?.turns.at(-1);
+  return <div className="space-y-4 rounded-2xl border border-indigo-800/60 bg-slate-900/60 p-4 sm:p-6">
+    <header className="flex items-start gap-3"><BookOpenCheck className="mt-1 text-indigo-300"/><div><h3 className="font-semibold text-white">AI Viva Partner</h3><p className="mt-1 text-xs text-slate-400">Formative oral practice with rubric-based feedback. It does not issue official grades.</p></div></header>
+    {!active ? <div className="grid gap-3 sm:grid-cols-2">
+      <label className="text-xs text-slate-300">Course topic<input value={topic} onChange={(event) => setTopic(event.target.value)} maxLength={160} placeholder="e.g. database normalization" className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"/></label>
+      <label className="text-xs text-slate-300">Assessment mode<select value={mode} onChange={(event) => setMode(event.target.value as VivaMode)} className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white">{MODES.map((option) => <option key={option.id} value={option.id}>{option.label}</option>)}</select></label>
+      <label className="text-xs text-slate-300">Source document (optional)<select value={documentId} onChange={(event) => setDocumentId(event.target.value)} className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"><option value="">Topic only</option>{documents.map((doc) => <option key={doc.id} value={doc.id}>{doc.name}</option>)}</select><span className="mt-1 block text-[10px] text-slate-500">Uses extracted page text from this account’s local study library.</span></label>
+      <div className="grid grid-cols-2 gap-3"><label className="text-xs text-slate-300">Difficulty<select value={difficulty} onChange={(event) => setDifficulty(event.target.value as typeof difficulty)} className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"><option>easy</option><option>medium</option><option>hard</option></select></label><label className="text-xs text-slate-300">Minutes<input type="number" min={5} max={60} value={duration} onChange={(event) => setDuration(Math.max(5, Math.min(60, Number(event.target.value) || 5)))} className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"/></label></div>
+      <button disabled={busy || !topic.trim()} onClick={() => void start()} className="sm:col-span-2 inline-flex items-center justify-center gap-2 rounded-xl bg-indigo-300 px-4 py-3 text-sm font-bold text-slate-950 disabled:opacity-50">{busy ? 'Preparing examiner…' : 'Start Viva Practice'}</button>
+      {sessions.filter((session) => session.status === 'completed').length > 0 && <p className="sm:col-span-2 text-[10px] text-slate-500">{sessions.filter((session) => session.status === 'completed').length} completed practice session(s) saved in this account browser.</p>}
+    </div> : <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-indigo-900/70 bg-indigo-950/30 p-3"><div><p className="text-sm font-semibold text-white">{active.topic}</p><p className="text-[10px] text-slate-400">{MODES.find((item) => item.id === active.mode)?.label} · {active.difficulty} · {active.durationMinutes} minutes · {sourceDocument?.name || 'No document source'}</p></div><button onClick={() => { const finished = { ...active, status: 'completed' as const }; localStorage.setItem(`nexora_viva_v1_${encodeURIComponent(profile.id)}`, JSON.stringify([...readVivaSessions(profile.id).filter((item) => item.id !== active.id), finished])); setSessions(readVivaSessions(profile.id)); }} className="rounded-lg border border-slate-700 px-3 py-2 text-xs text-slate-200">End practice</button></div>
+      {activeTurn && <article className="rounded-xl border border-slate-700 bg-slate-950/70 p-4"><p className="text-[10px] font-bold uppercase tracking-wide text-indigo-200">Question {active.turns.length}</p><p className="mt-2 whitespace-pre-wrap text-sm leading-6 text-white">{activeTurn.question}</p>{activeTurn.sourceReferences.length > 0 && <p className="mt-2 text-[10px] text-cyan-200">Source scope: {activeTurn.sourceReferences.slice(0, 6).join(' · ')}</p>}{activeTurn.feedback && <div className="mt-4 rounded-lg border border-emerald-900/60 bg-emerald-950/20 p-3"><p className="text-[10px] font-semibold text-emerald-200">Formative rubric feedback · concept · reasoning · completeness · application · clarity</p><p className="mt-2 whitespace-pre-wrap text-xs leading-5 text-slate-200">{activeTurn.feedback}</p></div>}</article>}
+      {activeTurn && !activeTurn.answer && <div className="space-y-2"><label className="block text-xs text-slate-300">Your answer<textarea value={answer} onChange={(event) => setAnswer(event.target.value)} maxLength={5000} rows={5} placeholder="Explain your reasoning. Type, use live speech recognition, or record a short answer." className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-950 p-3 text-sm text-white"/></label><div className="flex flex-wrap gap-2"><button onClick={startSpeech} disabled={speechState !== 'idle' && speechState !== 'unavailable'} className="inline-flex items-center gap-2 rounded-lg border border-slate-700 px-3 py-2 text-xs text-slate-200 disabled:opacity-40">{speechState === 'listening' ? <MicOff size={14}/> : <Mic size={14}/>} {speechState === 'listening' ? 'Listening…' : 'Use live speech'}</button><button onClick={() => void recordAnswer()} disabled={speechState === 'listening' || speechState === 'transcribing'} className="inline-flex items-center gap-2 rounded-lg border border-violet-700 px-3 py-2 text-xs text-violet-100 disabled:opacity-40"><Mic size={14}/>{speechState === 'recording' ? 'Stop and transcribe' : speechState === 'transcribing' ? 'Transcribing…' : 'Record answer'}</button><button disabled={busy || !answer.trim()} onClick={() => void submit()} className="inline-flex items-center gap-2 rounded-lg bg-indigo-300 px-4 py-2 text-xs font-bold text-slate-950 disabled:opacity-40"><Send size={14}/>{busy ? 'Reviewing…' : 'Submit answer'}</button></div></div>}
+      {activeTurn?.answer && <p className="inline-flex items-center gap-1 text-[10px] text-emerald-200"><Volume2 size={12}/>Answer and feedback are saved locally under this browser account.</p>}
+      {activeTurn?.answer && <button onClick={() => { const fresh = readVivaSessions(profile.id).find((item) => item.id === active.id); if (fresh) { fresh.status = 'completed'; localStorage.setItem(`nexora_viva_v1_${encodeURIComponent(profile.id)}`, JSON.stringify(readVivaSessions(profile.id).map((item) => item.id === fresh.id ? fresh : item))); setSessions(readVivaSessions(profile.id)); } }} className="inline-flex items-center gap-2 rounded-lg border border-slate-700 px-3 py-2 text-xs text-slate-300"><RotateCcw size={13}/>Finish session</button>}
+    </div>}
+    {error && <p role="alert" className="rounded-lg border border-rose-700/50 bg-rose-950/20 p-3 text-xs text-rose-200">{error}</p>}{notice && <p role="status" className="rounded-lg border border-cyan-900/60 bg-cyan-950/20 p-3 text-xs text-cyan-200">{notice}</p>}
+    <p className="border-t border-slate-800 pt-3 text-[10px] text-slate-500">Live speech recognition stays with your browser provider. If unavailable, Record answer captures audio after microphone permission and sends it to the configured Gemini provider only after you stop; NEXORA does not save the raw clip. Text stays in this browser account. AI feedback is formative and may be uncertain.</p>
+  </div>;
+};

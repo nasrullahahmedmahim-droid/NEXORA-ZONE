@@ -32,10 +32,18 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   if (!supabase) throw new Error('NEXORA sign-in is unavailable because Supabase is not configured.');
   const { data, error } = await supabase.auth.getSession();
   if (error || !data.session?.access_token) throw new Error('Sign in to create or join a Live Classroom.');
-  const response = await fetch(`/api/classrooms${path}`, {
-    ...init,
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${data.session.access_token}`, ...init?.headers }
-  });
+  const controller = new AbortController(); const timeout = window.setTimeout(() => controller.abort(), 20_000);
+  let response: Response;
+  try {
+    response = await fetch(`/api/classrooms${path}`, {
+      ...init, signal: init?.signal || controller.signal,
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${data.session.access_token}`, ...init?.headers }
+    });
+  } catch (cause) {
+    if ((cause as { name?: string })?.name === 'AbortError') throw new Error('The classroom server did not respond within 20 seconds. The result is unknown; refresh the classroom list before trying again to avoid creating a duplicate.');
+    if (cause instanceof TypeError) throw new Error('Could not reach the NEXORA classroom server. Check the connection and retry.');
+    throw cause;
+  } finally { window.clearTimeout(timeout); }
   const payload = await response.json().catch(() => ({}));
   if (!response.ok) {
     if (response.status === 404 && payload.error === 'NEXORA API route not found.') {

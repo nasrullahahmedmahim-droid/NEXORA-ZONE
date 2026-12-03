@@ -56,12 +56,8 @@ export const OpeningIntro: React.FC<OpeningIntroProps> = ({ onComplete, forceSho
         animate={{ opacity: 1 }}
         exit={{ opacity: 0 }}
         transition={{ duration: 0.4 }}
-        className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-slate-950 text-slate-100 overflow-hidden"
+        className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-slate-950/35 text-slate-100 overflow-hidden backdrop-blur-[1px]"
       >
-        {/* Subtle digital atmosphere / grid lines */}
-        <div className="absolute inset-0 bg-[radial-gradient(ellipse_80%_80%_at_50%_-20%,rgba(6,182,212,0.15),rgba(255,255,255,0))]" />
-        <div className="absolute inset-0 bg-[radial-gradient(#1e293b_1px,transparent_1px)] [background-size:24px_24px] opacity-40" />
-
         {/* Ambient glow in center */}
         <motion.div
           animate={{

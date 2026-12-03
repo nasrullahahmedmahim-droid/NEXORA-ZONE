@@ -1,7 +1,11 @@
 const tabPaths: Record<string, string> = {
-  home: '/', workspace: '/workspace', 'study-workspace': '/study-workspace', study: '/study-ai', 'coding-lab': '/coding-lab',
+  home: '/', 'nexora-universe': '/nexora-universe', 'sign-in': '/sign-in', workspace: '/workspace', 'study-workspace': '/study-workspace', study: '/study-ai', 'coding-lab': '/coding-lab',
   calculator: '/calculator', games: '/games', qbank: '/qbank', routine: '/routine',
-  messages: '/messages', classroom: '/classroom', meet: '/smartboard', profile: '/profile', students: '/profile/otherstudent', about: '/about'
+  messages: '/messages', classroom: '/classroom', meet: '/smartboard', profile: '/profile', students: '/profile/otherstudent', about: '/about',
+  features: '/features', booknote: '/booknote', pomodoro: '/pomodoro', 'study-locker': '/study-locker', 'focus-guardian': '/focus-guardian',
+  'knowledge-graph': '/knowledge-graph', 'learning-twin': '/learning-twin', 'academic-navigator': '/academic-navigator',
+  viva: '/viva', 'academic-achievements': '/academic-achievements', 'research-intelligence': '/research-intelligence',
+  'mistake-dna': '/mistake-dna', 'focus-room': '/focus-room', 'academic-recovery': '/academic-recovery'
 };
 
 export function resolveAppRoute(pathname: string, search = ''): { tab: string; meetingId?: string } {

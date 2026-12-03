@@ -1,6 +1,6 @@
 import { StudySession } from '../types';
 import { supabase } from './supabase';
-import { updateBkt, recommendNext, rankLearningMemories, normalizeNaliModule, ConceptState, ConceptLink, NaliRecommendation } from './nali';
+import { updateBkt, recommendNext, rankLearningMemories, normalizeNaliModule, validateLearningEvent, ConceptState, ConceptLink, NaliEvent, NaliRecommendation } from './nali';
 import { storageService } from './storage';
 
 export type LearningEventType =
@@ -8,7 +8,7 @@ export type LearningEventType =
   | 'question_attempted' | 'question_answered' | 'question_correct' | 'question_incorrect' | 'paper_solved'
   | 'flashcard_reviewed' | 'flashcard_deck_generated' | 'note_generated' | 'ai_tutor_interaction' | 'quiz_completed' | 'study_session_started'
   | 'study_session_paused' | 'study_session_resumed' | 'study_session_completed' | 'module_visit' | 'answer_feedback'
-  | 'coding_attempt' | 'coding_test_result';
+  | 'coding_attempt' | 'coding_test_result' | 'viva_assessment_completed';
 
 export interface LearningEvent {
   id: string;
@@ -50,6 +50,19 @@ export interface TopicMasteryState {
   confidence: number;
   classification: 'insufficient-evidence' | 'weak' | 'developing' | 'proficient' | 'strong' | 'mastered';
   lastEvidenceAt?: string;
+  correctCount?: number;
+  incorrectCount?: number;
+  evidenceReferences?: string[];
+  mappingCorrection?: string;
+}
+
+export interface DigitalTwinConcept extends TopicMasteryState {
+  state: 'unseen' | 'weak-evidence' | 'demonstrated';
+  confidenceLabel: 'low' | 'medium' | 'high';
+  nextReviewAt?: string;
+  explanation: string;
+  recentResults: Array<{ at: string; correct: boolean; module: string; evidenceId?: string }>;
+  forgotten: boolean;
 }
 
 export type IntentionalStudySession = Omit<StudySession, 'courseId'> & {
@@ -76,6 +89,7 @@ export interface RecommendationSignals {
 
 const EVENTS_KEY = 'nexora_learning_events';
 const MASTERY_KEY = 'nexora_topic_mastery';
+const TOPIC_MAPPING_KEY = 'nexora_topic_mapping_corrections';
 const ENGAGEMENT_KEY = 'nexora_website_engagement';
 const STUDY_RECORDS_KEY = 'nexora_intentional_study_sessions';
 const EVENT_OUTBOX_PREFIX = 'nexora_learning_event_outbox:';
@@ -151,28 +165,55 @@ export async function flushPendingLearningEvents(): Promise<{ sent: number; pend
   const key = eventOutboxKey(ownerId);
   const pending = readEventOutbox(ownerId).slice(0, 100);
   if (!pending.length) return { sent: 0, pending: 0 };
-  const rows = pending.map((event) => ({
-    id: event.id,
+  const rows = pending.map((event) => {
+    const metadataDifficulty = event.metadata?.difficulty;
+    const difficulty = Number.isFinite(event.difficulty) ? clamp01(event.difficulty!)
+      : typeof metadataDifficulty === 'number' && Number.isFinite(metadataDifficulty) ? clamp01(metadataDifficulty) : undefined;
+    const rawDuration = event.metadata?.durationSeconds ?? event.metadata?.activeSeconds;
+    const durationSeconds = typeof rawDuration === 'number' && Number.isFinite(rawDuration) && rawDuration >= 0 && rawDuration <= 86400 ? rawDuration : undefined;
+    const rawScore = event.metadata?.score;
+    const score = typeof rawScore === 'number' && Number.isFinite(rawScore) && rawScore >= 0 ? rawScore : undefined;
+    const correct = typeof event.result === 'boolean' ? event.result : typeof event.metadata?.correct === 'boolean' ? event.metadata.correct : undefined;
+    const contractEvent: NaliEvent = validateLearningEvent({
+      id: event.id,
+      userId: ownerId,
+      eventType: event.eventType,
+      module: normalizeNaliModule(event.module),
+      source: event.source || event.module,
+      occurredAt: event.timestamp,
+      schemaVersion: 1,
+      courseId: event.courseId == null ? undefined : String(event.courseId),
+      topicId: event.topicId || undefined,
+      idempotencyKey: event.idempotencyKey,
+      outcome: { correct, score, difficulty, durationSeconds },
+      evidence: event.metadata || {},
+      evidenceKind: correct == null ? 'interaction' : 'verified_result'
+    }, ownerId);
+    const evidence = { ...contractEvent.evidence, evidenceKind: contractEvent.evidenceKind, ...(durationSeconds == null ? {} : { durationSeconds }) };
+    return {
+    id: contractEvent.id,
     user_id: ownerId,
-    event_type: event.eventType,
-    occurred_at: event.timestamp,
-    course_id: event.courseId ? String(event.courseId) : null,
-    topic_id: event.topicId || null,
-    module: event.module,
+    event_type: contractEvent.eventType,
+    occurred_at: contractEvent.occurredAt,
+    course_id: contractEvent.courseId || null,
+    topic_id: contractEvent.topicId || null,
+    module: contractEvent.module,
     related_resource_id: event.relatedResourceId || null,
-    metadata: event.metadata || {},
-    event_version: event.eventVersion || 1,
-    source: event.source || event.module,
-    difficulty: Number.isFinite(event.difficulty) ? event.difficulty : null,
-    result: typeof event.result === 'boolean' ? event.result : typeof event.metadata?.correct === 'boolean' ? event.metadata.correct : null,
+    metadata: evidence,
+    event_version: contractEvent.schemaVersion,
+    source: contractEvent.source || contractEvent.module,
+    difficulty: contractEvent.outcome?.difficulty ?? null,
+    result: contractEvent.outcome?.correct ?? null,
     confidence: Number.isFinite(event.confidence) ? clamp01(event.confidence!) : null,
-    idempotency_key: event.idempotencyKey || null
-  }));
-  let { error } = await supabase.from('learning_events').upsert(rows, { onConflict: 'id' });
+    idempotency_key: contractEvent.idempotencyKey || null
+    };
+  });
+  // Raw learning events are append-only. Duplicate retries are successful no-ops.
+  let { error } = await supabase.from('learning_events').upsert(rows, { onConflict: 'id', ignoreDuplicates: true });
   // Older staging schemas remain usable while the additive event migration is pending.
   if (error && ['PGRST204', '42703'].includes(String(error.code))) {
     const legacyRows = rows.map(({ event_version: _version, source: _source, difficulty: _difficulty, result: _result, confidence: _confidence, idempotency_key: _key, ...row }) => row);
-    ({ error } = await supabase.from('learning_events').upsert(legacyRows, { onConflict: 'id' }));
+    ({ error } = await supabase.from('learning_events').upsert(legacyRows, { onConflict: 'id', ignoreDuplicates: true }));
   }
   if (error) {
     console.warn('[NEXORA] Learning event cloud sync deferred:', error.code || 'network_error');
@@ -208,8 +249,63 @@ function classify(probability: number, evidence: number): TopicMasteryState['cla
   return 'mastered';
 }
 
+export function buildDigitalTwin(input: { mastery: TopicMasteryState[]; events: LearningEvent[]; now?: number }): DigitalTwinConcept[] {
+  const now = input.now ?? Date.now();
+  const reviews = input.events.filter((event) => ['question_correct', 'question_incorrect', 'flashcard_reviewed', 'coding_test_result', 'coding_attempt'].includes(event.eventType));
+  return input.mastery.map((state) => {
+    const related = reviews.filter((event) => event.topicId === state.topicId || event.relatedResourceId && state.attemptedQuestionIds.includes(event.relatedResourceId))
+      .sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp));
+    const recent = related.slice(-5).flatMap((event) => {
+      const correct = typeof event.result === 'boolean' ? event.result : typeof event.metadata?.correct === 'boolean' ? event.metadata.correct : null;
+      return correct == null ? [] : [{ at: event.timestamp, correct, module: event.module, evidenceId: event.relatedResourceId }];
+    });
+    const count = state.evidenceCount;
+    const stateLabel: DigitalTwinConcept['state'] = count === 0 ? 'unseen' : count < MASTERY_MIN_EVIDENCE ? 'weak-evidence' : 'demonstrated';
+    const lastAt = Date.parse(state.lastEvidenceAt || '');
+    const ageDays = Number.isFinite(lastAt) ? Math.max(0, (now - lastAt) / 86_400_000) : Infinity;
+    const forgotten = ageDays >= 30 && state.probability < 0.8;
+    const intervalDays = Math.max(1, Math.min(60, Math.round(1 + state.probability * 30 * Math.max(0.35, state.confidence))));
+    const nextReviewAt = state.lastEvidenceAt && Number.isFinite(lastAt) ? new Date(lastAt + intervalDays * 86_400_000).toISOString() : undefined;
+    const explanation = count === 0 ? 'No verified assessment evidence yet; reading or asking questions alone does not change mastery.'
+      : count < MASTERY_MIN_EVIDENCE ? `${count} observation${count === 1 ? '' : 's'} so far. This estimate has weak evidence; more independent practice is needed.`
+      : `${state.correctCount ?? 0} correct and ${state.incorrectCount ?? 0} incorrect observations inform this estimate.${forgotten ? ' Evidence is stale, so reassess before relying on the estimate.' : ''}`;
+    return { ...state, correctCount: state.correctCount ?? 0, incorrectCount: state.incorrectCount ?? 0,
+      evidenceReferences: state.attemptedQuestionIds, state: stateLabel,
+      confidenceLabel: state.confidence >= 0.75 ? 'high' : state.confidence >= 0.4 ? 'medium' : 'low',
+      nextReviewAt, explanation, recentResults: recent, forgotten };
+  });
+}
+
 export const learningIntelligence = {
   getEvents(): LearningEvent[] { return safeRead<LearningEvent[]>(scopedKey(EVENTS_KEY), []); },
+
+  getProfileLearningEvents(): LearningEvent[] {
+    const mappings = safeRead<Record<string, string>>(scopedKey(TOPIC_MAPPING_KEY), {});
+    return this.getEvents().map((event) => event.topicId && mappings[event.topicId]
+      ? { ...event, topicId: mappings[event.topicId], metadata: { ...(event.metadata || {}), correctedFromTopicId: event.topicId } }
+      : event);
+  },
+
+  async deleteModuleLearningEvents(studentId: string, module: string): Promise<boolean> {
+    const profileId = storageService.getProfile().id;
+    if (profileId !== studentId) throw new Error('The active account does not match this learning history.');
+    const events = this.getEvents().filter((event) => !(event.studentId === studentId && normalizeNaliModule(event.module) === normalizeNaliModule(module)));
+    localStorage.setItem(scopedKey(EVENTS_KEY), JSON.stringify(events));
+    const outboxKey = eventOutboxKey(studentId);
+    const outbox = readEventOutbox(studentId).filter((event) => normalizeNaliModule(event.module) !== normalizeNaliModule(module));
+    if (outbox.length) localStorage.setItem(outboxKey, JSON.stringify(outbox)); else localStorage.removeItem(outboxKey);
+    const ownerId = await currentOwner(studentId);
+    if (!ownerId || !supabase) return true;
+    const { error } = await supabase.from('learning_events').delete().eq('user_id', ownerId).eq('module', normalizeNaliModule(module));
+    if (error) { console.warn('[NEXORA] Cloud learning-event deletion deferred:', error.message); return false; }
+    return true;
+  },
+
+  recordFocusSessionEvent(input: { studentId: string; eventType: LearningEventType; sessionId: string; module?: string; course?: string; topic?: string; metadata?: Record<string, string | number | boolean | null> }): void {
+    const module = input.module || 'pomodoro';
+    const event = this.recordEvent({ studentId: input.studentId, eventType: input.eventType, module, relatedResourceId: input.sessionId, courseId: input.course, topicId: input.topic, idempotencyKey: `${module}:${input.sessionId}:${input.eventType}`, metadata: input.metadata });
+    queueEventForSync(event);
+  },
 
   async getPersistentLearningSignals(studentId: string): Promise<{ events: LearningEvent[]; mastery: TopicMasteryState[] }> {
     const localEvents = this.getEvents().filter((event) => event.studentId === studentId);
@@ -315,7 +411,10 @@ export const learningIntelligence = {
       topicId, courseId: courseId ?? previous?.courseId, probability,
       evidenceCount, uniqueQuestionCount, attemptedQuestionIds,
       confidence: 1 - Math.exp(-uniqueQuestionCount / 5),
-      classification: classify(probability, uniqueQuestionCount), lastEvidenceAt: new Date().toISOString()
+      classification: classify(probability, uniqueQuestionCount), lastEvidenceAt: new Date().toISOString(),
+      correctCount: (previous?.correctCount || 0) + (correct ? 1 : 0),
+      incorrectCount: (previous?.incorrectCount || 0) + (correct ? 0 : 1),
+      evidenceReferences: attemptedQuestionIds, mappingCorrection: previous?.mappingCorrection
     };
     if (index >= 0) states[index] = next; else states.push(next);
     localStorage.setItem(scopedKey(MASTERY_KEY), JSON.stringify(states));
@@ -329,6 +428,43 @@ export const learningIntelligence = {
       });
     }).then((result) => { if (result?.error) console.warn('[NEXORA] Mastery cloud sync deferred:', result.error.message); });
     return next;
+  },
+
+  correctMasteryMapping(input: { studentId: string; fromTopicId: string; toTopicId: string; courseId?: string | number }): TopicMasteryState {
+    const profileId = storageService.getProfile().id || 'guest';
+    if (profileId !== input.studentId) throw new Error('The active account does not match this learning profile.');
+    const from = input.fromTopicId.trim().slice(0, 160); const to = input.toTopicId.trim().slice(0, 160);
+    if (!from || !to || from === to) throw new Error('Choose a different, non-empty topic mapping.');
+    const states = this.getMastery(); const sourceIndex = states.findIndex((state) => state.topicId === from);
+    if (sourceIndex < 0) throw new Error('No mastery evidence exists for the selected topic.');
+    const source = states[sourceIndex]; const targetIndex = states.findIndex((state) => state.topicId === to && String(state.courseId || '') === String(input.courseId ?? source.courseId ?? ''));
+    const target = targetIndex >= 0 ? states[targetIndex] : undefined;
+    const mergedIds = Array.from(new Set([...(target?.attemptedQuestionIds || []), ...source.attemptedQuestionIds])).slice(-200);
+    const merged: TopicMasteryState = {
+      ...source, ...target, topicId: to, courseId: input.courseId ?? source.courseId ?? target?.courseId,
+      evidenceCount: (target?.evidenceCount || 0) + source.evidenceCount, uniqueQuestionCount: mergedIds.length,
+      attemptedQuestionIds: mergedIds, correctCount: (target?.correctCount || 0) + (source.correctCount || 0),
+      incorrectCount: (target?.incorrectCount || 0) + (source.incorrectCount || 0),
+      evidenceReferences: mergedIds, mappingCorrection: `${from} → ${to}`,
+      lastEvidenceAt: [source.lastEvidenceAt, target?.lastEvidenceAt].filter(Boolean).sort().at(-1)
+    };
+    const nextStates = states.filter((_, index) => index !== sourceIndex && index !== targetIndex);
+    nextStates.push(merged); localStorage.setItem(scopedKey(MASTERY_KEY), JSON.stringify(nextStates));
+    const mappings = safeRead<Record<string, string>>(scopedKey(TOPIC_MAPPING_KEY), {});
+    Object.entries(mappings).forEach(([source, target]) => { if (target === from) mappings[source] = to; });
+    mappings[from] = to;
+    localStorage.setItem(scopedKey(TOPIC_MAPPING_KEY), JSON.stringify(mappings));
+    window.dispatchEvent(new Event('nexora:learning-event'));
+    void currentSignedInOwner().then(async (ownerId) => {
+      if (!ownerId || ownerId !== input.studentId || !supabase) return;
+      await supabase.from('student_topic_mastery_states').delete().eq('user_id', ownerId).eq('topic_id', from);
+      const { error } = await supabase.from('student_topic_mastery_states').upsert({ user_id: ownerId, topic_id: to,
+        course_id: merged.courseId ? String(merged.courseId) : null, probability: merged.probability,
+        evidence_count: merged.evidenceCount, unique_question_count: merged.uniqueQuestionCount, confidence: merged.confidence,
+        classification: classify(merged.probability, merged.uniqueQuestionCount), updated_at: merged.lastEvidenceAt || new Date().toISOString() });
+      if (error) console.warn('[NEXORA] Topic mapping correction cloud sync deferred:', error.message);
+    });
+    return merged;
   },
 
   getRecommendations(): NaliRecommendation[] {

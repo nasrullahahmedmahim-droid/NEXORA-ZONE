@@ -8,6 +8,7 @@ interface AuthModalProps {
   onClose: () => void;
   profile: UserProfile;
   onSignOut: () => void;
+  isSigningOut?: boolean;
   syncError?: string;
 }
 
@@ -16,6 +17,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   onClose,
   profile,
   onSignOut,
+  isSigningOut = false,
   syncError
 }) => {
   const [isAuthenticating, setIsAuthenticating] = useState(false);
@@ -158,11 +160,13 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         <div className="flex items-center justify-between pt-4 border-t border-slate-800">
           {isSignedIn ? (
             <button
-              onClick={() => { onSignOut(); onClose(); }}
-              className="flex items-center gap-1.5 text-xs text-rose-400 hover:text-rose-300 font-medium transition-colors cursor-pointer"
+              onClick={onSignOut}
+              disabled={isSigningOut}
+              aria-busy={isSigningOut}
+              className="flex items-center gap-1.5 text-xs text-rose-400 hover:text-rose-300 font-medium transition-colors cursor-pointer disabled:cursor-wait disabled:opacity-60"
             >
               <LogOut className="w-3.5 h-3.5" />
-              <span>Sign Out</span>
+              <span>{isSigningOut ? 'Signing out…' : 'Sign Out'}</span>
             </button>
           ) : (
             <div />

@@ -120,6 +120,23 @@ export function isMissingStudyJobsSchema(payload: unknown): boolean {
   return value.code === 'STUDY_JOBS_SCHEMA_MISSING' || value.code === 'PGRST205' || /PGRST205|could not find the table ['"]?public\.study_ai_jobs/i.test(detail);
 }
 
+/** Transient job-table/connection failures can use the existing synchronous endpoint. */
+export function canFallbackFromStudyJobFailure(payload: unknown): boolean {
+  const value = payload && typeof payload === 'object' ? payload as { code?: unknown; error?: unknown; message?: unknown } : {};
+  const detail = `${String(value.error || '')} ${String(value.message || '')}`;
+  return isMissingStudyJobsSchema(payload) || value.code === 'PGRST003' || /timed out acquiring connection from connection pool|connection pool.*timed out|upstream.*(?:502|503|504)|gateway timeout/i.test(detail);
+}
+
+async function tryPersistentJob<T>(module: PersistentStudyJob['module'], input: Record<string, unknown>, onProgress?: (message: string) => void): Promise<T | null> {
+  try { return await persistentJob<T>(module, input, onProgress); }
+  catch (error) {
+    const text = error instanceof Error ? error.message : String(error);
+    if (!canFallbackFromStudyJobFailure({ error: text })) throw error;
+    onProgress?.('The job queue is temporarily unavailable; continuing with the existing direct Study AI route…');
+    return null;
+  }
+}
+
 export const studyJobService = {
   async list(module?: PersistentStudyJob['module']): Promise<PersistentStudyJob[]> {
     if (!supabase) return [];
@@ -252,11 +269,11 @@ export const apiService = {
     return true;
   },
 
-  async retrieveStudyContext(documentIds: string[], query: string, conversationId: string, signal?: AbortSignal): Promise<Array<{ docId: string; docTitle: string; pageNumber: number; citation: string; title?: string; text: string; score: number }> | null> {
+  async retrieveStudyContext(documentIds: string[], query: string, conversationId: string, signal?: AbortSignal, readingBoundary?: { documentId: string; pageNumber: number }): Promise<Array<{ docId: string; docTitle: string; pageNumber: number; citation: string; title?: string; text: string; score: number }> | null> {
     const { data } = await supabase?.auth.getSession() || { data: { session: null } };
     const token = data.session?.access_token;
     if (!token) return null;
-    const response = await this.fetchStudyAi('/context', token, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ documentIds, query, conversationId }), signal });
+    const response = await this.fetchStudyAi('/context', token, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ documentIds, query, conversationId, readingBoundary }), signal });
     const payload = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(payload.error || 'Could not retrieve the attached documents.');
     return payload.passages || [];
@@ -409,7 +426,7 @@ export const apiService = {
       throw new Error('The document contains too little readable text to make reliable flashcards. Review its extraction first.');
     }
     const total = Math.max(1, Math.min(500, Math.floor(params.count || 25)));
-    const persistent = await persistentJob<{ cards: any[] }>('flashcards', {
+    const persistent = await tryPersistentJob<{ cards: any[] }>('flashcards', {
       subject: params.subject, topic: params.topic, count: total, sourceText: cleanedSource, deckName: params.deckName,
       sourceDocumentIds: params.sourceDocumentId ? [params.sourceDocumentId] : [], academicContext: params.academicContext
     }, params.onProgress);
@@ -440,7 +457,7 @@ export const apiService = {
 
   // 5. AI Notes Generator
   async generateNotes(params: AiNotesRequest): Promise<string> {
-    const persistent = await persistentJob<{ content: string }>('notes', { ...params, sourceDocumentIds: params.sourceDocumentId ? [params.sourceDocumentId] : [] });
+    const persistent = await tryPersistentJob<{ content: string }>('notes', { ...params, sourceDocumentIds: params.sourceDocumentId ? [params.sourceDocumentId] : [] });
     if (persistent?.content) return persistent.content;
     const res = await fetch('/api/ai/notes', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(params)
@@ -453,7 +470,7 @@ export const apiService = {
 
   // 6. AI MCQ & Exam Generator
   async generateMcqs(params: AiMcqRequest): Promise<MCQQuestion[]> {
-    const persistent = await persistentJob<{ questions: MCQQuestion[] }>('exam', { ...params, sourceDocumentIds: params.sourceDocumentId ? [params.sourceDocumentId] : [] });
+    const persistent = await tryPersistentJob<{ questions: MCQQuestion[] }>('exam', { ...params, sourceDocumentIds: params.sourceDocumentId ? [params.sourceDocumentId] : [] });
     if (persistent?.questions?.length) return persistent.questions;
     const res = await fetch('/api/ai/mcqs', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(params)

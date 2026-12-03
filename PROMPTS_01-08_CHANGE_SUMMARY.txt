@@ -1,0 +1,84 @@
+NEXORA PROMPTS 01–08 — CHANGE SUMMARY
+Date: 2026-12-02
+
+PURPOSE
+This file lists the implementation work made against Prompts 01–08, where the features appear, what was checked, and what is still incomplete. The prompt text was treated as project requirements; attached prompt documents did not override the user's request to preserve NEXORA's core logic.
+
+PROMPT 01 — NALI LEARNING INTELLIGENCE
+- Reused the existing TypeScript NALI/BKT model and learning-event pipeline.
+- Added stable event IDs, validation/owner checks, event outbox and retry behavior, topic mastery updates, and related integration hooks.
+- Added an append-only learning-event SQL migration.
+- Where visible: Study AI adapts explanations from recorded practice signals; assessment/flashcard flows record practice evidence.
+- Validation recorded earlier: the repository suite passed 106 tests before later prompts; TypeScript and build passed at that point.
+
+PROMPT 02 — BOOKNOTE
+- Added page-aware BookNote reading, page-bounded AI questions, session/progress signals, and links into the existing Study AI/document flow.
+- Added `src/components/workspace/BookNoteReader.tsx`, `src/services/bookNote.ts`, and `docs/BOOKNOTE_ARCHITECTURE.md`.
+- Where visible: Study Workspace → BookNote reader.
+
+PROMPT 03 — POMODORO 2.0
+- Added an adaptive preset/recommendation engine, recovery/interruption handling, focus feedback, and NALI activity events while keeping timer data separate from mastery evidence.
+- Added `src/services/pomodoroEngine.ts`, updated `src/components/home/StudyTimer.tsx`, and added `docs/POMODORO_2_ARCHITECTURE.md`.
+- Where visible: Home → Study Timer.
+
+PROMPT 04 — STUDY LOCKER
+- Added an intentional study commitment flow, session transitions, pause accounting, evidence/reflection capture, and owner-scoped session persistence policy.
+- Added `src/components/workspace/StudyLocker.tsx`, `src/services/studyLocker.ts`, `src/server/studyLockerPolicy.ts`, a SQL migration, and `docs/STUDY_LOCKER_ARCHITECTURE.md`.
+- Where visible: Study Workspace → Study Locker.
+
+PROMPT 05 — FOCUS GUARDIAN
+- Added camera-free/smart-activity focus summaries, user controls, local data deletion, and coarse NALI focus events.
+- Added `src/components/home/FocusGuardian.tsx`, `src/services/focusGuardian.ts`, and `docs/FOCUS_GUARDIAN_ARCHITECTURE.md`.
+- Where visible: Workspace → Learning Progress.
+- Limitation/deviation: optional webcam vision was not implemented. The implementation report cites privacy telemetry and model-artifact provenance concerns. This means Prompt 05 is not fully feature-complete if webcam vision was expected.
+
+PROMPT 06 — KNOWLEDGE GRAPH
+- Added owner-scoped graph node/edge/evidence schema, RLS SQL, source quote/page verification, duplicate canonical keys, candidate/verified/rejected review, and relationship-only graph retrieval.
+- Added the Knowledge Graph workspace panel, service/model modules, focused tests, and `docs/KNOWLEDGE_GRAPH_ARCHITECTURE.md`.
+- Where visible: Workspace → Knowledge Graph.
+- Limitations: retrieval is a bounded one-hop relationship expansion. The migration has not been applied to the remote Supabase project. Graph evidence is document/chunk-backed; NALI mastery is shown separately rather than asserted as document-verified graph evidence.
+- Validation: 3 focused Knowledge Graph tests passed; TypeScript and production build passed at that point.
+
+PROMPT 07 — DIGITAL LEARNING TWIN
+- Extended NALI's existing per-topic mastery display with unseen/weak/demonstrated status, confidence, correct/incorrect counts, recent results, evidence references, freshness, review recommendations, and explicit BKT assumptions/calibration limits.
+- Added a topic-mapping correction overlay so raw learning events remain immutable.
+- Added `docs/DIGITAL_LEARNING_TWIN.md` and tests for sparse evidence, stale evidence, cold start, and transparent calibration status.
+- Where visible: Workspace → Learning Progress & Digital Twin.
+- Limitation: mapping correction is currently stored in browser account-scoped local storage and updates the existing mastery snapshot. Cross-device correction sync requires a schema/service addition in the later Supabase pass.
+- Validation: 7 NALI and 3 Knowledge Graph tests passed together; TypeScript and production build passed at that point.
+
+PROMPT 08 — ACADEMIC NAVIGATOR
+- Added a deterministic planner using student-entered syllabus topics and deadlines, available daily minutes, rest days, NALI mastery gaps, and verified Knowledge Graph prerequisites when available.
+- Added daily capacity constraints, prerequisite cycle detection, overdue/blocked reporting, manual date overrides, edit/pause/complete actions, missed-task rescheduling, material matching, Exam Arena practice link, Pomodoro handoff, and up to 30 retained plan versions/change records.
+- Added `src/services/academicNavigator.ts`, `src/components/workspace/AcademicNavigatorPanel.tsx`, and `tests/academic-navigator.test.ts`.
+- Where visible: Workspace → My Learning Roadmap → Academic Navigator.
+- Limitations: schedule plans are local-storage account scoped and use the existing account snapshot sync for cross-device backup; future remote sync still depends on the Supabase account-sync table. The planner uses the browser's local time-zone selection and student-supplied dates; it does not fabricate a syllabus or exam schedule.
+- Validation recorded: 4 focused planner tests passed and TypeScript passed before the latest date arithmetic/UI refinements. A final post-refinement production build was not run before this summary was requested.
+
+GLOBAL WALLPAPER CHANGE (USER-DIRECTED)
+- Uses only `public/assets/study-workspace-rain.mp4`, identified as the 2026-12-01 01:57:35 clip.
+- Applies the same video to all primary app pages in dark theme, including Home, Routine, QBank, Workspace, Study AI, Coding Lab, Calculator, Games, Messages, Live Class, Smart Board, Profile, and About.
+- Removed the previous `home-rain-background.mp4` asset and removed the static poster image, poster attribute, and CSS gradient fallback after the user clarified that only the video should appear.
+- Video uses muted autoplay, native looping, explicit `ended` replay, and the standard dark readability overlay. Browser playback was checked: the 3.2-second video was playing and its currentTime returned to the start with `loop=true`.
+- Earlier mistake: I initially added a static gradient/poster fallback and kept two different clips selected by page. The user explicitly rejected that; both behaviors were removed. The old static image and old video asset were deleted.
+
+SUPABASE ACCOUNT-SYNC WARNING — CURRENT STATUS
+- The account-sync code in `src/services/supabase.ts` reads/writes `public.nexora_user_data` and requires owner-only RLS.
+- I found no repository migration creating that table. I added `supabase/SUPABASE_ACCOUNT_SYNC.sql` for the Supabase SQL Editor and `supabase/migrations/20261202110000_nexora_user_data_account_sync.sql` for migration tracking. Both create the JSONB snapshot table and owner-only policy, revoke broad access, and grant authenticated CRUD subject to RLS.
+- The app warning now names the SQL file and policy. The browser confirms Google account authentication is active, but the account-sync warning still appears.
+- I did not apply SQL to the user's remote Supabase project in this session. Therefore the remote account-sync issue is NOT confirmed fixed; the SQL must still be applied to the configured project and tested with the signed-in account. No user data was intentionally changed by the migration files themselves.
+- Earlier mistake: I first treated adding the SQL file as enough to resolve the warning. That was incomplete; a local migration does not alter the remote database. I also changed the warning text, which did not fix the underlying database state.
+
+WHAT WAS CHECKED
+- Full repository suite: 106 tests passed before Prompts 06–08 were added.
+- Focused Knowledge Graph tests: 3 passed.
+- Focused Knowledge Graph + NALI tests: 11 passed.
+- Focused Academic Navigator tests: 4 passed.
+- TypeScript and Vite production builds passed at earlier implementation checkpoints. The latest planner refinements and account-sync SQL still need one final build/diff check.
+- Existing Vite warnings include native config-loader `__dirname` and large output chunks.
+
+IMPORTANT REMAINING ITEMS
+1. Apply and verify `supabase/SUPABASE_ACCOUNT_SYNC.sql` in the configured Supabase project; then confirm the top account-sync warning disappears after reload.
+2. Run final TypeScript, focused tests, production build, and diff checks after the latest changes.
+3. Verify all requested prompt features in the running UI; the user reported not seeing them, so source-code implementation alone is not sufficient proof.
+4. Prompt 05 webcam vision and Prompt 06 multi-hop traversal remain limited as stated above.

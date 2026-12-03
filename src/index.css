@@ -58,8 +58,32 @@ html.light {
 }
 
 html.light body {
-  background-color: #f3f6fb;
+  background-color: transparent;
   color: #172033;
+}
+
+/* App routes keep the animated study wallpaper visible under light-theme surfaces. */
+#root {
+  position: relative;
+  isolation: isolate;
+  background: transparent;
+}
+
+#root > .nexora-wallpaper {
+  z-index: 0;
+}
+
+#root > .nexora-wallpaper ~ * {
+  position: relative;
+  z-index: 1;
+}
+
+#root:has(.nexora-wallpaper-light) > .nexora-wallpaper-light ~ * {
+  background-color: transparent !important;
+}
+
+#root > * {
+  background-color: transparent;
 }
 
 html.light [class~="bg-slate-950"],

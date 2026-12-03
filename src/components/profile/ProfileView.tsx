@@ -11,6 +11,7 @@ interface ProfileViewProps {
   timeZone: string;
   onUpdateProfile: (updated: UserProfile) => void;
   onSignOut: () => void;
+  isSigningOut?: boolean;
   onOpenStudents: () => void;
   theme: 'dark' | 'light';
   onToggleTheme: () => void;
@@ -23,6 +24,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   timeZone,
   onUpdateProfile,
   onSignOut,
+  isSigningOut = false,
   onOpenStudents,
   theme,
   onToggleTheme
@@ -284,11 +286,14 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         </div>
 
         <button
+          type="button"
           onClick={onSignOut}
-          className="px-5 py-2 bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/30 text-rose-400 text-xs font-bold rounded-xl flex items-center gap-2 cursor-pointer transition-colors"
+          disabled={isSigningOut}
+          aria-busy={isSigningOut}
+          className="px-5 py-2 bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/30 text-rose-400 text-xs font-bold rounded-xl flex items-center gap-2 cursor-pointer transition-colors disabled:cursor-wait disabled:opacity-60"
         >
           <LogOut className="w-4 h-4" />
-          <span>Sign Out of NEXORA</span>
+          <span>{isSigningOut ? 'Signing out…' : 'Sign Out of NEXORA'}</span>
         </button>
       </div>
 

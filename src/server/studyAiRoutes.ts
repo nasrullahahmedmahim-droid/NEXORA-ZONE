@@ -9,6 +9,8 @@ import {
   splitDocumentIntoChunks,
   type RetrievalCandidate
 } from './ragRetrieval';
+import { clampLockerActiveSeconds, isLockerTransitionAllowed, lockerPauseDuration } from './studyLockerPolicy';
+import { canonicalKnowledgeKey, KNOWLEDGE_NODE_TYPES, KNOWLEDGE_RELATIONS, normalizeKnowledgeLabel, shouldUseKnowledgeGraph, type KnowledgeNodeType, type KnowledgeRelation } from '../services/knowledgeGraphModel';
 
 const url = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').replace(/\/+$/, '');
 const anon = process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY || '';
@@ -971,6 +973,11 @@ router.post('/context', async (req: UserRequest, res: Response) => {
     : [];
   const query = typeof req.body?.query === 'string' ? req.body.query.slice(0, 4000) : '';
   const targetPage = Number.isFinite(Number(req.body?.targetPage)) ? Number(req.body.targetPage) : undefined;
+  const rawBoundary = req.body?.readingBoundary;
+  const readingBoundary = rawBoundary && typeof rawBoundary.documentId === 'string' && ids.includes(rawBoundary.documentId)
+    && Number.isInteger(rawBoundary.pageNumber) && rawBoundary.pageNumber >= 1
+    ? { documentId: rawBoundary.documentId as string, pageNumber: Math.min(10000, rawBoundary.pageNumber as number) }
+    : undefined;
 
   if (!ids.length) return res.json({ passages: [] });
   if (!conversationId || !UUID_REGEX.test(conversationId)) {
@@ -1077,7 +1084,10 @@ router.post('/context', async (req: UserRequest, res: Response) => {
     };
   });
 
-  const passages = retrieveHybridPassages(candidates, query, { maxPassages: 24, targetPage });
+  const boundedCandidates = readingBoundary
+    ? candidates.filter((candidate) => candidate.docId !== readingBoundary.documentId || candidate.pageNumber <= readingBoundary.pageNumber)
+    : candidates;
+  const passages = retrieveHybridPassages(boundedCandidates, query, { maxPassages: 24, targetPage });
   return res.json({
     passages,
     documents: (docs || []).map((d) => ({
@@ -1088,6 +1098,115 @@ router.post('/context', async (req: UserRequest, res: Response) => {
       extractionVersion: d.extraction_version
     }))
   });
+});
+
+router.get('/knowledge-graph', async (req: UserRequest, res: Response) => {
+  const userId = req.studyUserId!; const db = req.studyDb!;
+  const [nodes, edges, evidence] = await Promise.all([
+    db.from('nexora_knowledge_nodes').select('id,label,normalized_label,node_type,course_id,definition,confidence,verification_status,model_version,created_at,updated_at').eq('user_id',userId).order('label').limit(500),
+    db.from('nexora_knowledge_edges').select('id,from_node_id,to_node_id,relation_type,confidence,verification_status,created_at').eq('user_id',userId).limit(1000),
+    db.from('nexora_knowledge_evidence').select('id,node_id,edge_id,document_id,source_chunk_id,page_number,citation,passage,extraction_method,confidence,source_version,verification_status,created_at').eq('user_id',userId).limit(2000)
+  ]);
+  const failure = nodes.error || edges.error || evidence.error;
+  if (failure) return res.status(503).json({ error: 'Knowledge Graph is not ready. Apply supabase/migrations/20261202143000_knowledge_graph.sql.' });
+  return res.json({ nodes: nodes.data || [], edges: edges.data || [], evidence: evidence.data || [] });
+});
+
+router.post('/knowledge-graph/ingest', async (req: UserRequest, res: Response) => {
+  const userId = req.studyUserId!; const db = req.studyDb!; const documentId = String(req.body?.documentId || '');
+  if (!UUID_REGEX.test(documentId)) return res.status(400).json({ error: 'A cloud-indexed source document is required.' });
+  const { data: doc, error: docError } = await db.from('study_ai_documents').select('id,extraction_version,extraction_status').eq('id',documentId).eq('user_id',userId).maybeSingle();
+  if (docError || !doc) return res.status(404).json({ error: 'Source document not found for this account.' });
+  if (doc.extraction_status === 'failed') return res.status(409).json({ error: 'This source has no usable extraction for graph evidence.' });
+  const inputs = Array.isArray(req.body?.nodes) ? req.body.nodes.slice(0,30) : []; const edgeInputs = Array.isArray(req.body?.edges) ? req.body.edges.slice(0,50) : [];
+  if (!inputs.length) return res.status(400).json({ error: 'No evidence-backed concepts were supplied.' });
+  const pages = [...new Set([...inputs,...edgeInputs].map((item: any) => Number(item?.pageNumber)).filter((page: number) => Number.isInteger(page)&&page>0))];
+  const chunkResult = await db.from('study_ai_document_chunks').select('id,page_number,content,section_title').eq('document_id',documentId).eq('user_id',userId).in('page_number',pages).limit(1000);
+  if (chunkResult.error) return res.status(503).json({ error: 'Could not verify source passages for graph evidence.' });
+  const chunks = chunkResult.data || []; const sourceFor = (page:number,quote:string) => chunks.find((chunk:any) => chunk.page_number===page&&String(chunk.content||'').toLocaleLowerCase().includes(quote.toLocaleLowerCase().trim()));
+  const nodes = inputs.flatMap((item:any) => { const label=typeof item?.label==='string'?item.label.trim().slice(0,120):''; const type=item?.type as KnowledgeNodeType; const page=Number(item?.pageNumber); const quote=typeof item?.quote==='string'?item.quote.trim().slice(0,1200):''; const source=sourceFor(page,quote); if(!label||!KNOWLEDGE_NODE_TYPES.includes(type)||!source)return[]; return [{label,type,page,quote,source,definition:typeof item.definition==='string'?item.definition.trim().slice(0,700):null,confidence:Math.max(0,Math.min(1,Number(item.confidence)||0.5))}]; });
+  if (!nodes.length) return res.status(422).json({ error: 'The supplied quotations could not be matched to this owner’s indexed document.' });
+  const idByLabel=new Map<string,string>(); const savedNodes:any[]=[]; const evidenceRows:any[]=[]; const version=Number(doc.extraction_version)||1;
+  for(const item of nodes){const normalized=normalizeKnowledgeLabel(item.label); const key=canonicalKnowledgeKey(item.type,item.label);const existing=await db.from('nexora_knowledge_nodes').select('verification_status').eq('user_id',userId).eq('canonical_key',key).maybeSingle();if(existing.error)return res.status(503).json({error:'Could not check the existing graph concept.'});const status=existing.data?.verification_status||'candidate'; const result=await db.from('nexora_knowledge_nodes').upsert({user_id:userId,canonical_key:key,label:item.label,normalized_label:normalized,node_type:item.type,definition:item.definition,confidence:item.confidence,verification_status:status,model_version:'kg-v1',updated_at:new Date().toISOString()},{onConflict:'user_id,canonical_key'}).select('id,label,normalized_label,node_type,course_id,definition,confidence,verification_status,model_version,created_at,updated_at').single(); if(result.error||!result.data)return res.status(503).json({error:'Could not save a graph concept.'}); idByLabel.set(normalized,result.data.id); savedNodes.push(result.data); evidenceRows.push({user_id:userId,node_id:result.data.id,edge_id:null,document_id:documentId,source_chunk_id:item.source.id,page_number:item.page,citation:item.source.section_title?`${item.source.section_title} · Page ${item.page}`:`Page ${item.page}`,passage:item.quote,extraction_method:'llm_rag',confidence:item.confidence,source_version:version,verification_status:status,source_key:`${documentId}:${version}:${item.source.id}:node:${result.data.id}`});}
+  const savedEdges:any[]=[];
+  for(const item of edgeInputs){const fromLabel=normalizeKnowledgeLabel(String(item?.from||''));const toLabel=normalizeKnowledgeLabel(String(item?.to||''));const from=idByLabel.get(fromLabel);const to=idByLabel.get(toLabel);const relation=item?.relation as KnowledgeRelation;const page=Number(item?.pageNumber);const quote=typeof item?.quote==='string'?item.quote.trim().slice(0,1200):'';const source=sourceFor(page,quote);if(!from||!to||from===to||!KNOWLEDGE_RELATIONS.includes(relation)||!source)continue;const existing=await db.from('nexora_knowledge_edges').select('verification_status').eq('user_id',userId).eq('from_node_id',from).eq('to_node_id',to).eq('relation_type',relation).maybeSingle();if(existing.error)return res.status(503).json({error:'Could not check the existing graph relationship.'});const status=existing.data?.verification_status||'candidate';const result=await db.from('nexora_knowledge_edges').upsert({user_id:userId,from_node_id:from,to_node_id:to,relation_type:relation,confidence:Math.max(0,Math.min(1,Number(item.confidence)||0.5)),verification_status:status,updated_at:new Date().toISOString()},{onConflict:'user_id,from_node_id,to_node_id,relation_type'}).select('id,from_node_id,to_node_id,relation_type,confidence,verification_status,created_at').single();if(result.error||!result.data)return res.status(503).json({error:'Could not save a graph relationship.'});savedEdges.push(result.data);evidenceRows.push({user_id:userId,node_id:null,edge_id:result.data.id,document_id:documentId,source_chunk_id:source.id,page_number:page,citation:source.section_title?`${source.section_title} · Page ${page}`:`Page ${page}`,passage:quote,extraction_method:'llm_rag',confidence:Math.max(0,Math.min(1,Number(item.confidence)||0.5)),source_version:version,verification_status:status,source_key:`${documentId}:${version}:${source.id}:edge:${result.data.id}`});}
+  const evidenceResult=await db.from('nexora_knowledge_evidence').upsert(evidenceRows,{onConflict:'user_id,source_key',ignoreDuplicates:true});
+  if(evidenceResult.error)return res.status(503).json({error:'Graph records were saved but source evidence could not be stored.'});
+  const {error:staleError}=await db.from('nexora_knowledge_evidence').delete().eq('user_id',userId).eq('document_id',documentId).neq('source_version',version); if(staleError)console.warn('[KnowledgeGraph] stale evidence cleanup deferred:',staleError.message);
+  return res.status(201).json({nodes:savedNodes.length,edges:savedEdges.length,evidence:evidenceRows.length,sourceVersion:version});
+});
+
+router.patch('/knowledge-graph/review/:kind/:id', async (req: UserRequest, res: Response) => {
+  const table=req.params.kind==='node'?'nexora_knowledge_nodes':req.params.kind==='edge'?'nexora_knowledge_edges':''; const status=req.body?.status;
+  if(!table||!UUID_REGEX.test(req.params.id)||!['candidate','verified','rejected'].includes(status))return res.status(400).json({error:'Invalid graph review change.'});
+  const {data,error}=await req.studyDb!.from(table).update({verification_status:status,updated_at:new Date().toISOString()}).eq('user_id',req.studyUserId!).eq('id',req.params.id).select('id,verification_status').maybeSingle();
+  if(error||!data)return res.status(404).json({error:'Knowledge Graph item not found for this account.'});
+  await req.studyDb!.from('nexora_knowledge_evidence').update({verification_status:status}).eq(req.params.kind==='node'?'node_id':'edge_id',req.params.id).eq('user_id',req.studyUserId!);
+  return res.json({item:data});
+});
+
+router.post('/knowledge-graph/retrieve', async (req: UserRequest, res: Response) => {
+  const query=typeof req.body?.query==='string'?req.body.query.trim().slice(0,1000):'';
+  if(!shouldUseKnowledgeGraph(query))return res.json({useGraph:false,reason:'Ordinary passage retrieval is better for this question.'});
+  const db=req.studyDb!;const userId=req.studyUserId!;const [nodes,edges]=await Promise.all([db.from('nexora_knowledge_nodes').select('id,label,node_type,definition,confidence').eq('user_id',userId).eq('verification_status','verified').limit(500),db.from('nexora_knowledge_edges').select('id,from_node_id,to_node_id,relation_type,confidence').eq('user_id',userId).eq('verification_status','verified').limit(1000)]);
+  if(nodes.error||edges.error)return res.status(503).json({error:'Knowledge Graph retrieval is unavailable.'});
+  const tokens=normalizeKnowledgeLabel(query).split(' ').filter((token)=>token.length>3);const matched=(nodes.data||[]).filter((node:any)=>tokens.some((token)=>`${node.label} ${node.definition||''}`.toLocaleLowerCase().includes(token))).slice(0,10);const seedIds=new Set(matched.map((node:any)=>node.id));
+  // Bounded two-hop expansion follows only student-reviewed prerequisite/concept relations.
+  // Ordinary passage lookup remains in RAG; this graph path is for relationship questions.
+  const adjacency = new Map<string, any[]>(); for (const edge of edges.data||[]) { if (!/prerequisite|related|part_of|depends_on|example_of/i.test(edge.relation_type)) continue; adjacency.set(edge.from_node_id,[...(adjacency.get(edge.from_node_id)||[]),edge]); adjacency.set(edge.to_node_id,[...(adjacency.get(edge.to_node_id)||[]),edge]); }
+  const allIds=new Set(seedIds);const selectedEdges=new Map<string,any>();let frontier=new Set(seedIds);
+  for(let depth=0;depth<2&&selectedEdges.size<80;depth++){const next=new Set<string>();for(const id of frontier){for(const edge of adjacency.get(id)||[]){if(selectedEdges.has(edge.id))continue;selectedEdges.set(edge.id,edge);const other=edge.from_node_id===id?edge.to_node_id:edge.from_node_id;if(!allIds.has(other)&&allIds.size<30){allIds.add(other);next.add(other);}}if(selectedEdges.size>=80)break;}frontier=next;if(!frontier.size)break;}
+  const relatedEdges=[...selectedEdges.values()];
+  const allNodes=(nodes.data||[]).filter((node:any)=>allIds.has(node.id));if(!allIds.size)return res.json({useGraph:true,nodes:[],edges:[],evidence:[]});const edgeIds=new Set(relatedEdges.map((edge:any)=>edge.id));const evidenceQuery=db.from('nexora_knowledge_evidence').select('node_id,edge_id,document_id,page_number,citation,passage,confidence,source_version').eq('user_id',userId).eq('verification_status','verified').limit(2000);
+  const evidence=await evidenceQuery;if(evidence.error)return res.status(503).json({error:'Could not load graph evidence.'});const relevant=(evidence.data||[]).filter((item:any)=>(item.node_id&&allIds.has(item.node_id))||(item.edge_id&&edgeIds.has(item.edge_id))).slice(0,100);return res.json({useGraph:true,nodes:allNodes,edges:relatedEdges,evidence:relevant});
+});
+
+router.get('/study-sessions/active', async (req: UserRequest, res: Response) => {
+  const { data, error } = await req.studyDb!.from('student_learning_sessions').select('*')
+    .eq('user_id', req.studyUserId!).eq('activity_type', 'study_locker').in('status', ['planned', 'running', 'paused', 'interrupted']).order('started_at', { ascending: false }).limit(1).maybeSingle();
+  if (error) return res.status(500).json({ error: 'Could not load the active study commitment.' });
+  return res.json({ session: data || null });
+});
+
+router.post('/study-sessions', async (req: UserRequest, res: Response) => {
+  const input = req.body || {};
+  const idempotencyKey = typeof input.idempotencyKey === 'string' ? input.idempotencyKey.slice(0, 120) : '';
+  const goal = typeof input.goal === 'string' ? input.goal.trim().slice(0, 240) : '';
+  const plannedMinutes = Number(input.plannedMinutes);
+  if (!idempotencyKey || !goal || !Number.isInteger(plannedMinutes) || plannedMinutes < 1 || plannedMinutes > 360) return res.status(400).json({ error: 'A goal and valid planned duration are required.' });
+  const { data: active, error: lookupError } = await req.studyDb!.from('student_learning_sessions').select('*').eq('user_id', req.studyUserId!).eq('activity_type', 'study_locker').in('status', ['planned', 'running', 'paused', 'interrupted']).limit(1).maybeSingle();
+  if (lookupError) return res.status(500).json({ error: 'Could not verify the active commitment.' });
+  if (active) return res.status(409).json({ error: 'Finish or cancel your current commitment before starting another.', session: active });
+  const id = `locker_${idempotencyKey.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+  const now = new Date().toISOString();
+  const row = { id, user_id: req.studyUserId!, activity_type: 'study_locker', status: 'running', started_at: now, ended_at: null, active_seconds: 0, pause_duration_seconds: 0, course_id: typeof input.courseId === 'string' ? input.courseId.slice(0, 120) : null, topic_id: typeof input.topic === 'string' ? input.topic.slice(0, 160) : null, time_zone: typeof input.timeZone === 'string' ? input.timeZone.slice(0, 80) : 'UTC', session_metadata: { goal, plannedMinutes, difficulty: ['easy','medium','hard'].includes(input.difficulty) ? input.difficulty : 'medium', materials: Array.isArray(input.materials) ? input.materials.filter((item: unknown) => typeof item === 'string').slice(0, 12) : [], mode: ['standard','workspace','immersive'].includes(input.mode) ? input.mode : 'standard', guardian: Boolean(input.guardian), pomodoroPreset: typeof input.pomodoroPreset === 'string' ? input.pomodoroPreset.slice(0, 40) : null, commitmentOutcome: null, learningOutcome: null } };
+  const { data, error } = await req.studyDb!.from('student_learning_sessions').insert(row).select('*').single();
+  if (error) return res.status(error.code === '23505' ? 409 : 500).json({ error: error.code === '23505' ? 'This commitment was already started.' : 'Could not start the commitment.' });
+  return res.status(201).json({ session: data });
+});
+
+router.patch('/study-sessions/:id/transition', async (req: UserRequest, res: Response) => {
+  const db = req.studyDb!; const userId = req.studyUserId!; const { data: current, error } = await db.from('student_learning_sessions').select('*').eq('id', req.params.id).eq('user_id', userId).maybeSingle();
+  if (error || !current) return res.status(404).json({ error: 'Study commitment not found.' });
+  const next = req.body?.status;
+  if (!isLockerTransitionAllowed(current.status, next)) return res.status(409).json({ error: 'That study commitment transition is not allowed.', status: current.status });
+  const now = new Date().toISOString(); const metadata = { ...(current.session_metadata || {}) };
+  let pauseDurationSeconds = Number(current.pause_duration_seconds) || 0;
+  if (next === 'paused' || next === 'interrupted') metadata.pauseStartedAt = now;
+  if (next === 'running' && ['paused', 'interrupted'].includes(current.status)) {
+    pauseDurationSeconds = lockerPauseDuration(pauseDurationSeconds, metadata.pauseStartedAt, Date.now());
+    delete metadata.pauseStartedAt;
+  }
+  if (['completed','cancelled','failed'].includes(next)) { metadata.commitmentOutcome = next === 'completed' ? 'completed' : next; metadata.learningOutcome = typeof req.body.learningOutcome === 'string' ? req.body.learningOutcome.slice(0, 40) : 'not_assessed'; metadata.reflection = typeof req.body.reflection === 'string' ? req.body.reflection.slice(0, 800) : ''; metadata.nextAction = typeof req.body.nextAction === 'string' ? req.body.nextAction.slice(0, 240) : ''; delete metadata.pauseStartedAt; }
+  if (typeof req.body.evidence === 'object' && req.body.evidence) metadata.evidence = Object.fromEntries(Object.entries(req.body.evidence).filter(([, value]) => typeof value === 'string').slice(0, 12));
+  const patch: Record<string, unknown> = { status: next, session_metadata: metadata, updated_at: now };
+  if (['completed','cancelled','failed'].includes(next)) patch.ended_at = now;
+  if (typeof req.body.activeSeconds === 'number' && Number.isFinite(req.body.activeSeconds)) patch.active_seconds = clampLockerActiveSeconds(req.body.activeSeconds);
+  patch.pause_duration_seconds = Math.max(0, Math.min(21600, pauseDurationSeconds));
+  const { data, error: updateError } = await db.from('student_learning_sessions').update(patch).eq('id', req.params.id).eq('user_id', userId).eq('status', current.status).select('*').maybeSingle();
+  if (updateError) return res.status(500).json({ error: 'Could not save the commitment transition.' });
+  if (!data) return res.status(409).json({ error: 'The commitment changed in another tab. Reload its current state.' });
+  return res.json({ session: data });
 });
 
 router.get('/conversations', async (req: UserRequest, res: Response) => {

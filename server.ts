@@ -213,6 +213,29 @@ app.get('/api/ai/providers/health', (_req: Request, res: Response) => {
   res.json(getAiProviderHealth());
 });
 
+// Optional Viva fallback for browsers that do not implement Web Speech API.
+// The student explicitly starts recording; audio is sent only to the configured
+// Gemini provider for transcription and is never persisted by NEXORA.
+app.post('/api/ai/transcribe', async (req: Request, res: Response) => {
+  const audioDataUrl = typeof req.body?.audioDataUrl === 'string' ? req.body.audioDataUrl : '';
+  if (!audioDataUrl || audioDataUrl.length > 8_000_000) return res.status(400).json({ error: 'Record a shorter answer (up to about 45 seconds) and try again.' });
+  const match = audioDataUrl.match(/^data:(audio\/(?:webm|mp4|ogg|wav|mpeg|mp3))(?:;[^,]+)?;base64,([A-Za-z0-9+/=]+)$/i);
+  if (!match || match[2].length < 100) return res.status(400).json({ error: 'The browser returned an unsupported or empty audio recording.' });
+  try {
+    const result = await generateUnifiedChat({
+      allowedProviders: ['gemini'], preferredProvider: 'gemini', visionRequired: true, maxTokens: 700, temperature: 0,
+      timeoutMs: 25_000,
+      messages: [
+        { role: 'system', content: 'Transcribe the supplied student answer accurately. Return only the spoken words, with punctuation. Do not answer the question, summarize, or invent unclear words. If speech cannot be understood, return an empty response.' },
+        { role: 'user', content: [{ type: 'file', file: { filename: `viva-answer.${match[1].split('/')[1]}`, file_data: `data:${match[1]};base64,${match[2]}` } }, { type: 'text', text: 'Transcribe this audio recording.' }] }
+      ]
+    });
+    return res.json({ transcript: result.text.trim(), provider: `${result.provider}:${result.model}` });
+  } catch (error: any) {
+    return res.status(503).json({ error: error?.message || 'Audio transcription is unavailable. Type your answer instead.' });
+  }
+});
+
 // ----------------------------------------------------
 // 4. REAL MULTIMODAL AI STUDY ASSISTANT (/api/ai/tutor)
 // ----------------------------------------------------

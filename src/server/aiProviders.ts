@@ -36,6 +36,8 @@ export interface ChatCompletionOptions {
   temperature?: number;
   jsonObject?: boolean;
   preferredProvider?: ProviderId;
+  /** Restrict routing for formats only a provider family can handle, such as audio input. */
+  allowedProviders?: ProviderId[];
   visionRequired?: boolean;
   reasoningEffort?: 'low' | 'medium' | 'high';
   signal?: AbortSignal;
@@ -566,7 +568,7 @@ function providerOrder(preferred?: ProviderId, visionRequired = false): Provider
 
 export async function generateUnifiedChat(opts: ChatCompletionOptions): Promise<ChatCompletionResult> {
   const visionRequired = Boolean(opts.visionRequired || messagesContainImages(opts.messages));
-  const order = providerOrder(opts.preferredProvider, visionRequired);
+  const order = providerOrder(opts.preferredProvider, visionRequired).filter((provider) => !opts.allowedProviders || opts.allowedProviders.includes(provider));
   if (!order.length) {
     throw new Error('No AI provider is configured on the server.');
   }

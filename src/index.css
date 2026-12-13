@@ -73,6 +73,15 @@ html.light body {
   z-index: 0;
 }
 
+.nexora-wallpaper .wallpaper-video {
+  opacity: 1;
+  transition: opacity 220ms ease-out;
+}
+
+.nexora-wallpaper .wallpaper-video-inactive {
+  opacity: 0;
+}
+
 #root > .nexora-wallpaper ~ * {
   position: relative;
   z-index: 1;

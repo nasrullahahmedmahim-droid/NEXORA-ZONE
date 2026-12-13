@@ -614,7 +614,7 @@ export default function App() {
   }, [profile.id, currentTab]);
 
   const appWallpaper = <StudyAtmosphereBackground theme={theme} className="fixed inset-0" src="/assets/study-workspace-rain.mp4" overlayClassName={theme === 'dark' ? 'bg-slate-950/25' : 'bg-white/15'} />;
-  const landingWallpaper = <StudyAtmosphereBackground theme={theme} className="fixed inset-0" src={theme === 'dark' ? '/assets/bb.mp4' : '/assets/ww.mp4'} overlayClassName={theme === 'dark' ? 'bg-slate-950/10' : 'bg-white/5'} />;
+  const landingWallpaper = <StudyAtmosphereBackground theme={theme} className="fixed inset-0" src="/assets/bb.mp4" alternateSrc="/assets/ww.mp4" overlayClassName={theme === 'dark' ? 'bg-slate-950/10' : 'bg-white/5'} />;
 
   if (supabase && !authReady) return <>{appWallpaper}<div className="relative z-10 grid min-h-screen place-items-center bg-slate-950/25 text-sm text-cyan-100 backdrop-blur-[1px]"><div className="flex items-center gap-3"><span className="h-2 w-2 animate-ping rounded-full bg-cyan-300"/>Restoring your NEXORA session…</div></div></>;
   if (profile.id === 'guest' && !['home', 'nexora-universe', 'sign-in'].includes(currentTab)) {

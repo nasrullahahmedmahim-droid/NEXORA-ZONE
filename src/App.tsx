@@ -78,8 +78,6 @@ import { AcademicOverview } from './components/academic/AcademicOverview';
 import { ClassroomErrorBoundary } from './components/classroom/ClassroomErrorBoundary';
 const CodingLabPage = lazy(() => import('./components/coding/CodingLab').then((module) => ({ default: module.CodingLab })));
 const ClassWizCalculator = lazy(() => import('./components/calculator/ClassWizCalculator').then((module) => ({ default: module.ClassWizCalculator })));
-const MeetWorkspace = lazy(() => import('./components/meet/MeetWorkspace').then((module) => ({ default: module.MeetWorkspace })));
-const LiveClassroom = lazy(() => import('./components/classroom/LiveClassroom').then((module) => ({ default: module.LiveClassroom })));
 
 function withTimeout<T>(task: Promise<T>, timeoutMs: number): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -106,6 +104,10 @@ import {
 } from 'lucide-react';
 
 export default function App() {
+  const [meetImportAttempt, setMeetImportAttempt] = useState(0);
+  const [classroomImportAttempt, setClassroomImportAttempt] = useState(0);
+  const MeetWorkspace = React.useMemo(() => lazy(() => import('./components/meet/MeetWorkspace').then((module) => ({ default: module.MeetWorkspace }))), [meetImportAttempt]);
+  const LiveClassroom = React.useMemo(() => lazy(() => import('./components/classroom/LiveClassroom').then((module) => ({ default: module.LiveClassroom }))), [classroomImportAttempt]);
   const [authReady, setAuthReady] = useState<boolean>(() => !supabase);
   const [profile, setProfile] = useState<UserProfile>(() => ({
     ...DEFAULT_PROFILE,
@@ -155,6 +157,13 @@ export default function App() {
   const [currentTab, setCurrentTab] = useState<string>(() => {
     return resolveAppRoute(window.location.pathname, window.location.search).tab;
   });
+  const previousFeatureRouteRef = useRef(currentTab);
+  useEffect(() => {
+    const previous = previousFeatureRouteRef.current;
+    if (currentTab === 'meet' && previous !== 'meet') setMeetImportAttempt((attempt) => attempt + 1);
+    if (currentTab === 'classroom' && previous !== 'classroom') setClassroomImportAttempt((attempt) => attempt + 1);
+    previousFeatureRouteRef.current = currentTab;
+  }, [currentTab]);
   const [sidebarExpanded, setSidebarExpanded] = useState(() => {
     try { return window.localStorage.getItem('nexora_sidebar_pinned') !== 'false'; } catch { return true; }
   });
@@ -489,13 +498,6 @@ export default function App() {
     const warnings: string[] = [];
     try {
       if (supabase && profile.id !== 'guest') {
-        try {
-          await withTimeout(flushAccountData(profile.id), 1600);
-        } catch (error) {
-          console.warn('Final account sync did not finish before sign-out:', error);
-          warnings.push('You are signed out, but the final cloud sync did not complete. Recent unsynced changes may not be available on another device.');
-        }
-
         // Scope "local" clears this browser session before attempting remote token revocation,
         // so account sign-out does not depend on Supabase database availability or quota.
         try {
@@ -512,6 +514,11 @@ export default function App() {
       storageService.saveProfile(freshProfile);
       setIsAuthModalOpen(false);
       setSignOutNotice(warnings.join(' '));
+      clearSignedInAccountData();
+      // Replace the protected URL so Back cannot restore an authenticated route.
+      window.history.replaceState({ tab: 'home' }, '', '/');
+      setCurrentTab('home');
+      window.dispatchEvent(new PopStateEvent('popstate', { state: window.history.state }));
     } catch (error) {
       setSignOutNotice(`Could not sign out: ${error instanceof Error ? error.message : 'Please retry.'}`);
     } finally {
@@ -606,16 +613,21 @@ export default function App() {
     setCurrentTab(resolveAppRoute(destination.pathname, destination.search).tab);
   }, [profile.id, currentTab]);
 
-  const liveWallpaper = <StudyAtmosphereBackground theme={theme} className="fixed inset-0" src="/assets/study-workspace-rain.mp4" overlayClassName={theme === 'dark' ? 'bg-slate-950/25' : 'bg-white/15'} />;
+  const appWallpaper = <StudyAtmosphereBackground theme={theme} className="fixed inset-0" src="/assets/study-workspace-rain.mp4" overlayClassName={theme === 'dark' ? 'bg-slate-950/25' : 'bg-white/15'} />;
+  const landingWallpaper = <StudyAtmosphereBackground theme={theme} className="fixed inset-0" src={theme === 'dark' ? '/assets/bb.mp4' : '/assets/ww.mp4'} overlayClassName={theme === 'dark' ? 'bg-slate-950/10' : 'bg-white/5'} />;
 
-  if (supabase && !authReady) return <>{liveWallpaper}<div className="relative z-10 grid min-h-screen place-items-center bg-slate-950/25 text-sm text-cyan-100 backdrop-blur-[1px]"><div className="flex items-center gap-3"><span className="h-2 w-2 animate-ping rounded-full bg-cyan-300"/>Restoring your NEXORA session…</div></div></>;
-  if (profile.id !== 'guest' && ['sign-in','nexora-universe'].includes(currentTab)) return <>{liveWallpaper}<div className="relative z-10 grid min-h-screen place-items-center bg-slate-950/25 text-sm text-cyan-100 backdrop-blur-[1px]">Opening your NEXORA workspace…</div></>;
-  if (currentTab === 'sign-in') return <>{liveWallpaper}<div className="relative z-10"><SignInPage onContinue={() => setIsAuthModalOpen(true)} onExplore={() => handleSelectTab('nexora-universe')}/>{signOutNotice && <div role="status" className="fixed inset-x-4 top-4 z-[120] mx-auto max-w-2xl rounded-xl border border-amber-400/30 bg-slate-950/80 px-4 py-3 text-sm text-amber-100 shadow-2xl">{signOutNotice}</div>}<AuthModal isOpen={isAuthModalOpen} onClose={() => setIsAuthModalOpen(false)} profile={profile} onSignOut={handleSignOut} isSigningOut={signingOut} syncError={accountSyncError}/></div></>;
-  if (profile.id === 'guest' && ['home','nexora-universe'].includes(currentTab) && (currentTab === 'nexora-universe' || (window.location.pathname.replace(/\/+$/, '') || '/') === '/')) return <><PublicLandingPage onSignIn={handleOpenSignIn}/>{signOutNotice && <div role="status" className="fixed inset-x-4 top-4 z-[120] mx-auto max-w-2xl rounded-xl border border-amber-400/30 bg-slate-950/95 px-4 py-3 text-sm text-amber-100 shadow-2xl">{signOutNotice}</div>}</>;
+  if (supabase && !authReady) return <>{appWallpaper}<div className="relative z-10 grid min-h-screen place-items-center bg-slate-950/25 text-sm text-cyan-100 backdrop-blur-[1px]"><div className="flex items-center gap-3"><span className="h-2 w-2 animate-ping rounded-full bg-cyan-300"/>Restoring your NEXORA session…</div></div></>;
+  if (profile.id === 'guest' && !['home', 'nexora-universe', 'sign-in'].includes(currentTab)) {
+    if (window.location.pathname !== '/') window.history.replaceState({ tab: 'home' }, '', '/');
+    return <>{landingWallpaper}<PublicLandingPage onSignIn={handleOpenSignIn} theme={theme} onToggleTheme={toggleTheme}/>{signOutNotice && <div role="status" className="fixed inset-x-4 top-4 z-[120] mx-auto max-w-2xl rounded-xl border border-amber-400/30 bg-slate-950/95 px-4 py-3 text-sm text-amber-100 shadow-2xl">{signOutNotice}</div>}</>;
+  }
+  if (profile.id !== 'guest' && ['sign-in','nexora-universe'].includes(currentTab)) return <>{appWallpaper}<div className="relative z-10 grid min-h-screen place-items-center bg-slate-950/25 text-sm text-cyan-100 backdrop-blur-[1px]">Opening your NEXORA workspace…</div></>;
+  if (currentTab === 'sign-in') return <>{appWallpaper}<div className="relative z-10"><SignInPage onContinue={() => setIsAuthModalOpen(true)} onExplore={() => handleSelectTab('nexora-universe')}/>{signOutNotice && <div role="status" className="fixed inset-x-4 top-4 z-[120] mx-auto max-w-2xl rounded-xl border border-amber-400/30 bg-slate-950/80 px-4 py-3 text-sm text-amber-100 shadow-2xl">{signOutNotice}</div>}<AuthModal isOpen={isAuthModalOpen} onClose={() => setIsAuthModalOpen(false)} profile={profile} onSignOut={handleSignOut} isSigningOut={signingOut} syncError={accountSyncError}/></div></>;
+  if (profile.id === 'guest' && ['home','nexora-universe'].includes(currentTab) && (currentTab === 'nexora-universe' || (window.location.pathname.replace(/\/+$/, '') || '/') === '/')) return <>{landingWallpaper}<PublicLandingPage onSignIn={handleOpenSignIn} theme={theme} onToggleTheme={toggleTheme}/>{signOutNotice && <div role="status" className="fixed inset-x-4 top-4 z-[120] mx-auto max-w-2xl rounded-xl border border-amber-400/30 bg-slate-950/95 px-4 py-3 text-sm text-amber-100 shadow-2xl">{signOutNotice}</div>}</>;
 
   return (
     <>
-    {liveWallpaper}
+    {appWallpaper}
     <div className={`${currentTab === 'classroom' ? 'h-dvh overflow-hidden' : 'min-h-dvh'} relative z-10 min-w-0 w-full bg-transparent text-slate-100 flex flex-col font-sans transition-[padding,color] duration-300 motion-reduce:transition-none selection:bg-cyan-500 selection:text-slate-950 md:pl-[4.5rem] ${sidebarExpanded ? 'lg:pl-64' : 'lg:pl-[4.5rem]'} ${currentTab === 'study' && studySidebarWidth === 256 ? 'lg:pr-64' : currentTab === 'study' && studySidebarWidth === 64 ? 'lg:pr-16' : 'lg:pr-0'}`}>
       <LiquidMotionLayer />
       
@@ -960,12 +972,14 @@ export default function App() {
         )}
 
         {currentTab === 'meet' && (
-          <Suspense fallback={<div className="rounded-2xl border border-slate-800 bg-slate-900 p-6 text-sm text-slate-400">Opening NEXORA Meet…</div>}>
-            <MeetWorkspace profile={profile} theme={theme} onSignIn={() => setIsAuthModalOpen(true)} />
-          </Suspense>
+          <ClassroomErrorBoundary featureName="Smart Board" retryKey={meetImportAttempt} active onRetry={() => setMeetImportAttempt((attempt) => attempt + 1)} onHome={() => handleSelectTab('home')}>
+            <Suspense fallback={<div className="rounded-2xl border border-slate-800 bg-slate-900 p-6 text-sm text-slate-400">Opening NEXORA Smart Board…</div>}>
+              <MeetWorkspace profile={profile} theme={theme} onSignIn={() => setIsAuthModalOpen(true)} />
+            </Suspense>
+          </ClassroomErrorBoundary>
         )}
 
-        {keepClassroomMounted && <div hidden={currentTab !== 'classroom'} className={currentTab === 'classroom' ? 'min-h-0 flex-1' : ''}><ClassroomErrorBoundary><Suspense fallback={<div className="mx-auto min-h-[50vh] max-w-5xl rounded-3xl border border-slate-800 bg-slate-900 p-8 text-sm text-slate-300">Opening NEXORA Live Classroom…</div>}><LiveClassroom profile={profile} theme={theme} onSignIn={() => setIsAuthModalOpen(true)} timeZone={timeZone} is24Hour={is24Hour} /></Suspense></ClassroomErrorBoundary></div>}
+        {keepClassroomMounted && <div hidden={currentTab !== 'classroom'} className={currentTab === 'classroom' ? 'min-h-0 flex-1' : ''}><ClassroomErrorBoundary featureName="Live Classroom" retryKey={classroomImportAttempt} active={currentTab === 'classroom'} onRetry={() => setClassroomImportAttempt((attempt) => attempt + 1)} onHome={() => handleSelectTab('home')}><Suspense fallback={<div className="mx-auto min-h-[50vh] max-w-5xl rounded-3xl border border-slate-800 bg-slate-900 p-8 text-sm text-slate-300">Opening NEXORA Live Classroom…</div>}><LiveClassroom profile={profile} theme={theme} onSignIn={() => setIsAuthModalOpen(true)} timeZone={timeZone} is24Hour={is24Hour} /></Suspense></ClassroomErrorBoundary></div>}
 
         {/* ==================== 8. PROFILE TAB ==================== */}
         {currentTab === 'profile' && (

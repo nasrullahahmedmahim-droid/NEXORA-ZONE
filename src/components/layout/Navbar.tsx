@@ -40,8 +40,9 @@ export const Navbar: React.FC<NavbarProps> = ({
   });
   const [transientExpanded, setTransientExpanded] = useState(false);
   const expanded = wideViewport ? (pinned || transientExpanded) : tabletMenuOpen;
-  const [accountMenuOpen, setAccountMenuOpen] = useState(false);
-  const accountMenuRef = useRef<HTMLDivElement>(null);
+  const [accountMenuOpen, setAccountMenuOpen] = useState<'desktop' | 'mobile' | null>(null);
+  const desktopAccountMenuRef = useRef<HTMLDivElement>(null);
+  const mobileAccountMenuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => { onExpandedChange?.(expanded); }, [expanded, onExpandedChange]);
   useEffect(() => {
@@ -55,14 +56,15 @@ export const Navbar: React.FC<NavbarProps> = ({
     return () => media.removeEventListener('change', update);
   }, []);
   useEffect(() => {
-    setAccountMenuOpen(false);
+    setAccountMenuOpen(null);
   }, [currentTab]);
   useEffect(() => {
     if (!accountMenuOpen) return;
+    const accountMenuRef = accountMenuOpen === 'mobile' ? mobileAccountMenuRef : desktopAccountMenuRef;
     const onPointerDown = (event: PointerEvent) => {
-      if (!accountMenuRef.current?.contains(event.target as Node)) setAccountMenuOpen(false);
+      if (!accountMenuRef.current?.contains(event.target as Node)) setAccountMenuOpen(null);
     };
-    const onEscape = (event: KeyboardEvent) => { if (event.key === 'Escape') setAccountMenuOpen(false); };
+    const onEscape = (event: KeyboardEvent) => { if (event.key === 'Escape') setAccountMenuOpen(null); };
     document.addEventListener('pointerdown', onPointerDown);
     window.addEventListener('keydown', onEscape);
     return () => { document.removeEventListener('pointerdown', onPointerDown); window.removeEventListener('keydown', onEscape); };
@@ -138,23 +140,28 @@ export const Navbar: React.FC<NavbarProps> = ({
     </a>;
   });
 
-  const accountActions = (mobile = false) => <div className={`grid grid-cols-2 justify-items-center gap-1 ${mobile ? 'w-full' : 'w-full'}`}>
+  const accountActions = (mobile = false) => {
+    const menuLocation = mobile ? 'mobile' : 'desktop';
+    const menuRef = mobile ? mobileAccountMenuRef : desktopAccountMenuRef;
+    const isAccountMenuOpen = accountMenuOpen === menuLocation;
+    return <div className={`grid grid-cols-2 justify-items-center gap-1 ${mobile ? 'w-full' : 'w-full'}`}>
       <button onClick={onToggleTheme} aria-label="Toggle theme" aria-pressed={theme === 'light'} title={`Switch to ${theme === 'dark' ? 'light' : 'dark'} theme`} className={`grid shrink-0 place-items-center rounded-xl border border-slate-700/70 text-slate-400 transition-colors hover:bg-slate-800 hover:text-white focus-visible:outline focus-visible:outline-2 focus-visible:outline-cyan-300 ${mobile ? 'h-9 w-9' : 'h-7 w-7'}`}><Sun className="h-4 w-4 dark:hidden"/><Moon className="hidden h-4 w-4 dark:block"/></button>
       {onOpenSettings && <button onClick={onOpenSettings} aria-label="NEXORA Settings" title="Settings & Time Zone" className={`grid shrink-0 place-items-center rounded-xl border border-slate-700/70 text-slate-400 transition-colors hover:bg-slate-800 hover:text-cyan-200 focus-visible:outline focus-visible:outline-2 focus-visible:outline-cyan-300 ${mobile ? 'h-9 w-9' : 'h-7 w-7'}`}><Sliders className="h-4 w-4"/></button>}
       <WhiteMusicPlayer mobile={mobile} />
-      {isSignedIn ? <div ref={accountMenuRef} className={`relative flex ${mobile ? 'w-auto' : 'w-7'}`}>
-        <button type="button" onClick={() => setAccountMenuOpen((open) => !open)} aria-label="Open account menu" aria-haspopup="dialog" aria-expanded={accountMenuOpen} title="Account" className={`grid shrink-0 place-items-center rounded-full border border-cyan-400/25 bg-slate-900/80 text-[10px] font-bold text-cyan-200 transition-colors hover:bg-slate-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-cyan-300 ${mobile ? 'h-9 w-9' : 'h-7 w-7'}`}>
+      {isSignedIn ? <div ref={menuRef} className={`relative flex ${mobile ? 'w-auto' : 'w-7'}`}>
+        <button type="button" onClick={() => setAccountMenuOpen((open) => open === menuLocation ? null : menuLocation)} aria-label="Open account menu" aria-haspopup="dialog" aria-expanded={isAccountMenuOpen} title="Account" className={`grid shrink-0 place-items-center rounded-full border border-cyan-400/25 bg-slate-900/80 text-[10px] font-bold text-cyan-200 transition-colors hover:bg-slate-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-cyan-300 ${mobile ? 'h-9 w-9' : 'h-7 w-7'}`}>
           <span className="relative grid h-6 w-6 place-items-center overflow-hidden rounded-full">{profile.displayName.slice(0,1).toUpperCase()}{profile.avatarUrl && <img src={profile.avatarUrl} alt="" referrerPolicy="no-referrer" className="absolute inset-0 h-full w-full rounded-full object-cover" onError={(event) => { event.currentTarget.style.display = 'none'; }}/>}</span>
         </button>
-        {accountMenuOpen && <div role="dialog" aria-label="Account menu" className={`absolute z-[100] w-64 rounded-2xl border border-slate-700/80 bg-slate-950/95 p-3 shadow-2xl backdrop-blur-xl ${mobile ? 'bottom-full left-0 mb-2' : 'bottom-0 left-full ml-3'}`}>
+        {isAccountMenuOpen && <div role="dialog" aria-label="Account menu" className={`absolute z-[100] w-64 rounded-2xl border border-slate-700/80 bg-slate-950/95 p-3 shadow-2xl backdrop-blur-xl ${mobile ? 'bottom-full left-0 mb-2' : 'bottom-0 left-full ml-3'}`}>
           <div className="mb-2 min-w-0 border-b border-slate-800 px-1 pb-3"><div className="truncate text-sm font-semibold text-slate-100">{profile.displayName}</div><div className="truncate text-xs text-slate-400">{profile.email}</div>{profile.studentId && <div className="mt-1 truncate text-[10px] text-slate-500">DIU ID: {profile.studentId}</div>}</div>
-          <button type="button" onClick={() => { onSelectTab('profile'); setAccountMenuOpen(false); if (mobile) setMobileMenuOpen(false); }} className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-slate-200 hover:bg-slate-800"><User className="h-3.5 w-3.5"/>Profile</button>
-          {onOpenSettings && <button type="button" onClick={() => { onOpenSettings(); setAccountMenuOpen(false); }} className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-slate-200 hover:bg-slate-800"><Sliders className="h-3.5 w-3.5"/>Settings</button>}
-          <button type="button" onClick={() => { setAccountMenuOpen(false); onOpenAuthModal(); }} className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-slate-200 hover:bg-slate-800"><User className="h-3.5 w-3.5"/>Account & sync</button>
-          <button type="button" disabled={isSigningOut} onClick={onSignOut} aria-busy={isSigningOut} className="mt-1 flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-rose-300 hover:bg-rose-950/40 disabled:cursor-wait disabled:opacity-60"><LogOut className="h-3.5 w-3.5"/>{isSigningOut ? 'Signing out…' : 'Sign out'}</button>
+          <button type="button" onClick={() => { onSelectTab('profile'); setAccountMenuOpen(null); if (mobile) setMobileMenuOpen(false); }} className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-slate-200 hover:bg-slate-800"><User className="h-3.5 w-3.5"/>Profile</button>
+          {onOpenSettings && <button type="button" onClick={() => { onOpenSettings(); setAccountMenuOpen(null); }} className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-slate-200 hover:bg-slate-800"><Sliders className="h-3.5 w-3.5"/>Settings</button>}
+          <button type="button" onClick={() => { setAccountMenuOpen(null); onOpenAuthModal(); }} className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-slate-200 hover:bg-slate-800"><User className="h-3.5 w-3.5"/>Account & sync</button>
+          <button type="button" disabled={isSigningOut} onClick={() => { setAccountMenuOpen(null); void onSignOut(); }} aria-busy={isSigningOut} className="mt-1 flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-rose-300 hover:bg-rose-950/40 disabled:cursor-wait disabled:opacity-60"><LogOut className="h-3.5 w-3.5"/>{isSigningOut ? 'Signing out…' : 'Sign out'}</button>
         </div>}
       </div> : <button onClick={onOpenAuthModal} className={`grid shrink-0 place-items-center rounded-xl bg-white text-xs font-bold text-slate-950 transition-colors hover:bg-cyan-100 ${mobile ? 'h-9 w-9' : 'h-7 w-7'}`} aria-label="Sign in" title="Sign in"><User className="h-4 w-4"/></button>}
   </div>;
+  };
 
   return <>
     <header className="sticky top-0 z-40 flex items-center justify-between border-b border-slate-800/80 bg-slate-950/90 px-[max(1rem,env(safe-area-inset-left))] py-2.5 pr-[max(1rem,env(safe-area-inset-right))] pt-[max(.625rem,env(safe-area-inset-top))] backdrop-blur-md md:hidden">

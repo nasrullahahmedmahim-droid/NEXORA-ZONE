@@ -6,6 +6,11 @@ import {defineConfig} from 'vite';
 export default defineConfig(() => {
   return {
     plugins: [react(), tailwindcss()],
+    // These modules are loaded from lazy routes and must be optimized with the
+    // app's initial dependency graph so Vite does not invalidate them mid-session.
+    optimizeDeps: {
+      include: ['@excalidraw/excalidraw', 'livekit-client'],
+    },
     // Module workers preserve dynamic imports so Python and Clang are loaded only when selected.
     worker: { format: 'es' as const },
     resolve: {

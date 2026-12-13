@@ -2148,6 +2148,12 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDirectory = path.join(__dirname, 'dist');
+    app.use((req: Request, res: Response, next: NextFunction) => {
+      if (req.path === '/assets/bb.mp4' || req.path === '/assets/ww.mp4') {
+        res.setHeader('Cache-Control', 'public, max-age=86400');
+      }
+      next();
+    });
     app.use(express.static(distDirectory, { index: false }));
     app.get('*', async (_req: Request, res: Response, next: NextFunction) => {
       try {

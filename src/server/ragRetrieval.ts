@@ -185,6 +185,28 @@ export function splitDocumentIntoChunks(
     };
 
     for (const block of blocks) {
+      // Repeat Markdown table headers when a table spans retrieval chunks.
+      // This keeps a retrieved row interpretable without its preceding chunk.
+      const tableLines = block.split('\n');
+      const separatorIndex = tableLines.findIndex((line, index) =>
+        index > 0 && /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(line));
+      if (block.length > maxChunkChars && separatorIndex > 0 &&
+          tableLines.slice(separatorIndex + 1).every(line => /^\s*\|.*\|\s*$/.test(line) && line.length < maxChunkChars / 2)) {
+        const header = tableLines.slice(0, separatorIndex + 1).join('\n');
+        if (header.length < maxChunkChars / 2) {
+          flush();
+          current = header;
+          for (const row of tableLines.slice(separatorIndex + 1)) {
+            if (current.length + row.length + 1 > maxChunkChars) {
+              flush();
+              current = header;
+            }
+            current += '\n' + row;
+          }
+          flush();
+          continue;
+        }
+      }
       const headingMatch = block.match(/^#{1,4}\s+(.+)$/);
       if (headingMatch && current.trim()) {
         flush();
@@ -262,6 +284,10 @@ function evenlySpaced<T>(items: T[], count: number): T[] {
 }
 
 export function isBroadDocumentQuery(query: string): boolean {
+  // A specific figure, table or equation should use ranked retrieval even
+  // when the question starts with "explain this".
+  if (/\b(?:figure|fig|diagram|graph|chart|table|equation|formula|image|slide)\s*(?:#?\s*\d+)?\b/i.test(query) &&
+      !/\b(?:all|entire|whole|complete|summari[sz]e|overview|everything)\b/i.test(query)) return false;
   return /\b(sum\s*up|summari[sz](?:e|ing|ation)?|overview|what(?:'s| is) (?:inside|in|on) (?:the |this )?(?:slides?|presentation|document|file|pdf|docx|notes?)|what(?:'s| is) this|explain (?:this|it|these|the)\s*(?:pdf|document|file|slides?|presentation|docx|image|notes?|paper|lecture)?|help me understand|(?:the )?(?:whole|entire|complete|full)\s*(?:chapter|document|file|pdf|presentation|paper|lecture)|all\s+(?:slides|pages|questions|topics|sections)|key\s*points|walk\s*through|solve\s+all|answer\s+all|complete\s+explanation|everything\s+in)\b/i.test(
     query
   );

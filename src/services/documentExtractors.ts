@@ -1,4 +1,5 @@
 import JSZip from 'jszip';
+import { replaceOfficeMath } from './officeMath';
 
 export interface EmbeddedImageAsset {
   name: string;
@@ -79,7 +80,17 @@ const imageMime = (name: string) =>
     } as Record<string, string>
   )[name.split('.').pop()?.toLowerCase() || ''] || 'application/octet-stream';
 
-function wordParagraphText(xml: string, relLinks?: Map<string, string>): { text: string; links: string[] } {
+function wordParagraphText(xml: string, relLinks?: Map<string, string>, notes?: Map<string, string>): { text: string; links: string[] } {
+  xml = replaceOfficeMath(xml, 'w:t');
+  if (notes?.size) {
+    xml = xml.replace(/<w:(footnote|endnote)Reference\b([^>]*?)\/?\s*>/gi, (original, kind: string, attrs: string) => {
+      const id = attr(attrs, 'w:id');
+      const note = notes.get(kind.toLowerCase() + ':' + id);
+      if (!note) return original;
+      const safe = note.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      return `<w:t> [${kind} ${id}: ${safe}] </w:t>`;
+    });
+  }
   const links: string[] = [];
   // Expand hyperlinks inline while preserving anchor text
   const expanded = xml.replace(/<w:hyperlink\b([^>]*)>([\s\S]*?)<\/w:hyperlink>/gi, (_full, attrs, inner) => {
@@ -113,6 +124,21 @@ export async function extractDocxSections(
   const bodyFile = zip.files['word/document.xml'];
   if (!bodyFile) throw new Error('This Word file is missing its main document content.');
   const xml = await bodyFile.async('string');
+  // Keep note text beside its reference so it follows the section into retrieval.
+  const notes = new Map<string, string>();
+  for (const kind of ['footnote', 'endnote'] as const) {
+    const file = zip.files[`word/${kind}s.xml`];
+    if (!file) continue;
+    const noteXml = await file.async('string');
+    const pattern = new RegExp(`<w:${kind}\\b([^>]*)>([\\s\\S]*?)<\\/w:${kind}>`, 'gi');
+    for (const match of noteXml.matchAll(pattern)) {
+      const id = attr(match[1], 'w:id');
+      if (!id || Number(id) < 1 || attr(match[1], 'w:type')) continue;
+      const text = Array.from(match[2].matchAll(/<w:p(?:\s[^>]*)?>[\s\S]*?<\/w:p>/gi),
+        p => wordParagraphText(p[0]).text).filter(Boolean).join(' ');
+      if (text) notes.set(kind + ':' + id, text);
+    }
+  }
 
   const relLinks = new Map<string, string>();
   const relImages = new Map<string, string>();
@@ -236,7 +262,7 @@ export async function extractDocxSections(
       const rows = Array.from(block.xml.matchAll(/<w:tr(?:\s[^>]*)?>([\s\S]*?)<\/w:tr>/gi), (row) =>
         Array.from(row[1].matchAll(/<w:tc(?:\s[^>]*)?>([\s\S]*?)<\/w:tc>/gi), (cell) => {
           const cellParts = Array.from(cell[1].matchAll(/<w:p(?:\s[^>]*)?>[\s\S]*?<\/w:p>/gi), (p) => {
-            const parsed = wordParagraphText(p[0], relLinks);
+            const parsed = wordParagraphText(p[0], relLinks, notes);
             hyperlinks.push(...parsed.links);
             return parsed.text;
           }).filter(Boolean);
@@ -253,7 +279,7 @@ export async function extractDocxSections(
       sectionImages.push(...imgInfo.images);
     }
 
-    const { text, links } = wordParagraphText(block.xml, relLinks);
+    const { text, links } = wordParagraphText(block.xml, relLinks, notes);
     hyperlinks.push(...links);
     if (!text) continue;
 
@@ -278,6 +304,7 @@ export async function extractDocxSections(
 }
 
 function paragraphText(xml: string): string[] {
+  xml = replaceOfficeMath(xml, 'a:t');
   return Array.from(xml.matchAll(/<a:p(?:\s[^>]*)?>([\s\S]*?)<\/a:p>/gi), ([, paragraph]) => {
     const content = Array.from(paragraph.matchAll(/<a:t(?:\s[^>]*)?>([\s\S]*?)<\/a:t>/gi), ([, text]) => decodeXml(text))
       .join('')
@@ -310,15 +337,41 @@ function extractChartSummary(chartXml: string): string {
   const categories = Array.from(chartXml.matchAll(/<c:cat\b[\s\S]*?<\/c:cat>/gi), (m) =>
     Array.from(m[0].matchAll(/<c:v(?:\s[^>]*)?>([\s\S]*?)<\/c:v>/gi), (v) => decodeXml(v[1])).join(', ')
   ).filter(Boolean);
+  const chartKind = chartXml.match(/<c:(barChart|lineChart|pieChart|scatterChart|areaChart|bubbleChart|radarChart|doughnutChart)\b/i)?.[1];
+  const points = (xml: string, field: string): Array<{ index: number; value: string }> => {
+    const section = xml.match(new RegExp(`<c:${field}\\b[^>]*>([\\s\\S]*?)<\\/c:${field}>`, 'i'))?.[1] || '';
+    return Array.from(section.matchAll(/<c:pt\b([^>]*)>([\s\S]*?)<\/c:pt>/gi), (point) => ({
+      index: Number(attr(point[1], 'idx') ?? 0),
+      value: decodeXml(point[2].match(/<c:v(?:\s[^>]*)?>([\s\S]*?)<\/c:v>/i)?.[1] || '')
+    })).filter(point => Number.isInteger(point.index) && point.index >= 0 && point.value).sort((a, b) => a.index - b.index);
+  };
   const seriesBlocks = Array.from(chartXml.matchAll(/<c:ser\b[\s\S]*?<\/c:ser>/gi), (m) => {
     const sXml = m[0];
     const name = sXml.match(/<c:tx\b[\s\S]*?<c:v(?:\s[^>]*)?>([\s\S]*?)<\/c:v>/i)?.[1] || 'Series';
+    const xs = points(sXml, 'xVal');
+    const ys = points(sXml, 'yVal');
+    const sizes = points(sXml, 'bubbleSize');
+    if (xs.length || ys.length) {
+      const indices = Array.from(new Set([...xs, ...ys, ...sizes].map(p => p.index))).sort((a, b) => a - b);
+      const values = indices.map(index => {
+        const x = xs.find(p => p.index === index)?.value ?? '?';
+        const y = ys.find(p => p.index === index)?.value ?? '?';
+        const size = sizes.find(p => p.index === index)?.value;
+        return `point ${index + 1} (x=${x}, y=${y}${size ? ', size=' + size : ''})`;
+      });
+      return `${decodeXml(name)}: ${values.join('; ')}`;
+    }
+    const cats = points(sXml, 'cat');
+    const valsByIndex = points(sXml, 'val');
+    if (cats.length && valsByIndex.length) {
+      return `${decodeXml(name)}: ${valsByIndex.map(p => `${cats.find(c => c.index === p.index)?.value ?? 'index ' + p.index}=${p.value}`).join('; ')}`;
+    }
     const vals = Array.from(sXml.matchAll(/<c:val\b[\s\S]*?<\/c:val>/gi), (vm) =>
       Array.from(vm[0].matchAll(/<c:v(?:\s[^>]*)?>([\s\S]*?)<\/c:v>/gi), (v) => decodeXml(v[1])).join(', ')
     ).filter(Boolean);
     return `${decodeXml(name)}: ${vals.join('; ')}`;
   }).filter(Boolean);
-  return [titleParts.length ? `Chart: ${titleParts.join(' ')}` : 'Embedded Chart', categories.length ? `Categories: ${categories.join(' | ')}` : '', ...seriesBlocks]
+  return [titleParts.length ? `Chart: ${titleParts.join(' ')}` : 'Embedded Chart', chartKind ? `Chart type: ${chartKind}` : '', categories.length ? `Categories: ${categories.join(' | ')}` : '', ...seriesBlocks]
     .filter(Boolean)
     .join('\n');
 }

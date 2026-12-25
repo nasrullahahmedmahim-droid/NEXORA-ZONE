@@ -3,6 +3,7 @@ import express, { type Request, type Response } from 'express';
 import { createHash, randomUUID } from 'node:crypto';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import { parseAcademicDocument } from './documentIntelligence';
+import { storeVerifiedFile, storageFailure, fileDigest } from './fileStorage';
 import {
   CURRENT_EXTRACTION_VERSION,
   retrieveHybridPassages,
@@ -368,7 +369,7 @@ router.get('/documents/:id/content', async (req: UserRequest, res: Response) => 
   const db = req.studyDb!;
   const userId = req.studyUserId!;
   const { data: doc, error } = await db.from('study_ai_documents')
-    .select('id,user_id,original_filename,mime_type,storage_path')
+    .select('id,user_id,original_filename,mime_type,storage_path,checksum,file_size')
     .eq('id', req.params.id).eq('user_id', userId).maybeSingle();
   if (error) return res.status(503).json({ error: studyAiSchemaSetupMessage(error) || 'Could not load this document.' });
   if (!doc || doc.user_id !== userId || !doc.storage_path) return res.status(404).json({ error: 'This document is unavailable to this account.' });
@@ -538,9 +539,12 @@ router.post('/documents', async (req: UserRequest, res: Response) => {
 
   const id = randomUUID();
   const storagePath = `${userId}/${id}/original`;
-  const { error: uploadError } = await db.storage.from(bucket).upload(storagePath, binary, { contentType: mime, upsert: false });
-  if (uploadError) {
-    return res.status(502).json({ error: `Private file storage failed: ${uploadError.message}` });
+  const storageError = await storeVerifiedFile(db, bucket, storagePath, binary, mime);
+  if (storageError) {
+    return res.status(storageError.category === 'STORAGE_TIMEOUT' ? 504 : 502).json({
+      error: 'Private file storage could not complete. Please retry your upload.',
+      ...storageError
+    });
   }
 
   const chunks = splitDocumentIntoChunks(parsedPages, {
@@ -615,7 +619,7 @@ router.post('/documents/:id/reprocess', async (req: UserRequest, res: Response) 
 
   const { data: doc, error: lookupError } = await db
     .from('study_ai_documents')
-    .select('id,user_id,original_filename,mime_type,storage_path')
+    .select('id,user_id,original_filename,mime_type,storage_path,checksum,file_size')
     .eq('id', docId)
     .maybeSingle();
 
@@ -625,9 +629,17 @@ router.post('/documents/:id/reprocess', async (req: UserRequest, res: Response) 
 
   const { data: fileBlob, error: downloadError } = await db.storage.from(bucket).download(doc.storage_path);
   if (downloadError || !fileBlob) {
-    return res.status(422).json({ error: 'Original file binary is unavailable in private storage. Re-upload the original file.' });
+    const failure = storageFailure(downloadError, 'download');
+    return res.status(failure.category === 'STORAGE_NOT_FOUND' ? 404 : 502).json({
+      error: 'The original file could not be retrieved from private storage. Please retry.',
+      ...failure
+    });
   }
   const buffer = Buffer.from(await fileBlob.arrayBuffer());
+  if ((doc.file_size != null && buffer.length !== Number(doc.file_size)) ||
+      (doc.checksum && fileDigest(buffer) !== doc.checksum)) {
+    return res.status(502).json({ error: 'Stored document verification failed. Please retry later.', category: 'STORAGE_FETCH_FAILED', operation: 'verify' });
+  }
   const parsed = await parseAcademicDocument({
     fileName: doc.original_filename,
     buffer,
@@ -1263,7 +1275,8 @@ router.get('/conversations', async (req: UserRequest, res: Response) => {
     ])
   );
   const chunksByDoc = new Map<string, any[]>();
-  if (allDocIds.length) {
+  // Conversation lists need document metadata and links, not their entire index.
+  if (allDocIds.length && req.query.documentContent !== 'metadata') {
     const { data: chunkRows } = await db
       .from('study_ai_document_chunks')
       .select('document_id,chunk_index,page_number,section_title,content,metadata')

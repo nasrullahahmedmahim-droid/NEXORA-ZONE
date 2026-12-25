@@ -157,8 +157,22 @@ function queueEventForSync(event: LearningEvent): void {
   catch (error) { console.warn('[NEXORA] Learning event is local-only; cloud retry queue could not be saved.'); }
 }
 
-/** Retry durable event writes only after the active Supabase identity matches the event owner. */
-export async function flushPendingLearningEvents(): Promise<{ sent: number; pending: number }> {
+type FlushResult = { sent: number; pending: number };
+let learningFlush: Promise<FlushResult> | undefined;
+
+/** Coalesce background writes while retaining the durable outbox for retries. */
+export function flushPendingLearningEvents(): Promise<FlushResult> {
+  if (learningFlush) return learningFlush;
+  learningFlush = flushLearningBatch().catch(() => ({ sent: 0, pending: 1 })).finally(() => {
+    learningFlush = undefined;
+  });
+  void learningFlush.then(result => {
+    if (result.sent > 0 && result.pending > 0) setTimeout(() => { void flushPendingLearningEvents(); }, 0);
+  });
+  return learningFlush;
+}
+
+async function flushLearningBatch(): Promise<FlushResult> {
   if (!supabase || typeof localStorage === 'undefined') return { sent: 0, pending: 0 };
   const ownerId = await currentSignedInOwner();
   if (!ownerId) return { sent: 0, pending: 0 };

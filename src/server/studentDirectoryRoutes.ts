@@ -1,4 +1,4 @@
-import 'dotenv/config';
+﻿import 'dotenv/config';
 import express, { type Request, type Response } from 'express';
 import { createClient, type User } from '@supabase/supabase-js';
 
@@ -24,7 +24,8 @@ async function authenticate(req: DirectoryRequest, res: Response, next: (error?:
   if (!token) return res.status(401).json({ error: 'Sign in to view the student directory.' });
   try {
     const { data, error } = await verifier.auth.getUser(token);
-    if (error || !data.user || !data.user.email_confirmed_at) return res.status(401).json({ error: 'Sign in with a confirmed NEXORA account.' });
+    const profileOnlyUpdate = req.method === 'PUT' && req.path === '/profile';
+    if (error || !data.user || (!data.user.email_confirmed_at && !profileOnlyUpdate)) return res.status(401).json({ error: 'Sign in with a confirmed NEXORA account.' });
     req.directoryUser = data.user;
     next();
   } catch (error) { next(error); }
@@ -94,6 +95,28 @@ router.get('/', async (req: DirectoryRequest, res: Response) => {
   }
 });
 
+router.put('/profile', async (req: DirectoryRequest, res: Response) => {
+  const user = req.directoryUser!;
+  const displayName = clean(req.body?.displayName).slice(0, 100);
+  const avatarUrl = typeof req.body?.avatarUrl === 'string' ? req.body.avatarUrl.trim().slice(0, 2048) : '';
+  if (!displayName || displayName.toLowerCase() === 'guest student') return res.status(400).json({ error: 'Set your real display name before using Messages.' });
+  try {
+    let { error } = await admin!.from('nexora_messaging_profiles').upsert({
+      user_id: user.id, display_name: displayName, avatar_url: avatarUrl || null, updated_at: new Date().toISOString()
+    }, { onConflict: 'user_id' });
+    if (error && /avatar_url|column/i.test(error.message || '')) {
+      const fallback = await admin!.from('nexora_messaging_profiles').upsert({
+        user_id: user.id, display_name: displayName, updated_at: new Date().toISOString()
+      }, { onConflict: 'user_id' });
+      error = fallback.error;
+    }
+    if (error) throw error;
+    return res.json({ ok: true });
+  } catch (error: any) {
+    console.error('Messaging profile publish failed:', error?.message || error);
+    return res.status(503).json({ error: 'Could not save your chat profile. Check the messaging profile table setup.' });
+  }
+});
 router.get('/preferences', (req: DirectoryRequest, res: Response) => res.json({ preferences: getVisibility(req.directoryUser!) }));
 
 router.put('/preferences', async (req: DirectoryRequest, res: Response) => {

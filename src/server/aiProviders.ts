@@ -1,6 +1,10 @@
+import 'dotenv/config';
 import { GoogleGenAI } from '@google/genai';
 import type { Response } from 'express';
 import { visibleAssistantText } from '../services/aiStream';
+import { classifyProviderFailure, logProviderFailure, type ProviderFailure, type RequestKind } from './providerDiagnostics';
+import { retryAfterMilliseconds, verifiedOpenRouterVisionModels } from './visionCapabilities';
+import { setTimeout as delay } from 'node:timers/promises';
 
 export type ProviderId = 'openrouter' | 'gemini' | 'openai' | 'groq';
 
@@ -42,6 +46,10 @@ export interface ChatCompletionOptions {
   reasoningEffort?: 'low' | 'medium' | 'high';
   signal?: AbortSignal;
   timeoutMs?: number;
+  /** Verified local extraction, shown only when semantic providers fail before streaming. */
+  localFallbackText?: string | null;
+  /** Optional text-only explanation of extracted visual evidence after vision fails. */
+  visualTextTutorMessages?: UnifiedChatMessage[];
 }
 
 export interface ChatCompletionResult {
@@ -57,7 +65,13 @@ export interface ChatCompletionResult {
 }
 
 const DEFAULT_TIMEOUT_MS = Math.max(20_000, Number(process.env.AI_REQUEST_TIMEOUT_MS) || 120_000);
-const VISION_MODEL_PATTERN = /(vision|(?:^|[-/])vl(?=[:./-]|$)|gemini|gemma-4|claude|gpt-4o|gpt-4\.1|gpt-5|omni|ling-3\.2|particle-1)/i;
+// Explicit image-input capabilities for the bundled OpenRouter defaults.
+// Additional models can be declared by the operator via OPENROUTER_VISION_MODELS.
+const OPENROUTER_IMAGE_MODELS = [
+  'nvidia/nemotron-3.5-super-vl:free',
+  'google/gemma-4-31b-it:free',
+  'google/gemma-4-26b-a4b-it:free'
+];
 const REASONING_MODEL_PATTERN = /(reasoning|nemotron-3|deepseek-r1|qwq|o1|o3|o4)/i;
 const VALID_GEMINI_MODELS = new Set([
   'gemini-2.5-flash',
@@ -83,7 +97,11 @@ function envConfig() {
     .filter(Boolean);
   // OpenRouter's `models` failover field accepts at most three model IDs.
   const openrouterModels = Array.from(new Set([openrouterPrimary, ...fallbackList])).slice(0, 3);
-  const openrouterVisionModels = openrouterModels.filter((m) => VISION_MODEL_PATTERN.test(m));
+  const declaredVisionModels = (process.env.OPENROUTER_VISION_MODELS || '').split(',').map((m) => m.trim()).filter(Boolean);
+  const openrouterVisionModels = [...new Set([
+    process.env.OPENROUTER_VISION_MODEL || openrouterPrimary,
+    ...(declaredVisionModels.length ? declaredVisionModels : openrouterModels.filter(m => OPENROUTER_IMAGE_MODELS.includes(m)))
+  ])].filter(m => m !== 'openrouter/free');
 
   const geminiEnabled = process.env.GEMINI_ENABLED === 'true';
   const geminiKey = geminiEnabled ? process.env.GEMINI_API_KEY || '' : '';
@@ -93,7 +111,9 @@ function envConfig() {
 
   const openaiKey = process.env.OPENAI_API_KEY || '';
   const openaiModel = process.env.OPENAI_MODEL || 'gpt-4.1-mini';
-  const openaiVisionModel = process.env.OPENAI_VISION_MODEL || openaiModel;
+  const requestedOpenaiVisionModel = process.env.OPENAI_VISION_MODEL || 'gpt-4.1-mini';
+  // Additional OpenAI models require capability verification before being admitted.
+  const openaiVisionModel = requestedOpenaiVisionModel === 'gpt-4.1-mini' ? requestedOpenaiVisionModel : '';
 
   const groqKey = process.env.GROQ_API_KEY || '';
   const groqModel = process.env.GROQ_MODEL || 'openai/gpt-oss-120b';
@@ -132,6 +152,22 @@ function getGeminiClient(apiKey: string): GoogleGenAI | null {
 const providerTelemetry = new Map<ProviderId, ProviderUsageRecord>();
 const providerCooldowns = new Map<ProviderId, number>();
 const providerLatencyMs = new Map<ProviderId, number>();
+const routerCooldowns = new Map<string, number>();
+
+function routerFailure(status: number, payload: any, retryAfter: string | null, model: string): ProviderFailure {
+  const error = payload?.error || {};
+  const detail = typeof error.metadata?.raw === 'string' ? error.message + ' ' + error.metadata.raw : error.message || '';
+  const failure = classifyProviderFailure(detail, status);
+  const retryAfterMs = retryAfterMilliseconds(retryAfter);
+  const upstreamProvider = error.metadata?.provider_name;
+  if (retryAfterMs !== undefined) failure.retryAfterMs = retryAfterMs;
+  if (typeof upstreamProvider === 'string') failure.upstreamProvider = upstreamProvider;
+  if (status === 429 || failure.category === 'quota') {
+    const cooldown = retryAfterMs ?? (failure.category === 'quota' ? 300_000 : 45_000);
+    routerCooldowns.set(model, Date.now() + Math.max(1000, cooldown));
+  }
+  return failure;
+}
 
 function recordProviderLatency(provider: ProviderId, elapsedMs: number) {
   const previous = providerLatencyMs.get(provider);
@@ -194,7 +230,44 @@ function recordFailure(provider: ProviderId, model: string, message: string) {
   rec.requests += 1;
   rec.failures += 1;
   rec.lastUsedAt = new Date().toISOString();
-  rec.lastError = message.slice(0, 300);
+  rec.lastError = classifyProviderFailure(message).category;
+}
+
+class ProviderAttemptError extends Error {
+  constructor(readonly failure: ProviderFailure) { super(failure.category); }
+}
+
+const ATTEMPT_TIMEOUT_MS = Math.max(1000, Math.min(60_000, Number(process.env.AI_PROVIDER_ATTEMPT_TIMEOUT_MS) || 25_000));
+function modelFor(provider: ProviderId, vision: boolean): string {
+  const cfg = envConfig();
+  return provider === 'openrouter' ? (vision ? cfg.openrouterVisionModels[0] : cfg.openrouterPrimary) || 'unconfigured'
+    : provider === 'openai' ? (vision ? cfg.openaiVisionModel : cfg.openaiModel)
+    : provider === 'gemini' ? cfg.geminiModel : cfg.groqModel;
+}
+async function attemptProvider<T>(provider: ProviderId, model: string, kind: RequestKind, attempt: number,
+  parent: AbortSignal | undefined, run: (signal: AbortSignal, started: () => void) => Promise<T>, canRetry = () => true): Promise<T> {
+  const started = Date.now();
+  const { signal, cleanup, clearDeadline } = combineSignals(ATTEMPT_TIMEOUT_MS, parent);
+  try {
+    if (provider === 'openrouter' && (routerCooldowns.get(model) || 0) > Date.now()) {
+      throw new ProviderAttemptError({ category: 'cooldown' });
+    }
+    try { return await run(signal, clearDeadline); }
+    catch (error) {
+      const failure = error instanceof ProviderAttemptError ? error.failure : undefined;
+      // Retry one transient overload before any output. Long retry windows move to the next route.
+      if (provider !== 'openrouter' || kind !== 'vision' || failure?.status !== 503 ||
+          failure.category === 'quota' || (failure.retryAfterMs ?? 0) > 2000 || signal.aborted || !canRetry()) throw error;
+      logProviderFailure({ provider, model, requestType: kind, attempt, timeoutMs: ATTEMPT_TIMEOUT_MS,
+        elapsedMs: Date.now() - started, failure });
+      await delay(Math.max(failure.retryAfterMs || 0, 400 + Math.floor(Math.random() * 300)), undefined, { signal });
+      return await run(signal, clearDeadline);
+    }
+  } catch (error: unknown) {
+    const failure = signal.aborted && !parent?.aborted ? { category: 'timeout' as const } : error instanceof ProviderAttemptError ? error.failure : classifyProviderFailure(error);
+    logProviderFailure({ provider, model, requestType: kind, attempt, timeoutMs: ATTEMPT_TIMEOUT_MS, elapsedMs: Date.now() - started, failure });
+    throw new ProviderAttemptError(failure);
+  } finally { cleanup(); }
 }
 
 export function isProviderAvailable(provider: ProviderId): boolean {
@@ -224,7 +297,7 @@ export function messagesContainImages(messages: UnifiedChatMessage[]): boolean {
   );
 }
 
-function geminiPartsFromContent(content: UnifiedChatMessage['content']): any[] {
+export function geminiPartsFromContent(content: UnifiedChatMessage['content']): any[] {
   if (typeof content === 'string') return [{ text: content }];
   if (!Array.isArray(content)) return [];
   return content.flatMap((part): any[] => {
@@ -252,7 +325,7 @@ function flattenMessagesToPlainText(messages: UnifiedChatMessage[]): UnifiedChat
   });
 }
 
-function combineSignals(timeoutMs: number, externalSignal?: AbortSignal): { signal: AbortSignal; cleanup: () => void } {
+function combineSignals(timeoutMs: number, externalSignal?: AbortSignal): { signal: AbortSignal; cleanup: () => void; clearDeadline: () => void } {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(new Error('AI request timed out')), timeoutMs);
   const onAbort = () => controller.abort(externalSignal?.reason || new Error('Request aborted'));
@@ -262,6 +335,7 @@ function combineSignals(timeoutMs: number, externalSignal?: AbortSignal): { sign
   }
   return {
     signal: controller.signal,
+    clearDeadline: () => clearTimeout(timer),
     cleanup: () => {
       clearTimeout(timer);
       externalSignal?.removeEventListener('abort', onAbort);
@@ -292,31 +366,34 @@ async function fetchWithRetry(url: string, init: RequestInit, retries = 1): Prom
   throw lastError instanceof Error ? lastError : new Error('Provider request failed');
 }
 
-function openRouterBody(opts: ChatCompletionOptions, models: string[], stream: boolean) {
-  const maxTokens = Math.max(2048, opts.maxTokens ?? 8192);
+export function openRouterBody(opts: ChatCompletionOptions, models: string[], stream: boolean) {
+  const shortResponse = !opts.visionRequired && !messagesContainImages(opts.messages) &&
+    typeof opts.maxTokens === 'number' && opts.maxTokens > 0 && opts.maxTokens <= 512;
+  const maxTokens = shortResponse ? Math.max(128, opts.maxTokens!) : Math.max(2048, opts.maxTokens ?? 8192);
   const hasReasoningModel = models.some((m) => REASONING_MODEL_PATTERN.test(m));
   const body: Record<string, unknown> = {
-    models,
+    ...(models.length === 1 ? { model: models[0] } : { models }),
     stream,
     messages: opts.messages,
-    max_tokens: hasReasoningModel ? Math.max(maxTokens, 8192) : maxTokens,
+    max_tokens: hasReasoningModel ? Math.max(maxTokens, shortResponse ? 1024 : 8192) : maxTokens,
     temperature: opts.jsonObject ? 0.1 : opts.temperature ?? 0.35
   };
   if (opts.jsonObject) body.response_format = { type: 'json_object' };
-  if (hasReasoningModel || opts.reasoningEffort) {
+  if (opts.visionRequired || messagesContainImages(opts.messages)) body.provider = { allow_fallbacks: true };
+  if (hasReasoningModel) {
     body.reasoning = { effort: opts.reasoningEffort || 'low' };
   }
   return body;
 }
 
-async function callOpenRouter(opts: ChatCompletionOptions): Promise<ChatCompletionResult> {
+async function callOpenRouter(opts: ChatCompletionOptions, selectedModel?: string): Promise<ChatCompletionResult> {
   const cfg = envConfig();
   if (!cfg.openrouterKey) throw new Error('OpenRouter API key is not configured.');
-  if (!isProviderAvailable('openrouter')) throw new Error('OpenRouter is cooling down after a rate limit response.');
 
-  const models = opts.visionRequired
-    ? (cfg.openrouterVisionModels.length ? cfg.openrouterVisionModels : cfg.openrouterModels)
+  const models = selectedModel ? [selectedModel] : opts.visionRequired
+    ? cfg.openrouterVisionModels
     : cfg.openrouterModels;
+  if (!models.length) throw new Error('Configure OPENROUTER_VISION_MODELS with an image-capable model.');
 
   const { signal, cleanup } = combineSignals(opts.timeoutMs || DEFAULT_TIMEOUT_MS, opts.signal);
   try {
@@ -333,15 +410,15 @@ async function callOpenRouter(opts: ChatCompletionOptions): Promise<ChatCompleti
         body: JSON.stringify(openRouterBody(opts, models, false)),
         signal
       },
-      1
+      0
     );
 
     const payload: any = await response.json().catch(() => ({}));
     if (!response.ok) {
-      noteRateLimit('openrouter', response.status, response.headers.get('retry-after'));
+      // OpenRouter models have independent limits. A single model's 429 must not block other routes.
       const detail = payload?.error?.message || `HTTP ${response.status}`;
       recordFailure('openrouter', cfg.openrouterPrimary, detail);
-      throw new Error(`OpenRouter: ${detail}`);
+      throw new ProviderAttemptError(routerFailure(response.status, payload, response.headers.get('retry-after'), models[0]));
     }
 
     const modelUsed = String(payload?.model || cfg.openrouterPrimary);
@@ -395,6 +472,7 @@ async function callGemini(opts: ChatCompletionOptions): Promise<ChatCompletionRe
       model,
       contents,
       config: {
+        abortSignal: opts.signal,
         systemInstruction: systemInstruction || undefined,
         maxOutputTokens: opts.maxTokens || 8192,
         temperature: opts.jsonObject ? 0.1 : opts.temperature ?? 0.4,
@@ -424,7 +502,7 @@ async function callGemini(opts: ChatCompletionOptions): Promise<ChatCompletionRe
     const msg = err?.message || 'Gemini request failed';
     if (/429|RESOURCE_EXHAUSTED/i.test(msg)) noteRateLimit('gemini', 429);
     recordFailure('gemini', model, msg);
-    throw new Error(`Gemini: ${msg}`);
+    throw err;
   }
 }
 
@@ -460,7 +538,7 @@ async function callOpenAI(opts: ChatCompletionOptions): Promise<ChatCompletionRe
       noteRateLimit('openai', response.status, response.headers.get('retry-after'));
       const detail = payload?.error?.message || `HTTP ${response.status}`;
       recordFailure('openai', model, detail);
-      throw new Error(`OpenAI: ${detail}`);
+      throw new ProviderAttemptError(classifyProviderFailure(detail, response.status));
     }
     const text = visibleAssistantText(payload);
     if (!text.trim()) {
@@ -521,7 +599,7 @@ async function callGroq(opts: ChatCompletionOptions): Promise<ChatCompletionResu
       noteRateLimit('groq', response.status, response.headers.get('retry-after'));
       const detail = payload?.error?.message || `HTTP ${response.status}`;
       recordFailure('groq', cfg.groqModel, detail);
-      throw new Error(`Groq: ${detail}`);
+      throw new ProviderAttemptError(classifyProviderFailure(detail, response.status));
     }
     const text = visibleAssistantText(payload);
     if (!text.trim()) {
@@ -550,47 +628,61 @@ async function callGroq(opts: ChatCompletionOptions): Promise<ChatCompletionResu
 function providerOrder(preferred?: ProviderId, visionRequired = false): ProviderId[] {
   const cfg = envConfig();
   const base: ProviderId[] = [];
-  if (preferred) base.push(preferred);
-  if (cfg.openrouterKey) base.push('openrouter');
-  if (cfg.openaiKey) base.push('openai');
-  if (cfg.geminiKey) base.push('gemini');
+  if (cfg.openrouterKey && (!visionRequired || cfg.openrouterVisionModels.length)) base.push('openrouter');
   if (cfg.groqKey && !visionRequired) base.push('groq');
-  const unique = Array.from(new Set(base));
-  const preferredIndex = preferred ? unique.indexOf(preferred) : -1;
-  const pinned = preferredIndex >= 0 ? unique.splice(preferredIndex, 1) : [];
-  unique.sort((a, b) => {
-    const availableOrder = Number(isProviderAvailable(b)) - Number(isProviderAvailable(a));
-    if (availableOrder) return availableOrder;
-    return (providerLatencyMs.get(a) ?? Number.POSITIVE_INFINITY) - (providerLatencyMs.get(b) ?? Number.POSITIVE_INFINITY);
-  });
-  return [...pinned, ...unique];
+  if (cfg.openaiKey && (!visionRequired || cfg.openaiVisionModel)) base.push('openai');
+  if (cfg.geminiKey) base.push('gemini');
+  return preferred && base.includes(preferred) ? [preferred, ...base.filter((p) => p !== preferred)] : base;
+}
+
+async function resolveVisionModels(signal?: AbortSignal): Promise<string[]> {
+  const cfg = envConfig();
+  if (!cfg.openrouterKey) return [];
+  try {
+    return await verifiedOpenRouterVisionModels(cfg.openrouterBase, cfg.openrouterVisionModels, signal);
+  } catch (error) {
+    logProviderFailure({ provider: 'openrouter', model: 'catalog', requestType: 'vision', attempt: 0,
+      timeoutMs: 5000, elapsedMs: 0, failure: classifyProviderFailure(error) });
+    return [];
+  }
 }
 
 export async function generateUnifiedChat(opts: ChatCompletionOptions): Promise<ChatCompletionResult> {
   const visionRequired = Boolean(opts.visionRequired || messagesContainImages(opts.messages));
   const order = providerOrder(opts.preferredProvider, visionRequired).filter((provider) => !opts.allowedProviders || opts.allowedProviders.includes(provider));
   if (!order.length) {
-    throw new Error('No AI provider is configured on the server.');
+    throw new Error(visionRequired ? 'Configure an image-capable OpenRouter model with OPENROUTER_VISION_MODELS, or enable a Gemini/OpenAI provider.' : 'No AI provider is configured on the server.');
   }
-  const failures: string[] = [];
-  for (const provider of order) {
-    if (opts.signal?.aborted) throw new Error('Request aborted');
-    const startedAt = Date.now();
-    try {
-      let result: ChatCompletionResult;
-      if (provider === 'openrouter') result = await callOpenRouter({ ...opts, visionRequired });
-      else if (provider === 'gemini') result = await callGemini({ ...opts, visionRequired });
-      else if (provider === 'openai') result = await callOpenAI({ ...opts, visionRequired });
-      else if (provider === 'groq' && !visionRequired) result = await callGroq(opts);
-      else continue;
-      recordProviderLatency(provider, Date.now() - startedAt);
-      return result;
-    } catch (err: any) {
-      recordProviderLatency(provider, Date.now() - startedAt);
-      failures.push(err?.message || `${provider} failed`);
+  const overall = combineSignals(opts.timeoutMs || DEFAULT_TIMEOUT_MS, opts.signal);
+  const visionModels = visionRequired ? await resolveVisionModels(overall.signal) : [];
+  const attempts = order.flatMap(provider => provider === 'openrouter' && visionRequired
+    ? visionModels.map(model => ({ provider, model })) : [{ provider, model: modelFor(provider, visionRequired) }]);
+  let attempt = 0;
+  let lastFailure: ProviderFailure = { category: 'upstream' };
+  try {
+    for (const { provider, model } of attempts) {
+      if (overall.signal.aborted) break;
+      const startedAt = Date.now();
+      attempt++;
+      try {
+        const result = await attemptProvider(provider, model, visionRequired ? 'vision' : 'text', attempt, overall.signal, async (signal) => {
+          if (!isProviderAvailable(provider)) throw new ProviderAttemptError({ category: 'cooldown' });
+          const options = { ...opts, visionRequired, signal };
+          if (provider === 'openrouter') return callOpenRouter(options, visionRequired ? model : undefined);
+          if (provider === 'gemini') return callGemini(options);
+          if (provider === 'openai') return callOpenAI(options);
+          return callGroq(options);
+        });
+        recordProviderLatency(provider, Date.now() - startedAt);
+        return result;
+      } catch (error) {
+        lastFailure = error instanceof ProviderAttemptError ? error.failure : classifyProviderFailure(error);
+        recordProviderLatency(provider, Date.now() - startedAt);
+      }
     }
-  }
-  throw new Error(failures.length ? `All configured AI providers failed. ${failures.join(' · ')}` : 'No suitable AI provider is available.');
+    logProviderFailure({ provider: 'orchestrator', model: 'none', requestType: visionRequired ? 'vision' : 'text', attempt, timeoutMs: opts.timeoutMs || DEFAULT_TIMEOUT_MS, elapsedMs: 0, failure: overall.signal.aborted ? { category: 'timeout' } : lastFailure, final: true });
+    throw new Error('AI providers are temporarily unavailable. Please retry shortly.');
+  } finally { overall.cleanup(); }
 }
 
 export async function generateUnifiedText(prompt: string, options: { systemPrompt?: string; jsonObject?: boolean; maxTokens?: number; preferredProvider?: ProviderId; reasoningEffort?: 'low' | 'medium' | 'high' } = {}): Promise<ChatCompletionResult> {
@@ -618,9 +710,29 @@ function openSseHeaders(res: Response) {
   res.setHeader('Connection', 'keep-alive');
   res.setHeader('X-Accel-Buffering', 'no');
   res.flushHeaders?.();
+  const heartbeat = setInterval(() => {
+    if (!res.destroyed && !res.writableEnded) res.write(': keepalive\n\n');
+  }, 15000);
+  heartbeat.unref();
+  const stopHeartbeat = () => clearInterval(heartbeat);
+  res.once('close', stopHeartbeat);
+  res.once('finish', stopHeartbeat);
+}
+
+/** Keep image requests alive while local extraction runs, before model output exists. */
+export function beginVisualStream(res: Response) {
+  res.locals.visualStream = true;
+  res.locals.visualOutputStarted = false;
+  openSseHeaders(res);
+  res.write(': processing image\n\n');
+}
+
+function canStartVisualOutput(res: Response) {
+  return !res.headersSent || Boolean(res.locals?.visualStream && !res.locals.visualOutputStarted);
 }
 
 function writeSseDelta(res: Response, model: string, delta: string) {
+  if (res.locals?.visualStream) res.locals.visualOutputStarted = true;
   res.write(`data: ${JSON.stringify({ model, choices: [{ index: 0, delta: { content: delta }, finish_reason: null }] })}\n\n`);
 }
 
@@ -630,69 +742,54 @@ function finishSse(res: Response, model: string) {
   res.end();
 }
 
+export function sendLocalVisualResponse(res: Response, text: string) {
+  if (res.destroyed || res.writableEnded || !canStartVisualOutput(res)) return;
+  openSseHeaders(res);
+  writeSseDelta(res, 'local-visual-extraction', text);
+  finishSse(res, 'local-visual-extraction');
+}
+
 async function streamOpenAiCompatibleSse(
-  url: string,
-  headers: Record<string, string>,
-  body: Record<string, unknown>,
-  provider: ProviderId,
-  defaultModel: string,
-  res: Response,
-  signal: AbortSignal
-): Promise<{ streamed: boolean; error?: string }> {
-  const upstream = await fetch(url, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(body),
-    signal
-  });
-
+  url: string, headers: Record<string, string>, body: Record<string, unknown>,
+  provider: ProviderId, model: string, res: Response, signal: AbortSignal, started?: () => void
+): Promise<boolean> {
+  const upstream = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body), signal });
   if (!upstream.ok) {
-    const errText = await upstream.text().catch(() => '');
-    let detail = errText.slice(0, 400);
-    try { detail = JSON.parse(errText)?.error?.message || detail; } catch {}
-    noteRateLimit(provider, upstream.status, upstream.headers.get('retry-after'));
-    recordFailure(provider, defaultModel, detail || `HTTP ${upstream.status}`);
-    return { streamed: false, error: `${provider}: ${detail || `HTTP ${upstream.status}`}` };
+    const payload: any = await upstream.json().catch(() => ({}));
+    if (provider !== 'openrouter') noteRateLimit(provider, upstream.status, upstream.headers.get('retry-after'));
+    throw new ProviderAttemptError(provider === 'openrouter'
+      ? routerFailure(upstream.status, payload, upstream.headers.get('retry-after'), model)
+      : classifyProviderFailure(payload.error?.message || '', upstream.status));
   }
-
-  const reader = upstream.body?.getReader();
-  if (!reader) {
-    recordFailure(provider, defaultModel, 'No response stream returned');
-    return { streamed: false, error: `${provider}: empty response stream` };
-  }
-
+  if (!upstream.body) throw new ProviderAttemptError({ category: 'empty_response' });
+  const reader = upstream.body.getReader();
   const decoder = new TextDecoder();
-  let pending = '';
-  let visibleChars = 0;
-  let activeModel = defaultModel;
-  let streamError = '';
-
-  const processPayload = (raw: string) => {
+  let pending = '', visible = false, finished = false, activeModel = model;
+  const consume = (line: string) => {
+    if (!line.startsWith('data:')) return;
+    const raw = line.slice(5).trim();
+    if (!raw) return;
+    if (raw === '[DONE]') { finished = true; return; }
     let payload: any;
-    try { payload = JSON.parse(raw); } catch { return; }
-    if (payload?.error) {
-      streamError = payload.error?.message || String(payload.error);
-      return;
+    try { payload = JSON.parse(raw); } catch { throw new ProviderAttemptError({ category: 'stream_error' }); }
+    if (payload.error) {
+      const status = Number(payload.error.code || payload.error.status);
+      if (status === 429 && provider !== 'openrouter') noteRateLimit(provider, status);
+      throw new ProviderAttemptError(provider === 'openrouter' && status
+        ? routerFailure(status, payload, null, model)
+        : classifyProviderFailure(payload.error.message || '', status || undefined));
     }
-    if (payload?.model) activeModel = String(payload.model);
+    if (typeof payload.model === 'string') activeModel = payload.model;
+    if (payload.choices?.[0]?.finish_reason === 'length') throw new ProviderAttemptError({ category: 'stream_error' });
+    if (payload.choices?.[0]?.finish_reason) finished = true;
     const delta = visibleAssistantText(payload);
     if (delta) {
+      started?.();
       if (!res.headersSent) openSseHeaders(res);
-      visibleChars += delta.length;
+      visible = true;
       writeSseDelta(res, activeModel, delta);
     }
-    if (payload?.usage) {
-      const pTok = Number(payload.usage.prompt_tokens) || 0;
-      const cTok = Number(payload.usage.completion_tokens) || 0;
-      if (pTok || cTok) {
-        const rec = getTelemetry(provider, activeModel);
-        rec.promptTokens += pTok;
-        rec.completionTokens += cTok;
-        rec.totalTokens += pTok + cTok;
-      }
-    }
   };
-
   try {
     while (true) {
       const { done, value } = await reader.read();
@@ -700,213 +797,138 @@ async function streamOpenAiCompatibleSse(
       pending += decoder.decode(value, { stream: true });
       const lines = pending.split(/\r?\n/);
       pending = lines.pop() || '';
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed.startsWith('data:')) continue;
-        const raw = trimmed.slice(5).trim();
-        if (!raw || raw === '[DONE]') continue;
-        processPayload(raw);
-      }
+      for (const line of lines) consume(line.trim());
     }
     pending += decoder.decode();
-    if (pending.trim().startsWith('data:')) {
-      const raw = pending.trim().slice(5).trim();
-      if (raw && raw !== '[DONE]') processPayload(raw);
-    }
-  } catch (err: any) {
-    if (!signal.aborted) streamError = err?.message || 'stream interrupted';
-  } finally {
-    reader.releaseLock();
-  }
-
-  if (visibleChars > 0) {
+    if (pending.trim()) consume(pending.trim());
+    if (!visible) throw new ProviderAttemptError({ category: 'empty_response' });
+    if (!finished) throw new ProviderAttemptError({ category: 'stream_error' });
     recordSuccess(provider, activeModel);
     if (!res.destroyed) finishSse(res, activeModel);
-    return { streamed: true };
+    return true;
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
   }
+}
 
-  const errMsg = streamError || `${provider} returned no visible answer text.`;
-  recordFailure(provider, activeModel, errMsg);
-  return { streamed: false, error: errMsg };
+async function streamGemini(opts: ChatCompletionOptions, res: Response, signal: AbortSignal, started?: () => void) {
+  const cfg = envConfig();
+  const client = getGeminiClient(cfg.geminiKey);
+  if (!client) throw new ProviderAttemptError({ category: 'authentication' });
+  const systemInstruction = opts.messages.filter(m => m.role === 'system')
+    .map(m => typeof m.content === 'string' ? m.content : '').filter(Boolean).join('\n\n');
+  const contents = opts.messages.filter(m => m.role === 'user' || m.role === 'assistant')
+    .map(m => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: geminiPartsFromContent(m.content) }))
+    .filter(m => m.parts.length);
+  const stream = await client.models.generateContentStream({
+    model: cfg.geminiModel, contents,
+    config: { abortSignal: signal, systemInstruction: systemInstruction || undefined, maxOutputTokens: opts.maxTokens || 8192, temperature: opts.temperature ?? 0.5 }
+  });
+  let visible = false;
+  for await (const chunk of stream) {
+    if (signal.aborted || res.destroyed) throw new ProviderAttemptError({ category: 'timeout' });
+    if (chunk.text) {
+      started?.();
+      if (!res.headersSent) openSseHeaders(res);
+      visible = true;
+      writeSseDelta(res, cfg.geminiModel, chunk.text);
+    }
+  }
+  if (!visible) throw new ProviderAttemptError({ category: 'empty_response' });
+  recordSuccess('gemini', cfg.geminiModel);
+  if (!res.destroyed) finishSse(res, cfg.geminiModel);
 }
 
 export async function streamUnifiedChatToExpress(opts: ChatCompletionOptions, res: Response): Promise<void> {
   const cfg = envConfig();
-  const visionRequired = Boolean(opts.visionRequired || messagesContainImages(opts.messages));
-  const order = providerOrder(opts.preferredProvider, visionRequired);
-
+  const vision = Boolean(opts.visionRequired || messagesContainImages(opts.messages));
+  const order = providerOrder(opts.preferredProvider, vision).filter(p => !opts.allowedProviders || opts.allowedProviders.includes(p));
   if (!order.length) {
-    res.status(503).json({ error: 'No AI provider is configured on the server.' });
+    if (vision && opts.visualTextTutorMessages?.length) {
+      return streamUnifiedChatToExpress({ ...opts, messages: opts.visualTextTutorMessages,
+        visionRequired: false, visualTextTutorMessages: undefined, timeoutMs: 15000 }, res);
+    }
+    if (opts.localFallbackText) { sendLocalVisualResponse(res, opts.localFallbackText); return; }
+    res.status(503).json({ error: vision ? 'Configure an image-capable provider on the server.' : 'No AI provider is configured on the server.' });
     return;
   }
-
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(new Error('AI request timed out')), opts.timeoutMs || DEFAULT_TIMEOUT_MS);
-  res.once('close', () => {
-    if (!res.writableEnded) controller.abort(new Error('Client disconnected'));
-  });
-
-  const failures: string[] = [];
-  try {
-    for (const provider of order) {
-      if (controller.signal.aborted || res.destroyed) return;
-      if (!isProviderAvailable(provider)) {
-        failures.push(`${provider}: cooling down after rate limit`);
-        continue;
-      }
-
-      if (provider === 'openrouter' && cfg.openrouterKey) {
-        const models = visionRequired
-          ? (cfg.openrouterVisionModels.length ? cfg.openrouterVisionModels : cfg.openrouterModels)
-          : cfg.openrouterModels;
-        const result = await streamOpenAiCompatibleSse(
-          `${cfg.openrouterBase}/chat/completions`,
-          {
-            Authorization: `Bearer ${cfg.openrouterKey}`,
-            'Content-Type': 'application/json',
-            'HTTP-Referer': process.env.APP_URL || 'http://localhost:3000',
-            'X-Title': 'NEXORA'
-          },
-          openRouterBody(opts, models, true),
-          'openrouter',
-          cfg.openrouterPrimary,
-          res,
-          controller.signal
-        );
-        if (result.streamed) return;
-        if (res.headersSent) {
-          if (!res.destroyed) res.end();
-          return;
-        }
-        if (result.error) failures.push(result.error);
-      } else if (provider === 'openai' && cfg.openaiKey) {
-        const model = visionRequired ? cfg.openaiVisionModel : cfg.openaiModel;
-        const result = await streamOpenAiCompatibleSse(
-          'https://api.openai.com/v1/chat/completions',
-          {
-            Authorization: `Bearer ${cfg.openaiKey}`,
-            'Content-Type': 'application/json'
-          },
-          {
-            model,
-            messages: opts.messages,
-            max_completion_tokens: opts.maxTokens || 8192,
-            temperature: opts.temperature ?? 0.5,
-            stream: true,
-            stream_options: { include_usage: true }
-          },
-          'openai',
-          model,
-          res,
-          controller.signal
-        );
-        if (result.streamed) return;
-        if (res.headersSent) {
-          if (!res.destroyed) res.end();
-          return;
-        }
-        if (result.error) failures.push(result.error);
-      } else if (provider === 'gemini' && cfg.geminiKey) {
-        const client = getGeminiClient(cfg.geminiKey);
-        if (client) {
-          try {
-            const systemInstruction = opts.messages
-              .filter((m) => m.role === 'system')
-              .map((m) => (typeof m.content === 'string' ? m.content : ''))
-              .filter(Boolean)
-              .join('\n\n');
-            const contents = opts.messages
-              .filter((m) => m.role === 'user' || m.role === 'assistant')
-              .map((m) => ({
-                role: m.role === 'assistant' ? 'model' : 'user',
-                parts: geminiPartsFromContent(m.content)
-              }))
-              .filter((m) => m.parts.length > 0);
-            const stream = await client.models.generateContentStream({
-              model: cfg.geminiModel,
-              contents,
-              config: {
-                systemInstruction: systemInstruction || undefined,
-                maxOutputTokens: opts.maxTokens || 8192,
-                temperature: opts.temperature ?? 0.5
-              }
-            });
-            let streamedAny = false;
-            for await (const chunk of stream) {
-              if (controller.signal.aborted || res.destroyed) return;
-              const delta = chunk.text || '';
-              if (delta) {
-                if (!res.headersSent) openSseHeaders(res);
-                streamedAny = true;
-                writeSseDelta(res, cfg.geminiModel, delta);
-              }
-            }
-            if (streamedAny) {
-              recordSuccess('gemini', cfg.geminiModel);
-              finishSse(res, cfg.geminiModel);
-              return;
-            }
-            failures.push('gemini: empty stream');
-          } catch (err: any) {
-            const msg = err?.message || 'stream failed';
-            if (/429|RESOURCE_EXHAUSTED/i.test(msg)) noteRateLimit('gemini', 429);
-            recordFailure('gemini', cfg.geminiModel, msg);
-            failures.push(`gemini: ${msg}`);
-            if (res.headersSent) {
-              if (!res.destroyed) res.end();
-              return;
-            }
-          }
-        }
-      } else if (provider === 'groq' && cfg.groqKey && !visionRequired) {
-        const result = await streamOpenAiCompatibleSse(
-          'https://api.groq.com/openai/v1/chat/completions',
-          {
-            Authorization: `Bearer ${cfg.groqKey}`,
-            'Content-Type': 'application/json'
-          },
-          {
-            model: cfg.groqModel,
-            messages: flattenMessagesToPlainText(opts.messages),
-            max_tokens: Math.min(opts.maxTokens || 8192, 8192),
-            temperature: opts.temperature ?? 0.5,
-            stream: true
-          },
-          'groq',
-          cfg.groqModel,
-          res,
-          controller.signal
-        );
-        if (result.streamed) return;
-        if (res.headersSent) {
-          if (!res.destroyed) res.end();
-          return;
-        }
-        if (result.error) failures.push(result.error);
-      }
-    }
-
-    if (!res.headersSent) {
-      res.status(503).json({
-        error: visionRequired && cfg.groqKey && !cfg.geminiKey && !cfg.openaiKey && !cfg.openrouterKey
-          ? 'Image questions require a configured vision-capable provider.'
-          : 'All configured AI providers failed to respond. Your prompt and documents were preserved; please retry shortly.',
-        providers: failures
-      });
-    }
-  } catch (err: any) {
-    if (controller.signal.aborted && res.destroyed) return;
-    if (!res.headersSent) {
-      res.status(controller.signal.aborted ? 504 : 502).json({
-        error: controller.signal.aborted ? 'AI request timed out. Please retry.' : (err?.message || 'AI streaming failed'),
-        providers: failures
-      });
-    } else if (!res.destroyed) {
-      res.end();
-    }
-  } finally {
-    clearTimeout(timeout);
+  const client = new AbortController();
+  const onClose = () => { if (!res.writableEnded) client.abort(); };
+  res.once('close', onClose);
+  const overall = combineSignals(opts.timeoutMs || DEFAULT_TIMEOUT_MS, opts.signal ? AbortSignal.any([opts.signal, client.signal]) : client.signal);
+  const routerModels = vision ? await resolveVisionModels(overall.signal) : cfg.openrouterModels;
+  const attempts: Array<{ provider: ProviderId; model: string }> = order.map(provider => ({
+    provider, model: provider === 'openrouter' ? routerModels[0] || 'unconfigured' : modelFor(provider, vision)
+  }));
+  if (order.includes('openrouter')) {
+    if (vision && !routerModels.length) attempts.splice(attempts.findIndex(a => a.provider === 'openrouter'), 1);
+    for (const model of routerModels.slice(1)) attempts.push({ provider: 'openrouter', model });
   }
+  const available = new Set(order.filter(isProviderAvailable));
+  const started = Date.now();
+  let number = 0;
+  let lastFailure: ProviderFailure = { category: 'upstream' };
+  try {
+    for (const { provider, model } of attempts) {
+      if (overall.signal.aborted || res.destroyed) break;
+      if (!available.has(provider)) continue;
+      number++;
+      try {
+        await attemptProvider(provider, model, vision ? 'vision' : 'text', number, overall.signal, async (signal, onStarted) => {
+          if (provider !== 'openrouter' && !isProviderAvailable(provider)) throw new ProviderAttemptError({ category: 'cooldown' });
+          if (provider === 'gemini') return streamGemini(opts, res, signal, onStarted);
+          if (provider === 'openrouter') {
+            await streamOpenAiCompatibleSse(cfg.openrouterBase + '/chat/completions', {
+              Authorization: 'Bearer ' + cfg.openrouterKey, 'Content-Type': 'application/json',
+              'HTTP-Referer': process.env.APP_URL || 'http://localhost:3000', 'X-Title': 'NEXORA'
+            }, openRouterBody(opts, [model], true), provider, model, res, signal, onStarted);
+          } else if (provider === 'openai') {
+            await streamOpenAiCompatibleSse('https://api.openai.com/v1/chat/completions', {
+              Authorization: 'Bearer ' + cfg.openaiKey, 'Content-Type': 'application/json'
+            }, { model, messages: opts.messages, max_completion_tokens: opts.maxTokens || 8192,
+              temperature: opts.temperature ?? 0.5, stream: true, stream_options: { include_usage: true } }, provider, model, res, signal, onStarted);
+          } else {
+            await streamOpenAiCompatibleSse('https://api.groq.com/openai/v1/chat/completions', {
+              Authorization: 'Bearer ' + cfg.groqKey, 'Content-Type': 'application/json'
+            }, { model, messages: flattenMessagesToPlainText(opts.messages), max_tokens: Math.min(opts.maxTokens || 8192, 8192),
+              temperature: opts.temperature ?? 0.5, stream: true }, provider, model, res, signal, onStarted);
+          }
+        }, () => canStartVisualOutput(res) && !res.destroyed);
+        return;
+      } catch (error) {
+        lastFailure = error instanceof ProviderAttemptError ? error.failure : classifyProviderFailure(error);
+        // Preserve partial output. Image requests can append clearly labeled local evidence.
+        if (res.headersSent && !canStartVisualOutput(res)) {
+          if (!res.destroyed) {
+            if (vision && opts.localFallbackText) {
+              writeSseDelta(res, 'local-visual-extraction', '\n\nThe visual model response was interrupted. Local extraction follows.\n\n' + opts.localFallbackText);
+              finishSse(res, 'local-visual-extraction');
+              return;
+            }
+            res.write('data: {"error":"The response was interrupted. Please retry."}\n\n');
+            res.end();
+          }
+          return;
+        }
+      }
+    }
+    if (res.destroyed) return;
+    logProviderFailure({ provider: 'orchestrator', model: 'none', requestType: vision ? 'vision' : 'text',
+      attempt: number, timeoutMs: opts.timeoutMs || DEFAULT_TIMEOUT_MS, elapsedMs: Date.now() - started,
+      failure: overall.signal.aborted ? { category: 'timeout' } : lastFailure, final: true });
+    if (vision && opts.visualTextTutorMessages?.length && !opts.signal?.aborted && !res.destroyed) {
+      return streamUnifiedChatToExpress({ ...opts, messages: opts.visualTextTutorMessages,
+        visionRequired: false, visualTextTutorMessages: undefined, timeoutMs: 15000 }, res);
+    }
+    if (opts.localFallbackText && !opts.signal?.aborted && !res.destroyed) {
+      sendLocalVisualResponse(res, opts.localFallbackText);
+      return;
+    }
+    res.status(overall.signal.aborted ? 504 : 503).json({ error: vision
+      ? 'Image-capable providers are temporarily unavailable. Please retry shortly.'
+      : 'All configured AI providers failed to respond. Your prompt and documents were preserved; please retry shortly.' });
+  } finally { res.off('close', onClose); overall.cleanup(); }
 }
 
 export function getAiProviderHealth() {
@@ -919,7 +941,12 @@ export function getAiProviderHealth() {
 
   return {
     configuredProviders,
-    visionCapable: Boolean(cfg.openrouterVisionModels.length || cfg.openaiKey || cfg.geminiKey),
+    visionCapable: Boolean((cfg.openrouterKey && cfg.openrouterVisionModels.length) || cfg.openaiKey || cfg.geminiKey),
+    visionModels: {
+      openrouter: cfg.openrouterKey ? cfg.openrouterVisionModels : [],
+      openai: cfg.openaiKey ? cfg.openaiVisionModel : null,
+      gemini: cfg.geminiKey ? cfg.geminiModel : null
+    },
     models: {
       openrouter: cfg.openrouterModels,
       openai: cfg.openaiKey ? cfg.openaiModel : null,

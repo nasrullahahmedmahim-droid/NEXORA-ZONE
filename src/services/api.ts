@@ -2,6 +2,7 @@ import { DocumentItem, LearningRoadmap, MCQQuestion } from '../types';
 import { supabase } from './supabase';
 import { visibleAssistantText } from './aiStream';
 import type { StudyAiContext } from './studyAiContext';
+import { fetchTutorChat } from './tutorChatTransport';
 
 export interface AiTutorRequest {
   subject: string;
@@ -283,7 +284,7 @@ export const apiService = {
     const { data } = await supabase?.auth.getSession() || { data: { session: null } };
     const token = data.session?.access_token;
     if (!token) return null;
-    const response = await this.fetchStudyAi('/conversations', token);
+    const response = await this.fetchStudyAi('/conversations?documentContent=metadata', token);
     const payload = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(payload.error || 'Conversation history is unavailable.');
     return payload.conversations || [];
@@ -550,22 +551,20 @@ export const apiService = {
     temperature?: number;
     onToken?: (delta: string) => void;
     signal?: AbortSignal;
+    requestId?: string;
   }): Promise<{ text: string; model?: string }> {
-    const res = await fetch('/api/or/chat', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
+    const requestId = params.requestId || crypto.randomUUID();
+    const res = await fetchTutorChat(JSON.stringify({
         messages: params.messages,
         userId: params.userId,
         maxTokens: params.maxTokens,
         temperature: params.temperature
-      }),
-      signal: params.signal
-    });
+      }), requestId, params.signal, params.messages.some(message =>
+        Array.isArray(message.content) && message.content.some(part => part.type === 'image_url')));
 
     if (!res.ok || !res.body) {
       const err = await res.json().catch(() => ({ error: `Request failed (${res.status})` }));
-      throw new Error(err.error || `OpenRouter request failed (${res.status})`);
+      throw new Error(`${err.error || 'Chat request failed'} (${res.status}, request ${requestId})`);
     }
 
     const reader = res.body.getReader();
@@ -612,6 +611,7 @@ export const apiService = {
         buffer = '';
       }
       processEvent();
+      if (!streamFinished) throw new Error('The answer was interrupted. Please retry.');
     } catch (error) {
       await reader.cancel(error).catch(() => undefined);
       throw error;

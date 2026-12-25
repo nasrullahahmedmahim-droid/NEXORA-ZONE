@@ -8,6 +8,18 @@ import {
   type ExtractedDocumentPage
 } from '../services/documentExtractors';
 import { generateUnifiedChat } from './aiProviders';
+import { parseDelimitedText } from '../services/delimitedText';
+import { extractVisualEvidence } from './uvie/extraction';
+
+async function localDocumentOcr(url: string): Promise<string | null> {
+  try {
+    const evidence = await extractVisualEvidence(url, 'notes');
+    if (!evidence) return null;
+    const lines = evidence.text.filter(line => line.confidence >= 0.55 && line.text.trim());
+    const text = lines.map(line => line.text).join('\n').trim();
+    return text.length >= 20 ? text : null;
+  } catch { return null; }
+}
 import { CURRENT_EXTRACTION_VERSION, splitDocumentIntoChunks } from './ragRetrieval';
 import { extractOpenDataLoaderPdf } from './openDataLoader';
 
@@ -220,6 +232,7 @@ async function analyzePdfPagesWithVision(
           { role: 'user', content }
         ],
         visionRequired: true,
+        timeoutMs: 20000,
         maxTokens: 8192,
         temperature: 0.1,
         reasoningEffort: 'low'
@@ -255,8 +268,20 @@ async function analyzePdfPagesWithVision(
         }
       }
       return { failed: false, success, warning: batchWarnings.join(' ') };
-    } catch (err: any) {
-      return { failed: true, success: 0, warning: `Visual analysis for ${pageNumsLabel} failed: ${err?.message || 'provider unavailable'}.` };
+    } catch {
+      let recovered = 0;
+      for (const image of batch) {
+        const text = await localDocumentOcr('data:image/png;base64,' + Buffer.from(image.data).toString('base64'));
+        const page = pages.find(p => p.pageNumber === image.pageNumber);
+        if (!text || !page || !page.isLikelyScanned) continue;
+        page.text = text;
+        page.normalizedText = text;
+        page.extractionStatus = 'partial';
+        page.visualSummary = '[Local OCR transcription; visual interpretation unverified]\n' + text;
+        recovered++;
+      }
+      return { failed: true, success: 0,
+        warning: `Vision unavailable for ${pageNumsLabel}; local OCR recovered ${recovered} scanned pages where readable. Figures and equations require review.` };
     }
   });
   for (const outcome of outcomes) {
@@ -276,7 +301,7 @@ async function analyzePdfPagesWithVision(
     ? 'not_needed'
     : scannedTargets.every((p) => p.extractionStatus === 'complete' && Boolean(p.visualSummary))
       ? 'complete'
-      : scannedTargets.some((p) => p.extractionStatus === 'complete' && Boolean(p.visualSummary))
+      : scannedTargets.some((p) => p.extractionStatus !== 'failed' && Boolean(p.visualSummary))
         ? 'partial'
         : 'failed';
 
@@ -337,6 +362,7 @@ async function analyzeEmbeddedAssetsWithVision(
           { role: 'user', content }
         ],
         visionRequired: true,
+        timeoutMs: 20000,
         maxTokens: 6000,
         temperature: 0.1,
         reasoningEffort: 'low'
@@ -358,8 +384,15 @@ async function analyzeEmbeddedAssetsWithVision(
         target.page.extractionStatus = 'complete';
         target.page.extractionConfidence = 0.88;
       }
-    } catch (err: any) {
-      warnings.push(`Embedded visual analysis failed: ${err?.message || 'provider unavailable'}.`);
+    } catch {
+      for (const entry of batch) {
+        const text = await localDocumentOcr(`data:${entry.img.mimeType};base64,${entry.img.base64}`);
+        const target = items.find(item => item.number === entry.number);
+        if (!text || !target) continue;
+        target.page.text += '\n\n[Local image OCR; diagram interpretation unverified]\n' + text;
+        target.page.normalizedText = target.page.text;
+      }
+      warnings.push('Embedded visual interpretation was unavailable. Readable local OCR was retained where possible.');
     }
   }
 
@@ -406,11 +439,13 @@ export async function parseAcademicDocument(input: {
       extractionConfidence: 1
     }));
   } else if (ext === 'csv') {
-    const rows = buffer.toString('utf8').replace(/^\uFEFF/, '').split(/\r?\n/).filter(Boolean);
+    const rows = parseDelimitedText(buffer.toString('utf8'));
     for (let offset = 0; offset < rows.length; offset += 80) {
       const first = offset + 1;
       const last = Math.min(rows.length, offset + 80);
-      const slice = rows.slice(offset, offset + 80).join('\n');
+      const cells = rows.slice(offset, offset + 80);
+      const slice = cells.map((row, index) => 'Row ' + (first + index) + ': ' +
+        row.map((cell, column) => 'Column ' + (column + 1) + ' = ' + JSON.stringify(cell)).join(' | ')).join('\n');
       pages.push({
         pageNumber: pages.length + 1,
         citationLabel: `Rows ${first}–${last}`,

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+﻿import React, { useState, useEffect, useRef } from 'react';
 import { Chess, Square, Move } from 'chess.js';
 import { TacticalChessAI } from '../../services/chessEngine';
 import { storageService } from '../../services/storage';
@@ -58,6 +58,7 @@ export const ChessGame: React.FC<ChessGameProps> = ({ onBackToGames, currentUser
   const [chatMessages, setChatMessages] = useState<any[]>([]);
   const [chatDraft, setChatDraft] = useState('');
   const [chatError, setChatError] = useState('');
+  const [chatLoading, setChatLoading] = useState(false);
   const pollTimerRef = useRef<any>(null);
 
   const profile = storageService.getProfile();
@@ -144,13 +145,26 @@ export const ChessGame: React.FC<ChessGameProps> = ({ onBackToGames, currentUser
   const openOpponentChat = async () => {
     if (!activeOpponentId) { setChatError('The opponent must join the room before chat is available.'); return; }
     setChatError('');
+    setChatOpen(true);
+    setChatLoading(true);
     try {
-      await messagingService.publishMyProfile(currentUser);
       const id = await messagingService.startDirectConversation(activeOpponentId);
       setChatConversationId(id);
-      setChatOpen(true);
-    } catch (error) { setChatError(error instanceof Error ? error.message : 'Opponent chat could not be opened.'); }
+    } catch (error) {
+      const detail = error && typeof error === 'object' && 'message' in error
+        ? String((error as { message?: unknown }).message || '')
+        : typeof error === 'string' ? error.trim() : '';
+      setChatError(error instanceof Error ? error.message : detail || 'Opponent chat could not be opened. Check your Messages setup and try again.');
+    } finally { setChatLoading(false); }
   };
+
+  useEffect(() => {
+    setChatOpen(false);
+    setChatConversationId('');
+    setChatMessages([]);
+    setChatError('');
+    setChatDraft('');
+  }, [activeOpponentId]);
 
   useEffect(() => {
     if (!chatConversationId) { setChatMessages([]); return; }
@@ -158,9 +172,22 @@ export const ChessGame: React.FC<ChessGameProps> = ({ onBackToGames, currentUser
     const unsubscribe = messagingService.subscribe(chatConversationId, (message) => {
       if (active) setChatMessages((items) => items.some((item) => item.id === message.id) ? items : [...items, message]);
     });
-    void messagingService.listMessages(chatConversationId).then((items) => { if (active) setChatMessages(items); })
-      .catch((error) => { if (active) setChatError(error instanceof Error ? error.message : 'Chat messages could not be loaded.'); });
-    return () => { active = false; unsubscribe(); };
+    const load = () => {
+      void messagingService.listMessages(chatConversationId).then((items) => {
+        if (active) {
+          setChatMessages((previous) => {
+            const ids = new Set(items.map((item) => item.id));
+            return [...items, ...previous.filter((item) => !ids.has(item.id))];
+          });
+          setChatError('');
+        }
+      }).catch((error) => {
+        if (active) setChatError(error && typeof error.message === 'string' ? error.message : 'Chat messages could not be loaded.');
+      });
+    };
+    load();
+    const timer = window.setInterval(load, 10000);
+    return () => { active = false; window.clearInterval(timer); unsubscribe(); };
   }, [chatConversationId]);
 
   const sendOpponentMessage = async (event: React.FormEvent) => {
@@ -711,10 +738,12 @@ export const ChessGame: React.FC<ChessGameProps> = ({ onBackToGames, currentUser
             </button>
             {chatOpen && <div className="border-t border-slate-800 p-3">
               <div className="max-h-48 space-y-2 overflow-y-auto" aria-live="polite">
-                {!chatMessages.length && <p className="py-3 text-center text-xs text-slate-500">Private match chat with {opponentName}.</p>}
+                {chatLoading && <p className="py-3 text-center text-xs text-slate-400">Opening chat…</p>}
+                {!chatLoading && !chatMessages.length && !chatError && <p className="py-3 text-center text-xs text-slate-500">Private match chat with {opponentName}.</p>}
+                {!chatLoading && chatError && !chatConversationId && <button type="button" onClick={() => void openOpponentChat()} className="text-xs text-indigo-300">Retry opening chat</button>}
                 {chatMessages.map((message) => <div key={message.id} className={`flex ${message.senderId === currentUser.id ? 'justify-end' : 'justify-start'}`}><p className={`max-w-[85%] rounded-xl px-3 py-2 text-xs ${message.senderId === currentUser.id ? 'bg-indigo-500 text-white' : 'bg-slate-800 text-slate-100'}`}>{message.content}</p></div>)}
               </div>
-              <form onSubmit={sendOpponentMessage} className="mt-3 flex gap-2"><input value={chatDraft} onChange={(event) => setChatDraft(event.target.value)} maxLength={2000} placeholder={`Message ${opponentName}`} className="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white outline-none focus:border-indigo-400"/><button type="submit" disabled={!chatDraft.trim()} className="rounded-lg bg-indigo-500 px-3 py-2 text-xs font-bold text-white disabled:opacity-40">Send</button></form>
+              <form onSubmit={sendOpponentMessage} className="mt-3 flex gap-2"><input value={chatDraft} onChange={(event) => setChatDraft(event.target.value)} maxLength={2000} disabled={!chatConversationId} placeholder={`Message ${opponentName}`} className="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white outline-none focus:border-indigo-400"/><button type="submit" disabled={!chatConversationId || !chatDraft.trim()} className="rounded-lg bg-indigo-500 px-3 py-2 text-xs font-bold text-white disabled:opacity-40">Send</button></form>
               <a href="/messages" onClick={(event) => { event.preventDefault(); window.history.pushState({}, '', '/messages'); window.dispatchEvent(new PopStateEvent('popstate')); }} className="mt-2 inline-flex items-center gap-1 text-[10px] text-indigo-300 hover:text-white">Open full Messages <ExternalLink className="h-3 w-3"/></a>
               {chatError && <p role="alert" className="mt-2 text-xs text-rose-300">{chatError}</p>}
             </div>}

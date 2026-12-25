@@ -1,0 +1,15 @@
+{
+  "description": "Regression coverage inventory. Expected terms are smoke checks, not semantic accuracy scores.",
+  "cases": [
+    {"category":"printed text","file":"study-vision/printed.png","expected":["mitosis"]},
+    {"category":"handwriting style","file":"study-vision/handwritten.jpg","expected":["force"]},
+    {"category":"equation","file":"nvie/equation.png","expected":["2x","11"]},
+    {"category":"geometry","file":"study-vision/geometry.png","expected":["triangle"]},
+    {"category":"circuit","file":"study-vision/circuit.png","expected":["resistor"]},
+    {"category":"bar chart","file":"nvie/bars.png","expected":["Sales"]},
+    {"category":"line graph","file":"study-vision/graph.png","expected":["time"]},
+    {"category":"flowchart","file":"study-vision/flowchart.png","expected":["start"]},
+    {"category":"mixed text","file":"study-vision/mixed.png","expected":["voltage"]},
+    {"category":"blur","file":"nvie/blurry.png","expected":[]}
+  ]
+}

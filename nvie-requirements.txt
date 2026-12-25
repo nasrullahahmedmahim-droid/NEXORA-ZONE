@@ -1,0 +1,4 @@
+rapidocr-onnxruntime==1.4.4
+numpy<2.3
+opencv-python<4.12
+Pillow>=10,<12

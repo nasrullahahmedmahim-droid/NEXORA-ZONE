@@ -16,6 +16,23 @@ AI_REQUEST_TIMEOUT_MS=120000
 
 The API key stays on the server and is never sent to the browser. You can configure additional fallback model IDs as a comma-separated list. OpenRouter documents `models` as a list of completion models and `openrouter/free` as a router that chooses an eligible free model. Its free account limit is currently 20 requests/minute and 50/day; provider/model limits may also apply, and failed attempts count toward the daily cap. These limits can change. NEXORA does not yet have independent-provider persistent quota accounting, atomic quota reservations, or multi-provider dashboard metrics.
 
+### Study AI image routing
+
+Set `OPENROUTER_VISION_MODEL` to the primary image-input model ID and
+`OPENROUTER_VISION_MODELS` to a comma-separated list of additional image-input
+model IDs. Without these settings, the existing OpenRouter primary and bundled
+vision fallbacks are considered. The server checks each candidate against the
+OpenRouter model catalog's input modalities before sending images. The automatic
+`openrouter/free` route is excluded from image requests. Catalog eligibility
+does not guarantee an available endpoint or sufficient quota.
+
+Check a synthetic image against the running local app with
+`node scripts/test-study-vision.mjs tests/fixtures/study-vision --live --url http://localhost:3000`.
+An HTTP 429 can indicate rate or quota limits. HTTP 503 indicates an upstream
+availability failure. Use the server's sanitized provider diagnostics to identify
+the affected route. A working image-capable endpoint with available entitlement
+is required for actual visual answers.
+
 ## 2. Groq text fallback
 
 Set `GROQ_API_KEY` and `GROQ_MODEL` in the server `.env`. The current verified model in the primary local project is `openai/gpt-oss-120b`. Groq free limits are per-account/model and may change; check the account Limits page and response headers. Groq is not used for image questions.

@@ -5,6 +5,11 @@ import { documentService } from '../../services/documents';
 import { documentFollowUps } from '../../services/documentContext';
 import { newTutorSessionId, readTutorSession, readTutorSessions, writeTutorSessions, upsertTutorSession, TutorChatMessage as ChatMessage } from '../../services/aiTutorSession';
 import { learningIntelligence } from '../../services/learningIntelligence';
+import { routeTutorRequest } from '../../services/tutorRequestRouting';
+import { clearTutorLearningSnapshots, tutorLearningSnapshot } from '../../services/tutorLearningContext';
+import { createTutorTrace } from '../../services/tutorPerformance';
+import { TutorConnectionError } from '../../services/tutorChatTransport';
+import { clearTutorRetrieval, readTutorRetrieval, tutorRetrievalKey, writeTutorRetrieval } from '../../services/tutorRetrievalCache';
 import { StudyNoteRenderer } from './StudyNoteRenderer';
 import { DocumentItem, QBankTaxonomy } from '../../types';
 import { qbankService } from '../../services/qbank';
@@ -45,17 +50,23 @@ function controllerAborted(error: unknown): boolean {
 
 type PendingAttachment = { id: string; file: File; previewUrl: string; status: 'selected' | 'preparing' };
 
+function imageMimeForFile(file: File): string | null {
+  const ext = file.name.split('.').pop()?.toLowerCase();
+  return ext === 'png' ? 'image/png' : ext === 'jpg' || ext === 'jpeg' ? 'image/jpeg' : ext === 'webp' ? 'image/webp' : null;
+}
+
 function fileAsDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => typeof reader.result === 'string' ? resolve(reader.result) : reject(new Error(`Could not read ${file.name}.`));
     reader.onerror = () => reject(new Error(`Could not read ${file.name}.`));
-    reader.readAsDataURL(file);
+    reader.readAsDataURL(file.slice(0, file.size, imageMimeForFile(file) || file.type));
   });
 }
 
 export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage?: number; readingBoundaryPage?: number; initialPrompt?: string; simpleMode?: boolean }> = ({ workspaceDocument, workspacePage, readingBoundaryPage, initialPrompt, simpleMode = false }) => {
   const [ownerId, setOwnerId] = useState(() => storageService.getProfile()?.id || 'guest');
+  const ownerIdRef = useRef(ownerId);
   const [profileAvatarUrl, setProfileAvatarUrl] = useState(() => storageService.getProfile()?.avatarUrl || DEFAULT_STUDENT_AVATAR);
   const [initialTutorSessions] = useState(() => readTutorSessions(window.localStorage, ownerId));
   const [sessions, setSessions] = useState(initialTutorSessions);
@@ -88,6 +99,7 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
   const [docProcessing, setDocProcessing] = useState<string | null>(null);
   const [docPickerOpen, setDocPickerOpen] = useState(false);
   const [libraryDocs, setLibraryDocs] = useState<DocumentItem[]>([]);
+  const remoteDocumentRefs = useRef(new Map<string, DocumentItem>());
   const fileInputRef = useRef<HTMLInputElement>(null);
   const docInputRef = useRef<HTMLInputElement>(null);
 
@@ -100,6 +112,7 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
   const requestController = useRef<{ controller: AbortController; conversationId: string; ownerId: string } | null>(null);
   const activeRequestId = useRef<string | null>(null);
   const sendingRef = useRef(false);
+  const interactionVersion = useRef(0);
 
   useEffect(() => {
     if (!workspaceDocument || workspaceDocument.studentId !== ownerId) return;
@@ -132,6 +145,18 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
 
   useEffect(() => {
     const accountChanged = () => {
+      const profile = storageService.getProfile();
+      const nextOwner = profile?.id || 'guest';
+      // A profile refresh for the current account must not cancel a live answer.
+      if (nextOwner === ownerIdRef.current) {
+        setProfileAvatarUrl(profile?.avatarUrl || DEFAULT_STUDENT_AVATAR);
+        return;
+      }
+      ownerIdRef.current = nextOwner;
+      interactionVersion.current += 1;
+      remoteDocumentRefs.current.clear();
+      clearTutorRetrieval();
+      clearTutorLearningSnapshots();
       requestController.current?.controller.abort();
       requestController.current = null;
       activeRequestId.current = null;
@@ -141,8 +166,7 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
       pendingAttachmentsRef.current.forEach((attachment) => URL.revokeObjectURL(attachment.previewUrl));
       pendingAttachmentsRef.current = [];
       setPendingAttachments([]);
-      const profile = storageService.getProfile();
-      setOwnerId(profile?.id || 'guest');
+      setOwnerId(nextOwner);
       setProfileAvatarUrl(profile?.avatarUrl || DEFAULT_STUDENT_AVATAR);
     };
     window.addEventListener('nexora:account-data-restored', accountChanged);
@@ -182,8 +206,10 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
   useEffect(() => {
     if (simpleMode) return;
     let active = true;
+    const version = interactionVersion.current;
     apiService.listStudyConversations().then((remote) => {
-      if (!active || !remote?.length || storageService.getProfile()?.id !== ownerId) return;
+      if (!active || version !== interactionVersion.current || !remote?.length || storageService.getProfile()?.id !== ownerId) return;
+      remoteDocumentRefs.current = new Map(remote.flatMap((item: any) => (item.documents || []).map((doc: DocumentItem) => [doc.id, doc] as const)));
       const remoteSessions = remote.map((item) => ({ id: item.id, title: item.title, updatedAt: item.updatedAt, documentIds: item.documentIds || [], messages: item.messages || [] }));
       const selected = remoteSessions[0];
       writeTutorSessions(window.localStorage, ownerId, remoteSessions);
@@ -208,6 +234,7 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
   }, [attachedDocs, messages, ownerId, sessionOwner, tutorSessionId]);
 
   const startNewConversation = () => {
+    interactionVersion.current += 1;
     requestController.current?.controller.abort();
     requestController.current = null;
     activeRequestId.current = null;
@@ -227,6 +254,7 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
   const openConversation = async (sessionId: string) => {
     const session = sessions.find((item) => item.id === sessionId);
     if (!session) return;
+    interactionVersion.current += 1;
     requestController.current?.controller.abort();
     requestController.current = null;
     activeRequestId.current = null;
@@ -256,12 +284,20 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
     if (files.length > remaining) notices.push('You can attach up to 5 files per message.');
     const supported = new Set(['pdf', 'docx', 'pptx', 'txt', 'md', 'markdown', 'png', 'jpg', 'jpeg', 'webp']);
     const accepted: PendingAttachment[] = [];
+    let imageBytes = pendingAttachmentsRef.current.reduce((sum, item) => sum + (imageMimeForFile(item.file) ? item.file.size : 0), 0);
+    imageBytes += attachedImages.reduce((sum, item) => sum + Math.floor((item.base64.split(',')[1]?.length || 0) * 3 / 4), 0);
     for (const file of files.slice(0, remaining)) {
       const extension = file.name.split('.').pop()?.toLowerCase() || '';
       if (!supported.has(extension)) { notices.push(`${file.name}: unsupported file type.`); continue; }
-      const maxBytes = file.type.startsWith('image/') ? 10 * 1024 * 1024 : 25 * 1024 * 1024;
-      if (file.size <= 0 || file.size > maxBytes) { notices.push(`${file.name}: file must be under ${file.type.startsWith('image/') ? '10' : '25'} MB.`); continue; }
+      const imageMime = imageMimeForFile(file);
+      if (imageMime && imageBytes + file.size > 20 * 1024 * 1024) { notices.push('Images must total 20 MB or less per message.'); continue; }
+      if (pendingAttachmentsRef.current.some((item) => item.file.name === file.name && item.file.size === file.size && item.file.lastModified === file.lastModified)
+        || accepted.some((item) => item.file.name === file.name && item.file.size === file.size && item.file.lastModified === file.lastModified)) continue;
+      const maxBytes = imageMime ? 10 * 1024 * 1024 : 25 * 1024 * 1024;
+      if (imageMime && file.type && file.type !== imageMime && file.type !== 'application/octet-stream') { notices.push(`${file.name}: image type does not match its extension.`); continue; }
+      if (file.size <= 0 || file.size > maxBytes) { notices.push(`${file.name}: file must be under ${imageMime ? '10' : '25'} MB.`); continue; }
       accepted.push({ id: newTutorSessionId(), file, previewUrl: URL.createObjectURL(file), status: 'selected' });
+      if (imageMime) imageBytes += file.size;
     }
     if (accepted.length) {
       const next = [...pendingAttachmentsRef.current, ...accepted];
@@ -312,10 +348,28 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
   const handleSendMessage = async (queryToSend?: string) => {
     const textToSend = (queryToSend || inputQuery).trim();
     const pendingAtSend = pendingAttachmentsRef.current;
+    const lastImageMessage = [...messages].reverse().find((message) => message.role === 'user' && (message.imageAttachmentCount || message.visualAttachments?.length));
+    const lastDocumentMessage = [...messages].reverse().find(message => message.role === 'user' && message.documentIds?.length);
+    if (lastImageMessage && !lastImageMessage.visualAttachments?.length && !attachedImages.length
+      && !pendingAtSend.some((item) => imageMimeForFile(item.file))
+      && /\b(image|picture|diagram|graph|chart|figure|screenshot|photo|arrow|illustration)\b/i.test(textToSend)) {
+      setDocProcessing('Reattach the image to continue discussing it after reopening this chat.');
+      return;
+    }
     if ((!textToSend && !attachedImages.length && !attachedDocs.length && !pendingAtSend.length) || isLoading || sendingRef.current) return;
     sendingRef.current = true;
+    interactionVersion.current += 1;
     setIsLoading(true);
     const requestId = newTutorSessionId();
+    const route = routeTutorRequest({
+      text: textToSend,
+      hasDocument: attachedDocs.length > 0 || pendingAtSend.some(item => !imageMimeForFile(item.file)),
+      hasImage: attachedImages.length > 0 || pendingAtSend.some(item => Boolean(imageMimeForFile(item.file))),
+      hasPreviousImage: Boolean(lastImageMessage?.visualAttachments?.length),
+      hasPreviousDocument: Boolean(lastDocumentMessage?.documentIds?.length)
+    });
+    const trace = createTutorTrace(route.intent, requestId);
+    trace.mark('classified');
     const conversationId = tutorSessionId;
     const requestOwnerId = ownerId;
     activeRequestId.current = requestId;
@@ -331,29 +385,35 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
       setDocProcessing(`Preparing ${pendingAtSend.length} attachment${pendingAtSend.length === 1 ? '' : 's'} for this message…`);
       try {
         const settled = await Promise.allSettled(pendingAtSend.map(async (attachment) => {
+          const mimeType = imageMimeForFile(attachment.file);
+          if (mimeType) {
+            const base64 = await fileAsDataUrl(attachment.file);
+            return { doc: null, image: { base64, mimeType, name: attachment.file.name } };
+          }
           const result = await documentService.upload(attachment.file, requestOwnerId, (stage) => {
             if (activeRequestId.current !== requestId || controller.signal.aborted) return;
             setDocProcessing(stage === 'extracting' ? `Extracting ${attachment.file.name}…` : `Preparing ${attachment.file.name}…`);
           });
           if (!result.document || result.error) throw new Error(`${attachment.file.name}: ${result.error || 'could not be processed.'}`);
-          const imageData = attachment.file.type.startsWith('image/') ? await fileAsDataUrl(attachment.file) : '';
-          return { doc: result.document, image: imageData ? { base64: imageData, mimeType: attachment.file.type || 'image/png', name: attachment.file.name } : null };
+          return { doc: result.document, image: null };
         }));
-        const failed = settled.find((item): item is PromiseRejectedResult => item.status === 'rejected');
-        if (failed) throw failed.reason;
-        const prepared = settled.map((item) => (item as PromiseFulfilledResult<{ doc: DocumentItem; image: { base64: string; mimeType: string; name: string } | null }>).value);
+        const failed = settled.filter((item): item is PromiseRejectedResult => item.status === 'rejected');
+        const successfulIds = new Set(pendingAtSend.filter((_, index) => settled[index].status === 'fulfilled').map(item => item.id));
+        if (!successfulIds.size && failed.length) throw failed[0].reason;
+        const prepared = settled.flatMap(item => item.status === 'fulfilled' ? [item.value] : []);
         if (activeRequestId.current !== requestId || controller.signal.aborted || tutorSessionId !== conversationId || ownerId !== requestOwnerId) return;
-        preparedDocs = prepared.map((item) => item.doc);
+        preparedDocs = prepared.flatMap((item) => item.doc ? [item.doc] : []);
         preparedImages = prepared.flatMap((item) => item.image ? [item.image] : []);
         setAttachedDocs((current) => [...current.filter((doc) => !preparedDocs.some((ready) => ready.id === doc.id)), ...preparedDocs].slice(-5));
         setAttachedImages((current) => [...current, ...preparedImages].slice(-5));
-        const remaining = pendingAttachmentsRef.current.filter((attachment) => !pendingIds.has(attachment.id));
-        pendingAtSend.forEach((attachment) => URL.revokeObjectURL(attachment.previewUrl));
+        const remaining = pendingAttachmentsRef.current.filter((attachment) => !successfulIds.has(attachment.id)).map(attachment => ({ ...attachment, status: 'selected' as const }));
+        pendingAtSend.filter(attachment => successfulIds.has(attachment.id)).forEach((attachment) => URL.revokeObjectURL(attachment.previewUrl));
         pendingAttachmentsRef.current = remaining;
         setPendingAttachments(remaining);
-        setDocProcessing(null);
+        setDocProcessing(failed.length ? `${failed.length} attachment(s) could not be prepared and remain attached for retry. Other attachments will be sent.` : null);
         setIsPreparingAttachments(false);
       } catch (error: any) {
+        trace.finish('failed');
         if (activeRequestId.current !== requestId) return;
         setPendingAttachments((current) => current.map((attachment) => pendingIds.has(attachment.id) ? { ...attachment, status: 'selected' } : attachment));
         setDocProcessing(error?.message || 'Attachment preparation failed. Your files are still attached; try sending again.');
@@ -366,7 +426,26 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
       }
     }
     const currentImages = [...attachedImages, ...preparedImages];
-    const currentDocs = [...attachedDocs.filter((doc) => !preparedDocs.some((ready) => ready.id === doc.id)), ...preparedDocs];
+    const retryImages = currentImages.length ? currentImages : route.usePreviousImage ? lastImageMessage?.visualAttachments || [] : [];
+    const newlyAttachedDocs = [...attachedDocs.filter((doc) => !preparedDocs.some((ready) => ready.id === doc.id)), ...preparedDocs];
+    const previousIds = route.usePreviousDocument ? lastDocumentMessage?.documentIds || [] : [];
+    const localDocs = previousIds.length ? documentService.list(requestOwnerId) : [];
+    const previousDocs = previousIds.flatMap(id => {
+      const doc = localDocs.find(item => item.id === id) || remoteDocumentRefs.current.get(id);
+      return doc ? [doc] : [];
+    });
+    if (previousIds.length && previousDocs.length !== previousIds.length) {
+      setDocProcessing('The previous document is not available locally. Select it from the library or attach it again.');
+      setIsLoading(false);
+      setIsPreparingAttachments(false);
+      activeRequestId.current = null;
+      requestController.current = null;
+      sendingRef.current = false;
+      trace.finish('failed');
+      return;
+    }
+    const currentDocs = [...newlyAttachedDocs, ...previousDocs];
+    trace.mark('attachmentsPrepared');
     const defaultPrompt = currentDocs.length
       ? `Please analyze ${currentDocs.map((doc) => `"${doc.name}"${workspaceDocument?.id === doc.id && workspacePage ? ` at page ${workspacePage}` : ''}`).join(', ')}.`
       : 'Please analyze the attached image/problem.';
@@ -376,6 +455,8 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
       content: textToSend || defaultPrompt,
       timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
       imagePreview: currentImages[0]?.base64,
+      imageAttachmentCount: currentImages.length || undefined,
+      visualAttachments: currentImages.length ? currentImages : undefined,
       attachmentNames: Array.from(new Set([...currentImages.map((image) => image.name), ...currentDocs.map((doc) => doc.name)])),
       documentIds: currentDocs.map((doc) => doc.id)
     };
@@ -386,6 +467,7 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
     setInputQuery('');
     setIsLoading(true);
     const restoreDraft = (message: string) => {
+      trace.finish('failed');
       if (activeRequestId.current !== requestId) return;
       setMessages((prev) => prev.filter((item) => item.id !== userMsg.id));
       setInputQuery((current) => current || textToSend);
@@ -399,12 +481,18 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
     let retrievedPassages: Awaited<ReturnType<typeof documentService.retrieveForDocuments>> = [];
     if (currentDocs.length) {
       try {
-        const attached = await apiService.attachStudyDocuments(conversationId, currentDocs.map((doc) => doc.id), userMsg.content.slice(0, 72), controller.signal);
-        if (storageService.getProfile()?.id && !attached) throw new Error('Sign in again to attach these documents to this conversation.');
+        if (newlyAttachedDocs.length) {
+          const attached = await apiService.attachStudyDocuments(conversationId, newlyAttachedDocs.map((doc) => doc.id), userMsg.content.slice(0, 72), controller.signal);
+          if (storageService.getProfile()?.id && !attached) throw new Error('Sign in again to attach these documents to this conversation.');
+        }
         const workspacePageHint = workspaceDocument && workspacePage ? ` ${workspaceDocument.name} page ${workspacePage}` : '';
         const retrievalQuery = `${textToSend || defaultPrompt}${workspacePageHint}`;
         const boundary = workspaceDocument && readingBoundaryPage != null ? { documentId: workspaceDocument.id, pageNumber: readingBoundaryPage } : undefined;
-        const cloudPassages = await apiService.retrieveStudyContext(currentDocs.map((doc) => doc.id), retrievalQuery, conversationId, controller.signal, boundary);
+        const cacheKey = tutorRetrievalKey(requestOwnerId, conversationId, currentDocs, retrievalQuery, boundary);
+        const cached = readTutorRetrieval(cacheKey);
+        trace.mark(cached ? 'retrievalCacheHit' : 'retrievalStarted');
+        const cloudPassages = cached ?? await apiService.retrieveStudyContext(currentDocs.map((doc) => doc.id), retrievalQuery, conversationId, controller.signal, boundary);
+        if (!cached && cloudPassages && !controller.signal.aborted) writeTutorRetrieval(cacheKey, cloudPassages);
         if (activeRequestId.current !== requestId || controller.signal.aborted) return;
         retrievedPassages = cloudPassages === null
           ? documentService.retrieveForDocuments(currentDocs.map((doc) => doc.id), retrievalQuery, 20, boundary)
@@ -427,13 +515,29 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
 
     // Persist only after attachment ownership and retrieval both succeed. This
     // prevents a failed attachment from becoming a detached message in history.
+    const userSave = apiService.saveStudyMessage({ conversationId, messageId: userMsg.id, role: 'user', content: userMsg.content, attachmentIds: newlyAttachedDocs.map((doc) => doc.id), title: userMsg.content.slice(0, 72) }, newlyAttachedDocs.length ? controller.signal : undefined);
     try {
-      const saved = await apiService.saveStudyMessage({ conversationId, messageId: userMsg.id, role: 'user', content: userMsg.content, attachmentIds: currentDocs.map((doc) => doc.id), title: userMsg.content.slice(0, 72) }, controller.signal);
-      if (storageService.getProfile()?.id && !saved) throw new Error('Sign in again to save this conversation and its attachments.');
+      // Documents require the saved attachment relationship. Ordinary chat can
+      // generate while its history write is in flight.
+      if (newlyAttachedDocs.length) {
+        const saved = await userSave;
+        if (storageService.getProfile()?.id && !saved) throw new Error('Sign in again to save this conversation and its attachments.');
+      }
     } catch (error: any) {
       restoreDraft(controllerAborted(error) ? 'Preparation stopped. Your prompt and attachments are ready to retry.' : error?.message || 'The message and its attachments could not be saved. Your draft is still available.');
       return;
     }
+    const savedUser = userSave.catch(() => false);
+    trace.mark('historySaveStarted');
+    if (!newlyAttachedDocs.length) void savedUser.then(saved => {
+      if (!saved && requestOwnerId !== 'guest') setDocProcessing('Your answer can continue, but the message could not be saved to Study AI history.');
+    });
+    const saveAssistant = (messageId: string, content: string) => {
+      void savedUser.then(saved => {
+        if (!saved || (storageService.getProfile()?.id || 'guest') !== requestOwnerId) return;
+        return apiService.saveStudyMessage({ conversationId, messageId, role: 'assistant', content, title: textToSend.slice(0, 72) });
+      }).catch(() => setDocProcessing('The answer is shown, but could not be saved to your Study AI history.'));
+    };
 
     setAttachedImages([]);
     setAttachedDocs([]);
@@ -450,20 +554,23 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
         timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
       };
       setMessages((prev) => [...prev, streamMsg]);
+      let receivedText = false;
+      let streamedText = '';
       try {
         const modeInstruction =
+          route.intent === 'greeting' || route.intent === 'casual' ? 'Respond briefly and naturally.' :
           mode === 'step-by-step' ? 'Solve step by step with clear derivations.' :
           mode === 'code-breakdown' ? 'Focus on code implementation, complexity and edge cases.' :
           mode === 'exam-oriented' ? 'Answer in an exam-focused format with key terms and marks-oriented structure.' :
           'Explain the concept clearly and concisely.';
         const mathAssignment = /\b(?:solve|answer|work\s*out|complete|do)\b.*\b(?:all|every|each|part\s*(?:\d+|one|two|three)|questions?|problems?|ode|maths?|mathematics)\b|\b(?:all|every)\s+(?:part\s*(?:\d+|one|two|three)|questions?|problems?|ode|maths?|mathematics)\b/i.test(textToSend);
-        const profileId = requestOwnerId;
-        const persistentSignals = await learningIntelligence.getPersistentLearningSignals(profileId);
-        if (controller.signal.aborted || activeRequestId.current !== requestId) return;
+        const persistentSignals = route.useLearningSnapshot
+          ? tutorLearningSnapshot(requestOwnerId, textToSend, selectedCourse?.id ? String(selectedCourse.id) : undefined, selectedCourse?.name || undefined)
+          : { events: [], mastery: [], memories: [] };
+        trace.mark('contextReady');
         const learningEvents = persistentSignals.events.slice(-120);
         const taskType = classifyStudyTask(textToSend, currentDocs.length > 0, currentImages.length > 0);
-        const persistentMemories = await learningIntelligence.getRelevantMemories(textToSend, selectedCourse?.id ? String(selectedCourse.id) : undefined, selectedCourse?.name || undefined, 8);
-        if (controller.signal.aborted || activeRequestId.current !== requestId) return;
+        const persistentMemories = persistentSignals.memories;
         const mastery = persistentSignals.mastery.filter((state) => state.classification !== 'insufficient-evidence').slice(0, 12);
         const mistakeCounts = new Map<string, number>();
         learningEvents.filter((event) => event.eventType === 'question_incorrect' || event.metadata?.correct === false).forEach((event) => {
@@ -481,34 +588,45 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
           mistakeCounts.size ? `Recorded repeated mistake signals (counts only; do not infer the exact misconception): ${Array.from(mistakeCounts.entries()).sort((a,b) => b[1]-a[1]).slice(0,5).map(([topic,count]) => `${topic} (${count})`).join(', ')}.` : '',
           topicCounts.size ? `Topics from the student's recent tutor activity: ${Array.from(topicCounts.entries()).sort((a,b) => b[1]-a[1]).slice(0,5).map(([topic,count]) => `${topic} (${count} interactions)`).join(', ')}.` : '',
           persistentMemories.length ? `Student-controlled saved learning memories (use only if relevant; they may have been edited by the student): ${persistentMemories.map((memory) => `[${memory.memory_type}; confidence ${memory.confidence.toFixed(2)}] ${memory.content}`).join(' | ').slice(0, 1800)}.` : '',
-          `Recent learning activity count: ${learningEvents.length}. Adapt explanations gently to these recorded signals; do not claim to remember unrecorded facts.`
+          route.useLearningSnapshot ? `Recent learning activity count: ${learningEvents.length}. Adapt explanations gently to these recorded signals; do not claim to remember unrecorded facts.` : ''
         ].filter(Boolean).join('\n');
+        // Resend the latest image set on follow-ups while this chat is active.
+        // Images are kept in memory and never included in browser session storage.
+        const contextImages = currentImages.length ? currentImages
+          : route.usePreviousImage ? lastImageMessage?.visualAttachments || [] : [];
         const orMessages = [
           {
             role: 'system' as const,
-            content: `You are NEXORA, a warm, rigorous study coach who helps students build lasting learning habits. Do not assume the student's course, semester, or department unless the user states it in the conversation. Answer the actual question directly before adding coaching. ${modeInstruction} Use clear Markdown and correct LaTeX math. Give enough detail to teach the concept: define important terms, show reasoning and steps, and include an example or check when it helps. Scale the answer to the request; do not pad or omit necessary explanation. Prefer active recall, spaced practice, and small achievable next steps over long passive study plans. Encourage effort specifically and kindly, without guilt, pressure, fake praise, or generic motivational filler. Adapt gently to the recorded learning signals below; never pretend to know a personal habit or result that was not recorded. Do not reveal private chain-of-thought; give the student useful reasoning and verifiable steps.\n${learningContext}\n${currentDocs.length ? `For this request, answer from the supplied uploaded-document passages. Do not claim the document lacks evidence solely because a keyword search missed it. If the supplied passages are insufficient, say what information is missing. Cite only the exact source labels supplied; never invent locations.\n\n` : ''}`
+            content: route.intent === 'greeting' || route.intent === 'casual'
+              ? 'You are NEXORA, a friendly study assistant. Respond naturally and briefly to the user.'
+              : `You are NEXORA, a warm, rigorous study coach who helps students build lasting learning habits. Do not assume the student's course, semester, or department unless the user states it in the conversation. Answer the actual question directly before adding coaching. ${modeInstruction} Use clear Markdown and correct LaTeX math. Give enough detail to teach the concept: define important terms, show reasoning and steps, and include an example or check when it helps. Scale the answer to the request; do not pad or omit necessary explanation. Prefer active recall, spaced practice, and small achievable next steps over long passive study plans. Encourage effort specifically and kindly, without guilt, pressure, fake praise, or generic motivational filler. Adapt gently to the recorded learning signals below; never pretend to know a personal habit or result that was not recorded. Do not reveal private chain-of-thought; give the student useful reasoning and verifiable steps.\n${learningContext}\n${currentDocs.length ? `For this request, answer from the supplied uploaded-document passages. Do not claim the document lacks evidence solely because a keyword search missed it. If the supplied passages are insufficient, say what information is missing. Cite only the exact source labels supplied; never invent locations.\n\n` : ''}`
           },
           ...(currentDocs.length ? [{ role: 'system' as const, content: `Use image-verified mathematical transcription before raw PDF text when they conflict. Never silently guess equation symbols, signs, exponents, coefficients, or variable names. Mark genuinely ambiguous symbols as uncertain, but continue with other readable problems. ${mathAssignment ? 'Identify the requested section, list the numbered questions found, solve each in a manageable order, show derivations, verify by substitution or differentiation where practical, cite each page, and never invent questions. If the requested section cannot be identified, ask which heading or part is intended.' : 'For follow-ups, resolve question numbers from this document and the previous conversation.'}` }] : []),
-          ...messages.slice(-6).map((m) => ({
+          ...messages.slice(-route.historyMessages).map((m) => ({
             role: (m.role === 'model' ? 'assistant' : 'user') as 'assistant' | 'user',
             content: m.content
           })),
           {
             role: 'user' as const,
             content: [{ type: 'text' as const, text: (textToSend || defaultPrompt)
-              + (currentImages.length ? `\n\nAttached images: ${currentImages.map((image) => image.name).join(', ')}.` : '')
+              + (contextImages.length ? `\n\n${currentImages.length ? 'Attached images' : 'Images from the previous image question'}: ${contextImages.map((image) => image.name).join(', ')}.` : '')
               + (currentDocs.length ? `\n\n--- RETRIEVED UPLOADED DOCUMENT PASSAGES ---\n${sourceContext}\n\nAllowed source labels (cite these exact labels): ${sourceReferences.join(' ; ')}` : '') },
-              ...currentImages.map((image) => ({ type: 'image_url' as const, image_url: { url: image.base64 } }))]
+              ...contextImages.map((image) => ({ type: 'image_url' as const, image_url: { url: image.base64 } }))]
           }
         ];
+        trace.mark('generationStarted');
         const { text } = await apiService.openRouterChatStream({
           messages: orMessages,
           userId: requestOwnerId,
-          maxTokens: 8192,
+          maxTokens: route.intent === 'greeting' || route.intent === 'casual' ? 256 : 8192,
           temperature: 0.6,
           signal: controller.signal,
+          requestId,
           onToken: (delta) => {
             if (activeRequestId.current !== requestId || tutorSessionId !== conversationId || ownerId !== requestOwnerId) return;
+            receivedText = true;
+            trace.mark('firstToken');
+            streamedText += delta;
             setMessages((prev) =>
             prev.map((m) => (m.id === aiId ? { ...m, content: m.content + delta } : m))
             );
@@ -529,16 +647,35 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
               : m
           )
         );
-        void apiService.saveStudyMessage({ conversationId, messageId: aiId, role: 'assistant', content: text || streamMsg.content || '_(empty response — the model returned no text. Try rephrasing.)_', title: textToSend.slice(0, 72) })
-          .catch(() => setDocProcessing('The answer is shown, but could not be saved to your Study AI history.'));
+        saveAssistant(aiId, text || streamMsg.content || '_(empty response — the model returned no text. Try rephrasing.)_');
+        trace.finish('complete');
       } catch (err: any) {
-        if (controllerAborted(err) || activeRequestId.current !== requestId) return;
+        trace.finish(controller.signal.aborted ? 'cancelled' : 'failed');
+        if (activeRequestId.current !== requestId) return;
+        if (controller.signal.aborted || controllerAborted(err)) {
+          setMessages(prev => prev.map(message => message.id === aiId ? {
+            ...message,
+            content: streamedText.trim() ? streamedText + '\n\n_Generation stopped._' : 'Generation stopped. You can ask again when ready.'
+          } : message));
+          return;
+        }
+        if (streamedText.trim()) {
+          saveAssistant(aiId, streamedText);
+        }
+        if (retryImages.length && !receivedText) {
+          setAttachedImages((current) => [...retryImages.filter((image) => !current.some((item) => item.base64 === image.base64)), ...current].slice(-5));
+          setAttachedDocs(current => [...newlyAttachedDocs.filter(doc => !current.some(item => item.id === doc.id)), ...current].slice(-5));
+          setInputQuery((current) => current || textToSend);
+        }
         setMessages((prev) =>
           prev.map((m) =>
             m.id === aiId
               ? {
                   ...m,
-                  content: m.content || `@NEXORA AI is temporarily unavailable: ${err?.message || 'please try again shortly.'}`
+                  followUps: receivedText ? ['Continue the previous answer from its last sentence. Do not repeat earlier sections.'] : m.followUps,
+                  content: receivedText && m.content ? m.content + '\n\n_The answer was interrupted. You can continue below._' : (retryImages.length
+                    ? `The image request could not be completed. Your image and prompt are ready in the composer for a retry. ${err instanceof TutorConnectionError ? err.message : err?.message || 'Please try again.'}`
+                    : `@NEXORA AI is temporarily unavailable: ${err?.message || 'please try again shortly.'}`)
                 }
               : m
           )
@@ -608,7 +745,14 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
   };
 
   return (
-    <div className="bg-slate-900/55 border border-slate-800/80 rounded-3xl flex min-h-[30rem] h-[min(82dvh,740px)] min-w-0 flex-col shadow-xl overflow-hidden backdrop-blur-md">
+    <div
+      onDragOver={(event) => { if (event.dataTransfer.types.includes('Files')) event.preventDefault(); }}
+      onDrop={(event) => {
+        if (!event.dataTransfer.files.length) return;
+        event.preventDefault();
+        if (!isLoading) queueFiles(Array.from(event.dataTransfer.files));
+      }}
+      className="bg-slate-900/55 border border-slate-800/80 rounded-3xl flex min-h-[30rem] h-[min(82dvh,740px)] min-w-0 flex-col shadow-xl overflow-hidden backdrop-blur-md">
       
       {/* Top Header Bar */}
       <div className="p-4 border-b border-slate-800 bg-slate-950/70 flex flex-wrap items-center justify-between gap-3">
@@ -753,6 +897,7 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
                   ))}
                 </div>
               )}
+              {!!msg.imageAttachmentCount && !msg.visualAttachments?.length && <p className="text-[10px] text-amber-300">Reattach this image to discuss it again.</p>}
 
               <div
                 className={`relative rounded-2xl p-4 sm:p-5 text-xs sm:text-sm leading-relaxed shadow-sm ${
@@ -762,7 +907,7 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
                 }`}
               >
                 {/* Content */}
-                <div>{msg.role === 'model' ? <StudyNoteRenderer content={msg.content} /> : msg.content}</div>
+                <div>{msg.role === 'model' ? <StudyNoteRenderer content={msg.content} streaming={isLoading && msg.id === messages[messages.length - 1]?.id} /> : msg.content}</div>
 
                 {msg.role === 'model' && msg.sourceReferences?.length ? <div className="mt-3 flex flex-wrap gap-1.5 border-t border-slate-700/60 pt-2">
                   <span className="w-full text-[10px] font-semibold uppercase tracking-wide text-cyan-300">Sources from your files</span>
@@ -874,7 +1019,7 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
           ))}
           {pendingAttachments.map((attachment) => (
             <div key={attachment.id} className="flex items-center gap-2 px-2 py-1 rounded-lg bg-slate-900 border border-cyan-500/30 max-w-[240px]">
-              {attachment.file.type.startsWith('image/') ? <img src={attachment.previewUrl} alt="" className="w-9 h-9 rounded object-cover" /> : <FileText className="w-4 h-4 shrink-0 text-cyan-300" />}
+              {imageMimeForFile(attachment.file) ? <img src={attachment.previewUrl} alt="" className="w-9 h-9 rounded object-cover" /> : <FileText className="w-4 h-4 shrink-0 text-cyan-300" />}
               <span className="min-w-0"><span className="block text-[10px] text-slate-200 truncate">{attachment.file.name}</span><span className="block text-[9px] text-slate-500">{(attachment.file.size / 1024).toFixed(0)} KB · {attachment.status === 'preparing' ? 'Preparing…' : (attachment.file.name.split('.').pop() || 'file').toUpperCase()}</span></span>
               <button type="button" disabled={isLoading} onClick={() => { const next = pendingAttachmentsRef.current.filter((item) => item.id !== attachment.id); pendingAttachmentsRef.current = next; setPendingAttachments(next); URL.revokeObjectURL(attachment.previewUrl); }} aria-label={`Remove ${attachment.file.name}`} className="text-slate-400 hover:text-rose-400 disabled:opacity-40"><X className="w-3.5 h-3.5" /></button>
             </div>
@@ -889,7 +1034,7 @@ export const AiTutor: React.FC<{ workspaceDocument?: DocumentItem; workspacePage
         <input
           ref={fileInputRef}
           type="file"
-          accept="image/*"
+          accept=".png,.jpg,.jpeg,.webp"
           multiple
           className="hidden"
           onChange={handleImageSelect}

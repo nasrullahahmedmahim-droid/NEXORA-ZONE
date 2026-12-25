@@ -4,6 +4,9 @@ export interface TutorChatMessage {
   content: string;
   timestamp: string;
   imagePreview?: string;
+  imageAttachmentCount?: number;
+  /** Active-session image data. Never written to browser storage. */
+  visualAttachments?: Array<{ name: string; mimeType: string; base64: string }>;
   attachmentNames?: string[];
   documentIds?: string[];
   followUps?: string[];
@@ -60,7 +63,7 @@ export function upsertTutorSession(sessions: TutorSession[], session: TutorSessi
 
 export function writeTutorSessions(storage: Pick<Storage, 'setItem'>, ownerId: string, sessions: TutorSession[]): void {
   try {
-    const safeSessions = sessions.slice(0, 30).map((session) => ({ ...session, title: (session.title || 'New conversation').slice(0,100), updatedAt: session.updatedAt || new Date().toISOString(), messages: session.messages.slice(-50).map(({ imagePreview: _image, ...message }) => ({ ...message, content: message.content.slice(0,16000) })), documentIds: session.documentIds.slice(0,5) }));
+    const safeSessions = sessions.slice(0, 30).map((session) => ({ ...session, title: (session.title || 'New conversation').slice(0,100), updatedAt: session.updatedAt || new Date().toISOString(), messages: session.messages.slice(-50).map(({ imagePreview: _image, visualAttachments: _visuals, ...message }) => ({ ...message, content: message.content.slice(0,16000) })), documentIds: session.documentIds.slice(0,5) }));
     storage.setItem(tutorSessionKey(ownerId), JSON.stringify(safeSessions));
   } catch { /* Keep the active chat usable if synced storage is full. */ }
 }

@@ -1,4 +1,4 @@
-import { Conversation, MessageItem, UserProfile } from '../types';
+﻿import { Conversation, MessageItem, UserProfile } from '../types';
 import { supabase } from './supabase';
 
 export interface DiscoveredStudent { userId: string; displayName: string; avatarUrl?: string }
@@ -18,6 +18,7 @@ function requireSupabase() {
 }
 
 function supabaseErrorMessage(error: unknown): string {
+  if (typeof error === 'string' && error.trim()) return error.trim();
   if (error && typeof error === 'object') {
     const detail = error as { message?: unknown; details?: unknown; hint?: unknown; code?: unknown };
     const parts = [detail.message, detail.details, detail.hint]
@@ -35,6 +36,19 @@ async function authUserId(): Promise<string> {
   return data.user.id;
 }
 
+async function publishOwnMessagingProfile(profile: UserProfile): Promise<void> {
+  const client = requireSupabase();
+  const userId = await authUserId();
+  if (profile.id !== userId) throw new Error('The signed-in account does not match the active profile.');
+  const displayName = profile.displayName.trim().slice(0, 100);
+  if (!displayName || displayName.toLowerCase() === 'guest student') throw new Error('Set your real display name before using Messages.');
+  const { data, error } = await client.auth.getUser();
+  if (error) throw new Error(supabaseErrorMessage(error));
+  await directoryRequest('/profile', {
+    method: 'PUT',
+    body: JSON.stringify({ displayName, avatarUrl: profile.avatarUrl || data.user?.user_metadata?.avatar_url || data.user?.user_metadata?.picture || null })
+  });
+}
 const toMessage = (row: any, senderName = 'Student', senderAvatar = ''): MessageItem => ({
   id: row.id,
   conversationId: row.conversation_id,
@@ -57,21 +71,8 @@ export const messagingService = {
   },
 
   async publishMyDirectoryProfile(profile: UserProfile): Promise<void> {
-    const client = requireSupabase();
-    const userId = await authUserId();
-    if (profile.id !== userId) throw new Error('The signed-in account does not match the active profile.');
-    const user = await client.auth.getUser();
-    const { error } = await client.from('nexora_messaging_profiles').upsert({
-      user_id: userId,
-      display_name: profile.displayName.trim().slice(0, 100),
-      avatar_url: profile.avatarUrl || user.data.user?.user_metadata?.avatar_url || user.data.user?.user_metadata?.picture || null
-    });
-    if (error) {
-      if (error.code === 'PGRST204' || /avatar_url|column/i.test(error.message || '')) throw new Error('Student directory profile setup is required. Apply the messaging profile migrations first.');
-      throw new Error(supabaseErrorMessage(error));
-    }
+    await publishOwnMessagingProfile(profile);
   },
-
   async searchStudentDirectory(query: string, offset = 0, limit = 24): Promise<DirectoryStudent[]> {
     const normalized = query.trim();
     if (normalized && normalized.length < 2) return [];
@@ -89,19 +90,8 @@ export const messagingService = {
   },
 
   async publishMyProfile(profile: UserProfile): Promise<void> {
-    const client = requireSupabase();
-    const userId = await authUserId();
-    if (profile.id !== userId) throw new Error('The signed-in account does not match the active profile.');
-    const displayName = profile.displayName.trim().slice(0, 100);
-    if (!displayName || displayName.toLowerCase() === 'guest student') throw new Error('Set your real display name before using Messages.');
-    let { error } = await client.from('nexora_messaging_profiles').upsert({ user_id: userId, display_name: displayName, avatar_url: profile.avatarUrl || null, updated_at: new Date().toISOString() });
-    if (error && /avatar_url|column/i.test(error.message || '')) {
-      const fallback = await client.from('nexora_messaging_profiles').upsert({ user_id: userId, display_name: displayName, updated_at: new Date().toISOString() });
-      error = fallback.error;
-    }
-    if (error) throw error;
+    await publishOwnMessagingProfile(profile);
   },
-
   async findStudents(query: string): Promise<DiscoveredStudent[]> {
     const client = requireSupabase();
     const userId = await authUserId();

@@ -28,11 +28,18 @@ export function shutdownVisualWorker() {
 function pythonPath() {
   const local = fileURLToPath(new URL('../../../.venv-nvie/', import.meta.url));
   const interpreter = resolve(local, process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python');
-  return process.env.NVIE_PYTHON || (existsSync(interpreter) ? interpreter : '');
+  const bundled = fileURLToPath(new URL('../../../.uvie-python/.ready', import.meta.url));
+  return process.env.NVIE_PYTHON || (existsSync(interpreter) ? interpreter : existsSync(bundled) ? 'python3' : '');
 }
 function getWorker(python: string) {
   if (worker && !worker.killed) return worker;
-  const child = spawn(python, ['-u', workerFile], { stdio: 'pipe', windowsHide: true });
+  const bundled = fileURLToPath(new URL('../../../.uvie-python/', import.meta.url));
+  const child = spawn(python, ['-u', workerFile], {
+    stdio: 'pipe', windowsHide: true,
+    env: existsSync(resolve(bundled, '.ready'))
+      ? { ...process.env, PYTHONPATH: [bundled, process.env.PYTHONPATH].filter(Boolean).join(process.platform === 'win32' ? ';' : ':') }
+      : process.env
+  });
   // Never forward worker stderr, which can contain OCR library diagnostics.
   child.stderr.resume();
   child.on('error', () => { if (worker === child) worker = undefined; });

@@ -143,3 +143,14 @@
 - Release validation passed 38 focused tests, TypeScript and the Vite production build. Existing bundle-size and dynamic-import warnings remain.
 - Stage project source, tests, scripts and documentation while leaving the local launcher process record, ignored environment files and generated runtime files out. Verify the resulting Render deployment after pushing.
 - Exact next prompt: verify the deployed NEXORA-ZONE commit and production Study AI behavior.
+
+- Release commit `9c16a8b` was pushed to GitHub `main`. Render reported its automatic deployment live and successful. The public health endpoint returned `ok` with `uvie-registered`, and the Study AI page returned HTTP 200.
+- Authenticated production image analysis and math rendering were not tested in this release check. The local launcher process record remains uncommitted.
+
+## Live Study AI provider recovery
+
+- Render deployed commit 9c16a8b successfully. The live request returned 503 and Render logs showed three OpenRouter model attempts returning 429. Only OpenRouter was configured in the live provider health response. The logs did not establish whether the limit was account-wide or upstream.
+- Fixed the free-router fallback being dropped by the explicit-model limit. Text and vision can now try the free router, and explicit platform free-model limits share a cooldown. Retrieved document passages remain available as a clearly qualified streamed fallback.
+- Added a Render build step for the existing UVIE Python OCR runtime using headless OpenCV. The build keeps the app available if optional OCR installation fails and logs a warning. Local Python OCR extracted two lines from the synthetic PNG.
+- Changed package.json, .gitignore, scripts/build-uvie-runtime.mjs, src/server/aiProviders.ts, src/server/uvie/extraction.ts and tests/study-provider-recovery.test.ts. Focused tests, TypeScript and Vite build passed. The Render Linux OCR install and production response need deployment verification.
+- Exact next prompt: verify the deployed provider recovery and OCR runtime with a synthetic Study AI image and document, and confirm an independently configured provider if shared free-model limits persist.

@@ -95,8 +95,11 @@ function envConfig() {
     .split(',')
     .map((m) => m.trim())
     .filter(Boolean);
-  // OpenRouter's `models` failover field accepts at most three model IDs.
+  // Keep the explicit routes bounded. The free router is tried separately.
   const openrouterModels = Array.from(new Set([openrouterPrimary, ...fallbackList])).slice(0, 3);
+  if (process.env.OPENROUTER_FREE_ROUTER_FALLBACK !== 'false' && !openrouterModels.includes('openrouter/free')) {
+    openrouterModels.push('openrouter/free');
+  }
   const declaredVisionModels = (process.env.OPENROUTER_VISION_MODELS || '').split(',').map((m) => m.trim()).filter(Boolean);
   const openrouterVisionModels = [...new Set([
     process.env.OPENROUTER_VISION_MODEL || openrouterPrimary,
@@ -153,8 +156,9 @@ const providerTelemetry = new Map<ProviderId, ProviderUsageRecord>();
 const providerCooldowns = new Map<ProviderId, number>();
 const providerLatencyMs = new Map<ProviderId, number>();
 const routerCooldowns = new Map<string, number>();
+let freeRouterCooldownUntil = 0;
 
-function routerFailure(status: number, payload: any, retryAfter: string | null, model: string): ProviderFailure {
+function routerFailure(status: number, payload: any, retryAfter: string | null, model: string, headers?: Headers): ProviderFailure {
   const error = payload?.error || {};
   const detail = typeof error.metadata?.raw === 'string' ? error.message + ' ' + error.metadata.raw : error.message || '';
   const failure = classifyProviderFailure(detail, status);
@@ -165,6 +169,14 @@ function routerFailure(status: number, payload: any, retryAfter: string | null, 
   if (status === 429 || failure.category === 'quota') {
     const cooldown = retryAfterMs ?? (failure.category === 'quota' ? 300_000 : 45_000);
     routerCooldowns.set(model, Date.now() + Math.max(1000, cooldown));
+    // Only share a cooldown when OpenRouter explicitly identifies a platform free-model limit.
+    if ((model.endsWith(':free') || model === 'openrouter/free') && /free-models-per-(day|minute)/i.test(String(error.message || ''))) {
+      const daily = /free-models-per-day/i.test(String(error.message));
+      const reset = Number(headers?.get('x-ratelimit-reset'));
+      const nextDay = new Date(); nextDay.setUTCHours(24, 0, 0, 0);
+      freeRouterCooldownUntil = Math.max(freeRouterCooldownUntil,
+        reset > Date.now() ? reset : daily ? nextDay.getTime() : Date.now() + 60_000);
+    }
   }
   return failure;
 }
@@ -249,7 +261,8 @@ async function attemptProvider<T>(provider: ProviderId, model: string, kind: Req
   const started = Date.now();
   const { signal, cleanup, clearDeadline } = combineSignals(ATTEMPT_TIMEOUT_MS, parent);
   try {
-    if (provider === 'openrouter' && (routerCooldowns.get(model) || 0) > Date.now()) {
+    if (provider === 'openrouter' && ((routerCooldowns.get(model) || 0) > Date.now() ||
+        ((model.endsWith(':free') || model === 'openrouter/free') && freeRouterCooldownUntil > Date.now()))) {
       throw new ProviderAttemptError({ category: 'cooldown' });
     }
     try { return await run(signal, clearDeadline); }
@@ -418,7 +431,7 @@ async function callOpenRouter(opts: ChatCompletionOptions, selectedModel?: strin
       // OpenRouter models have independent limits. A single model's 429 must not block other routes.
       const detail = payload?.error?.message || `HTTP ${response.status}`;
       recordFailure('openrouter', cfg.openrouterPrimary, detail);
-      throw new ProviderAttemptError(routerFailure(response.status, payload, response.headers.get('retry-after'), models[0]));
+      throw new ProviderAttemptError(routerFailure(response.status, payload, response.headers.get('retry-after'), models[0], response.headers));
     }
 
     const modelUsed = String(payload?.model || cfg.openrouterPrimary);
@@ -628,7 +641,7 @@ async function callGroq(opts: ChatCompletionOptions): Promise<ChatCompletionResu
 function providerOrder(preferred?: ProviderId, visionRequired = false): ProviderId[] {
   const cfg = envConfig();
   const base: ProviderId[] = [];
-  if (cfg.openrouterKey && (!visionRequired || cfg.openrouterVisionModels.length)) base.push('openrouter');
+  if (cfg.openrouterKey && (!visionRequired || cfg.openrouterVisionModels.length || cfg.openrouterModels.includes('openrouter/free'))) base.push('openrouter');
   if (cfg.groqKey && !visionRequired) base.push('groq');
   if (cfg.openaiKey && (!visionRequired || cfg.openaiVisionModel)) base.push('openai');
   if (cfg.geminiKey) base.push('gemini');
@@ -639,11 +652,13 @@ async function resolveVisionModels(signal?: AbortSignal): Promise<string[]> {
   const cfg = envConfig();
   if (!cfg.openrouterKey) return [];
   try {
-    return await verifiedOpenRouterVisionModels(cfg.openrouterBase, cfg.openrouterVisionModels, signal);
+    const models = await verifiedOpenRouterVisionModels(cfg.openrouterBase, cfg.openrouterVisionModels, signal);
+    // OpenRouter's free router selects a model compatible with the input modalities.
+    return cfg.openrouterModels.includes('openrouter/free') ? [...models, 'openrouter/free'] : models;
   } catch (error) {
     logProviderFailure({ provider: 'openrouter', model: 'catalog', requestType: 'vision', attempt: 0,
       timeoutMs: 5000, elapsedMs: 0, failure: classifyProviderFailure(error) });
-    return [];
+    return cfg.openrouterModels.includes('openrouter/free') ? ['openrouter/free'] : [];
   }
 }
 
@@ -654,9 +669,9 @@ export async function generateUnifiedChat(opts: ChatCompletionOptions): Promise<
     throw new Error(visionRequired ? 'Configure an image-capable OpenRouter model with OPENROUTER_VISION_MODELS, or enable a Gemini/OpenAI provider.' : 'No AI provider is configured on the server.');
   }
   const overall = combineSignals(opts.timeoutMs || DEFAULT_TIMEOUT_MS, opts.signal);
-  const visionModels = visionRequired ? await resolveVisionModels(overall.signal) : [];
-  const attempts = order.flatMap(provider => provider === 'openrouter' && visionRequired
-    ? visionModels.map(model => ({ provider, model })) : [{ provider, model: modelFor(provider, visionRequired) }]);
+  const routerModels = visionRequired ? await resolveVisionModels(overall.signal) : envConfig().openrouterModels;
+  const attempts = order.flatMap<{ provider: ProviderId; model: string }>(provider => provider === 'openrouter'
+    ? routerModels.map(model => ({ provider, model })) : [{ provider, model: modelFor(provider, visionRequired) }]);
   let attempt = 0;
   let lastFailure: ProviderFailure = { category: 'upstream' };
   try {
@@ -668,7 +683,7 @@ export async function generateUnifiedChat(opts: ChatCompletionOptions): Promise<
         const result = await attemptProvider(provider, model, visionRequired ? 'vision' : 'text', attempt, overall.signal, async (signal) => {
           if (!isProviderAvailable(provider)) throw new ProviderAttemptError({ category: 'cooldown' });
           const options = { ...opts, visionRequired, signal };
-          if (provider === 'openrouter') return callOpenRouter(options, visionRequired ? model : undefined);
+          if (provider === 'openrouter') return callOpenRouter(options, model);
           if (provider === 'gemini') return callGemini(options);
           if (provider === 'openai') return callOpenAI(options);
           return callGroq(options);
@@ -742,11 +757,26 @@ function finishSse(res: Response, model: string) {
   res.end();
 }
 
-export function sendLocalVisualResponse(res: Response, text: string) {
+export function sendLocalVisualResponse(res: Response, text: string, model = 'local-visual-extraction') {
   if (res.destroyed || res.writableEnded || !canStartVisualOutput(res)) return;
   openSseHeaders(res);
-  writeSseDelta(res, 'local-visual-extraction', text);
-  finishSse(res, 'local-visual-extraction');
+  writeSseDelta(res, model, text);
+  finishSse(res, model);
+}
+
+/** Preserve retrieved evidence when every semantic provider is unavailable. */
+export function localDocumentFallback(messages: UnifiedChatMessage[]): string | null {
+  const last = messages.at(-1);
+  if (last?.role !== 'user') return null;
+  const text = typeof last.content === 'string' ? last.content : last.content
+    .filter(part => part.type === 'text').map(part => part.text).join('\n');
+  const marker = '--- RETRIEVED UPLOADED DOCUMENT PASSAGES ---';
+  const start = text.indexOf(marker);
+  if (start < 0) return null;
+  const passages = text.slice(start + marker.length).split('\n\nAllowed source labels (cite these exact labels):')[0].trim();
+  if (!passages) return null;
+  return 'The AI explanation service is temporarily unavailable. These passages were retrieved from your document and may help answer your question. I cannot verify a complete answer right now.\n\n' +
+    passages.slice(0, 4000) + (passages.length > 4000 ? '\n\n[Passages shortened.]' : '');
 }
 
 async function streamOpenAiCompatibleSse(
@@ -758,7 +788,7 @@ async function streamOpenAiCompatibleSse(
     const payload: any = await upstream.json().catch(() => ({}));
     if (provider !== 'openrouter') noteRateLimit(provider, upstream.status, upstream.headers.get('retry-after'));
     throw new ProviderAttemptError(provider === 'openrouter'
-      ? routerFailure(upstream.status, payload, upstream.headers.get('retry-after'), model)
+      ? routerFailure(upstream.status, payload, upstream.headers.get('retry-after'), model, upstream.headers)
       : classifyProviderFailure(payload.error?.message || '', upstream.status));
   }
   if (!upstream.body) throw new ProviderAttemptError({ category: 'empty_response' });
@@ -850,6 +880,8 @@ export async function streamUnifiedChatToExpress(opts: ChatCompletionOptions, re
         visionRequired: false, visualTextTutorMessages: undefined, timeoutMs: 15000 }, res);
     }
     if (opts.localFallbackText) { sendLocalVisualResponse(res, opts.localFallbackText); return; }
+    const documentFallback = !vision && localDocumentFallback(opts.messages);
+    if (documentFallback) { sendLocalVisualResponse(res, documentFallback, 'local-document-extraction'); return; }
     res.status(503).json({ error: vision ? 'Configure an image-capable provider on the server.' : 'No AI provider is configured on the server.' });
     return;
   }
@@ -923,6 +955,11 @@ export async function streamUnifiedChatToExpress(opts: ChatCompletionOptions, re
     }
     if (opts.localFallbackText && !opts.signal?.aborted && !res.destroyed) {
       sendLocalVisualResponse(res, opts.localFallbackText);
+      return;
+    }
+    const documentFallback = !vision && localDocumentFallback(opts.messages);
+    if (documentFallback && !opts.signal?.aborted && !res.destroyed) {
+      sendLocalVisualResponse(res, documentFallback, 'local-document-extraction');
       return;
     }
     res.status(overall.signal.aborted ? 504 : 503).json({ error: vision

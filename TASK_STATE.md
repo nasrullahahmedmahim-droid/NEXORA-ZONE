@@ -163,3 +163,11 @@
 - Added build-time identity generation and /api/version, a release ID and local OCR configuration indicator to /api/health, and a synthetic production smoke-test script. The existing Vite/Express deployment remains unchanged.
 - 36 focused tests, TypeScript and the Vite production build passed. The Next.js template error string was not found in the source. The local launcher process record remains excluded.
 - Exact next prompt: verify the new deployed SHA via /api/version and run the synthetic production Study AI smoke tests. Configure an independently authorized production text provider and a working vision provider if OpenRouter remains rate-limited.
+
+## Production verification and OCR interpreter repair
+
+- Render and /api/version confirmed release 8e94a91. Live hi, hello, arithmetic and Fourier questions returned 503. PNG, JPEG and equation streams completed with no readable extraction. The synthetic PDF extracted the expected text, but PDF QA returned 500 because providers failed.
+- Live health reported localOcrConfigured false and only OpenRouter configured. Render build logs identified the OCR installation failure as no compatible numpy<2.3 wheel for the selected Python.
+- Updated scripts/build-uvie-runtime.mjs and src/server/uvie/extraction.ts to select a compatible Python interpreter, retain the build interpreter at runtime, and verify a real synthetic OCR extraction before marking the runtime ready.
+- Focused routing and rendering tests, TypeScript and script syntax checks passed. The next Render build and live OCR extraction still require verification. No production credentials were changed.
+- Exact next prompt: verify the deployed OCR probe and live image extraction, and configure an independently authorized production provider if OpenRouter remains rate-limited.

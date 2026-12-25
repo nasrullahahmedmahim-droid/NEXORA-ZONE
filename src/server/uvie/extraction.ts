@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
@@ -29,7 +29,16 @@ function pythonPath() {
   const local = fileURLToPath(new URL('../../../.venv-nvie/', import.meta.url));
   const interpreter = resolve(local, process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python');
   const bundled = fileURLToPath(new URL('../../../.uvie-python/.ready', import.meta.url));
-  return process.env.NVIE_PYTHON || (existsSync(interpreter) ? interpreter : existsSync(bundled) ? 'python3' : '');
+  if (process.env.NVIE_PYTHON) return process.env.NVIE_PYTHON;
+  if (existsSync(interpreter)) return interpreter;
+  if (existsSync(bundled)) {
+    try {
+      const command = JSON.parse(readFileSync(bundled, 'utf8')).python;
+      if (typeof command === 'string' && ['/usr/bin/python3', 'python3.11', 'python3.12', 'python3'].includes(command)) return command;
+    } catch { /* Older build markers used python3. */ }
+    return 'python3';
+  }
+  return '';
 }
 
 /** Configuration presence only. A successful extraction is the runtime check. */

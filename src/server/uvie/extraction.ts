@@ -31,6 +31,11 @@ function pythonPath() {
   const bundled = fileURLToPath(new URL('../../../.uvie-python/.ready', import.meta.url));
   return process.env.NVIE_PYTHON || (existsSync(interpreter) ? interpreter : existsSync(bundled) ? 'python3' : '');
 }
+
+/** Configuration presence only. A successful extraction is the runtime check. */
+export function visualRuntimeStatus() {
+  return { localOcrConfigured: Boolean(pythonPath()) };
+}
 function getWorker(python: string) {
   if (worker && !worker.killed) return worker;
   const bundled = fileURLToPath(new URL('../../../.uvie-python/', import.meta.url));

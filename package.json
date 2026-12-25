@@ -11,7 +11,7 @@
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
     "predev": "node scripts/copy-coding-runtimes.mjs",
-    "prebuild": "node scripts/copy-coding-runtimes.mjs && node scripts/build-uvie-runtime.mjs",
+    "prebuild": "node scripts/copy-coding-runtimes.mjs && node scripts/build-uvie-runtime.mjs && node scripts/write-build-identity.mjs",
     "verify:coding-runtime": "node scripts/verify-coding-runtimes.mjs",
     "test:classroom": "tsx --test tests/classroom-authorization.test.ts",
     "test:classroom-recording": "tsx --test tests/classroom-recording.test.ts",

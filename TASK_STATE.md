@@ -154,3 +154,12 @@
 - Added a Render build step for the existing UVIE Python OCR runtime using headless OpenCV. The build keeps the app available if optional OCR installation fails and logs a warning. Local Python OCR extracted two lines from the synthetic PNG.
 - Changed package.json, .gitignore, scripts/build-uvie-runtime.mjs, src/server/aiProviders.ts, src/server/uvie/extraction.ts and tests/study-provider-recovery.test.ts. Focused tests, TypeScript and Vite build passed. The Render Linux OCR install and production response need deployment verification.
 - Exact next prompt: verify the deployed provider recovery and OCR runtime with a synthetic Study AI image and document, and confirm an independently configured provider if shared free-model limits persist.
+
+## Production deployment parity verification
+
+- Confirmed the intended source is Documents/nexo on main, with origin pointing to NEXORA-ZONE. Local, GitHub main and Render were all at 5165a4e before this release. Render service NEXORA-ZONE uses Node, repository root, npm ci && npm run build, and npm start.
+- The production API returned 503 for greetings and educational questions. Its health reported OpenRouter as the only configured provider; Render logs showed HTTP 429. A synthetic local Groq text request returned 5 successfully. Groq is text-only and is not a vision replacement. No production credentials were copied or changed.
+- Live PNG and JPEG requests returned completed streams with a local message that the images could not be read. Local OCR extracted two lines from the synthetic PNG. Production OCR readiness remains to be confirmed.
+- Added build-time identity generation and /api/version, a release ID and local OCR configuration indicator to /api/health, and a synthetic production smoke-test script. The existing Vite/Express deployment remains unchanged.
+- 36 focused tests, TypeScript and the Vite production build passed. The Next.js template error string was not found in the source. The local launcher process record remains excluded.
+- Exact next prompt: verify the new deployed SHA via /api/version and run the synthetic production Study AI smoke tests. Configure an independently authorized production text provider and a working vision provider if OpenRouter remains rate-limited.

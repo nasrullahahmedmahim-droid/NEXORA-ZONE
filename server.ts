@@ -19,7 +19,7 @@ import {
   sendLocalVisualResponse,
   streamUnifiedChatToExpress
 } from './src/server/aiProviders';
-import { visualTrace, visualStage, visualRequestContext, formatStudentVisualFallback } from './src/server/uvie/extraction';
+import { visualTrace, visualStage, visualRequestContext, formatStudentVisualFallback, visualRuntimeStatus } from './src/server/uvie/extraction';
 import { buildVisualContext } from './src/server/uvie/pipeline';
 import { parseAcademicDocument } from './src/server/documentIntelligence';
 import { retrieveHybridPassages } from './src/server/ragRetrieval';
@@ -27,6 +27,7 @@ import { createStudyJobRouter, startStudyJobWorker, type StudyJob } from './src/
 import { createChessRouter } from './src/server/chessRoutes';
 import { validateChatImages, validateStudyImage } from './src/server/studyImages';
 import { createStudentDirectoryRouter } from './src/server/studentDirectoryRoutes';
+import { deploymentIdentity } from './src/server/deploymentIdentity';
 
 dotenv.config();
 
@@ -34,6 +35,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
+const releaseIdentity = deploymentIdentity();
 const PORT = process.env.PORT || 3000;
 
 
@@ -196,16 +198,23 @@ const quizRooms = new Map<string, QuizRoom>();
 // ----------------------------------------------------
 // ROUTES: HEALTH & STATUS
 // ----------------------------------------------------
+app.get('/api/version', (_req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json(releaseIdentity);
+});
+
 app.get('/api/health', (req: Request, res: Response) => {
   const providerHealth = getAiProviderHealth();
   res.json({
     status: 'ok',
+    release: releaseIdentity.releaseId,
     supabaseBrowserAuthConfigured: Boolean(
       process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL
     ) && Boolean(process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY),
     classroomApi: 'registered',
     chessApi: 'registered',
     visualApi: 'uvie-registered',
+    visualRuntime: visualRuntimeStatus(),
     studentDirectoryApi: 'registered',
     livekitConfigured: Boolean(process.env.LIVEKIT_URL && process.env.LIVEKIT_API_KEY && process.env.LIVEKIT_API_SECRET),
     aiConfigured: providerHealth.configuredProviders.length > 0,

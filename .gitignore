@@ -17,5 +17,6 @@ public/vendor/coding-runtimes/
 .pnpm-store/
 .venv-nvie/
 .uvie-python/
+public/nexora-build.json
 __pycache__/
 /logs/launcher-process.json

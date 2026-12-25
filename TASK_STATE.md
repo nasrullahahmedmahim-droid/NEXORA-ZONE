@@ -171,3 +171,24 @@
 - Updated scripts/build-uvie-runtime.mjs and src/server/uvie/extraction.ts to select a compatible Python interpreter, retain the build interpreter at runtime, and verify a real synthetic OCR extraction before marking the runtime ready.
 - Focused routing and rendering tests, TypeScript and script syntax checks passed. The next Render build and live OCR extraction still require verification. No production credentials were changed.
 - Exact next prompt: verify the deployed OCR probe and live image extraction, and configure an independently authorized production provider if OpenRouter remains rate-limited.
+
+### Live verification after OCR repair
+
+- Release 85b7daff34f47c780345b15a80cb6a89e3c9e4e6 was pushed to main and served by Render, confirmed through /api/version. Live health reports localOcrConfigured true.
+- A live synthetic PNG returned the expected text about cell division and terminated its SSE stream. Earlier live PDF extraction returned the expected photosynthesis text; PDF semantic Q&A failed while the provider was unavailable.
+- General chat remains blocked by OpenRouter rate limits. Production reports only OpenRouter configured. Local Groq answered a synthetic text request, but GROQ_API_KEY is absent from the production configuration. No credentials were transferred or changed.
+- The launcher process record remains local. This verification note is local documentation.
+- Exact next prompt: securely configure an authorized independent production text provider and a working vision provider, then verify live text and image reasoning.
+
+### Continued 503 complaint
+
+- The deployed version is 85b7daf. The last live verification showed OpenRouter rate limits and no independent production text provider. The local Groq text provider returned a correct synthetic answer.
+- No credentials were moved or changed. Adding the local Groq key to Render requires explicit authorization for that destination; it would provide text fallback only.
+- Exact next prompt: authorize adding the existing GROQ_API_KEY to the NEXORA-ZONE Render service, or configure it securely in Render, then retest live chat.
+
+### Requested project synchronization
+
+- Synchronized the pending task-state documentation. The only other tracked change is the local launcher process record, which is runtime state and remains local.
+- No application code, credentials, or deployment settings were changed for this synchronization.
+- Verification command: /api/version and a synthetic /api/or/chat request on the existing Render service.
+- Exact next prompt: verify live release identity and report the basic chat result.

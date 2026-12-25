@@ -192,3 +192,10 @@
 - No application code, credentials, or deployment settings were changed for this synchronization.
 - Verification command: /api/version and a synthetic /api/or/chat request on the existing Render service.
 - Exact next prompt: verify live release identity and report the basic chat result.
+
+### OpenRouter production diagnostics
+
+- Render logs for NEXORA-ZONE showed an OpenRouter HTTP 429 followed by cached cooldowns across free models. The existing logs did not distinguish platform daily/minute limits from upstream rate limiting.
+- Added fixed-label OpenRouter error reasons, request correlation, and cached-failure preservation to the existing provider path. The frontend receives an actionable sanitized message. No provider or credential configuration changed.
+- Twelve focused tests, TypeScript, and the Vite build passed. Render Shell was not used; it requires a paid plan. No plan changes were made.
+- Exact next prompt: verify the deployed OpenRouter reason with live synthetic chat, image and PDF tests, and identify any account action required.

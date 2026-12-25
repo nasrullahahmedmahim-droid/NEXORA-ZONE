@@ -1,3 +1,9 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+
+export const providerRequestContext = new AsyncLocalStorage<{ requestId: string }>();
+export type OpenRouterReason = 'authentication' | 'credits' | 'forbidden' | 'model_unavailable' |
+  'invalid_request' | 'free_daily_limit' | 'free_minute_limit' | 'upstream_rate_limit' |
+  'rate_limit' | 'timeout' | 'outage' | 'other';
 export type FailureCategory = 'authentication' | 'rate_limit' | 'quota' | 'upstream' | 'timeout' | 'connection' | 'invalid_request' | 'empty_response' | 'stream_error' | 'cooldown' | 'unknown';
 export type RequestKind = 'text' | 'vision';
 export interface ProviderFailure {
@@ -5,6 +11,28 @@ export interface ProviderFailure {
   status?: number;
   retryAfterMs?: number;
   upstreamProvider?: string;
+  reason?: OpenRouterReason;
+  cached?: boolean;
+}
+
+/** Reduce provider errors to fixed labels. Never retain or log the raw message. */
+export function openRouterReason(status: number, payload: any): OpenRouterReason {
+  const error = payload?.error || {};
+  const message = String(error.message || '');
+  if (status === 401) return 'authentication';
+  if (status === 402) return 'credits';
+  if (status === 403) return 'forbidden';
+  if (status === 408 || status === 504) return 'timeout';
+  if (status === 404) return /model|endpoint/i.test(message) ? 'model_unavailable' : 'invalid_request';
+  if (status === 429) {
+    if (/free-models-per-day/i.test(message)) return 'free_daily_limit';
+    if (/free-models-per-minute/i.test(message)) return 'free_minute_limit';
+    if (error.metadata?.provider_code || error.metadata?.provider_name || /upstream/i.test(message)) return 'upstream_rate_limit';
+    return 'rate_limit';
+  }
+  if (status >= 500) return 'outage';
+  if (status >= 400) return 'invalid_request';
+  return 'other';
 }
 
 // Only classify upstream messages. Never retain their contents.
@@ -35,6 +63,8 @@ export function logProviderFailure(input: {
     requestType: input.requestType, attempt: input.attempt,
     timeoutMs: input.timeoutMs, elapsedMs: input.elapsedMs,
     category: input.failure.category, status: input.failure.status ?? null,
+    requestId: providerRequestContext.getStore()?.requestId ?? null,
+    reason: input.failure.reason ?? null, cached: Boolean(input.failure.cached),
     retryAfterMs: input.failure.retryAfterMs ?? null,
     upstreamProvider: input.failure.upstreamProvider && /^[a-zA-Z0-9 ._-]{1,60}$/.test(input.failure.upstreamProvider) ? input.failure.upstreamProvider : null,
     final: Boolean(input.final)

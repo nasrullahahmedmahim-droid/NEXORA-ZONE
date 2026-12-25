@@ -1,4 +1,4 @@
-import { AsyncLocalStorage } from 'node:async_hooks';
+import { providerRequestContext as visualRequestContext } from '../providerDiagnostics';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -7,7 +7,7 @@ import { createInterface } from 'node:readline';
 import { isVisualEvidence, type VisualEvidence, type VisualTask } from './schema';
 import type { UnifiedChatMessage } from '../aiProviders';
 
-export const visualRequestContext = new AsyncLocalStorage<{ requestId: string }>();
+export { visualRequestContext };
 export function visualStage(stage: string, details: { count?: number; status?: number; errorType?: string; message?: string } = {}) {
   const requestId = visualRequestContext.getStore()?.requestId;
   if (requestId && (process.env.UVIE_TRACE === '1' || process.env.NVIE_TRACE === '1'))

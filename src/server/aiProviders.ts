@@ -2,7 +2,7 @@ import 'dotenv/config';
 import { GoogleGenAI } from '@google/genai';
 import type { Response } from 'express';
 import { visibleAssistantText } from '../services/aiStream';
-import { classifyProviderFailure, logProviderFailure, type ProviderFailure, type RequestKind } from './providerDiagnostics';
+import { classifyProviderFailure, logProviderFailure, openRouterReason, providerRequestContext, type ProviderFailure, type RequestKind } from './providerDiagnostics';
 import { retryAfterMilliseconds, verifiedOpenRouterVisionModels } from './visionCapabilities';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -155,20 +155,22 @@ function getGeminiClient(apiKey: string): GoogleGenAI | null {
 const providerTelemetry = new Map<ProviderId, ProviderUsageRecord>();
 const providerCooldowns = new Map<ProviderId, number>();
 const providerLatencyMs = new Map<ProviderId, number>();
-const routerCooldowns = new Map<string, number>();
+const routerCooldowns = new Map<string, { until: number; failure: ProviderFailure }>();
 let freeRouterCooldownUntil = 0;
+let freeRouterFailure: ProviderFailure | undefined;
 
 function routerFailure(status: number, payload: any, retryAfter: string | null, model: string, headers?: Headers): ProviderFailure {
   const error = payload?.error || {};
   const detail = typeof error.metadata?.raw === 'string' ? error.message + ' ' + error.metadata.raw : error.message || '';
   const failure = classifyProviderFailure(detail, status);
+  failure.reason = openRouterReason(status, payload);
   const retryAfterMs = retryAfterMilliseconds(retryAfter);
   const upstreamProvider = error.metadata?.provider_name;
   if (retryAfterMs !== undefined) failure.retryAfterMs = retryAfterMs;
   if (typeof upstreamProvider === 'string') failure.upstreamProvider = upstreamProvider;
   if (status === 429 || failure.category === 'quota') {
     const cooldown = retryAfterMs ?? (failure.category === 'quota' ? 300_000 : 45_000);
-    routerCooldowns.set(model, Date.now() + Math.max(1000, cooldown));
+    routerCooldowns.set(model, { until: Date.now() + Math.max(1000, cooldown), failure });
     // Only share a cooldown when OpenRouter explicitly identifies a platform free-model limit.
     if ((model.endsWith(':free') || model === 'openrouter/free') && /free-models-per-(day|minute)/i.test(String(error.message || ''))) {
       const daily = /free-models-per-day/i.test(String(error.message));
@@ -176,6 +178,7 @@ function routerFailure(status: number, payload: any, retryAfter: string | null, 
       const nextDay = new Date(); nextDay.setUTCHours(24, 0, 0, 0);
       freeRouterCooldownUntil = Math.max(freeRouterCooldownUntil,
         reset > Date.now() ? reset : daily ? nextDay.getTime() : Date.now() + 60_000);
+      freeRouterFailure = failure;
     }
   }
   return failure;
@@ -261,9 +264,11 @@ async function attemptProvider<T>(provider: ProviderId, model: string, kind: Req
   const started = Date.now();
   const { signal, cleanup, clearDeadline } = combineSignals(ATTEMPT_TIMEOUT_MS, parent);
   try {
-    if (provider === 'openrouter' && ((routerCooldowns.get(model) || 0) > Date.now() ||
-        ((model.endsWith(':free') || model === 'openrouter/free') && freeRouterCooldownUntil > Date.now()))) {
-      throw new ProviderAttemptError({ category: 'cooldown' });
+    const modelCooldown = routerCooldowns.get(model);
+    const sharedCooldown = (model.endsWith(':free') || model === 'openrouter/free') && freeRouterCooldownUntil > Date.now();
+    if (provider === 'openrouter' && ((modelCooldown?.until || 0) > Date.now() || sharedCooldown)) {
+      const previous = sharedCooldown ? freeRouterFailure : modelCooldown?.failure;
+      throw new ProviderAttemptError(previous ? { ...previous, cached: true } : { category: 'cooldown' });
     }
     try { return await run(signal, clearDeadline); }
     catch (error) {
@@ -962,9 +967,27 @@ export async function streamUnifiedChatToExpress(opts: ChatCompletionOptions, re
       sendLocalVisualResponse(res, documentFallback, 'local-document-extraction');
       return;
     }
-    res.status(overall.signal.aborted ? 504 : 503).json({ error: vision
-      ? 'Image-capable providers are temporarily unavailable. Please retry shortly.'
-      : 'All configured AI providers failed to respond. Your prompt and documents were preserved; please retry shortly.' });
+    const reason = lastFailure.reason;
+    const messages: Partial<Record<NonNullable<ProviderFailure['reason']>, string>> = {
+      authentication: 'OpenRouter could not authenticate the server. The administrator needs to check its API key.',
+      credits: 'OpenRouter reports insufficient credits or a spending limit. The administrator needs to check the account.',
+      forbidden: 'OpenRouter declined this request. The administrator needs to check the account settings.',
+      model_unavailable: 'The configured OpenRouter model is unavailable. The administrator needs to check the model configuration.',
+      invalid_request: 'OpenRouter rejected the request format. The administrator needs to check the server configuration.',
+      free_daily_limit: 'OpenRouter’s free-model daily limit has been reached. Please try again after the limit resets.',
+      free_minute_limit: 'OpenRouter’s free-model rate limit has been reached. Please wait before retrying.',
+      upstream_rate_limit: 'The OpenRouter model provider is rate-limiting requests. Please retry later.',
+      rate_limit: 'OpenRouter is rate-limiting requests. Please retry later.',
+      timeout: 'The OpenRouter request timed out. Please retry.',
+      outage: 'OpenRouter is experiencing a service error. Please retry later.'
+    };
+    res.status(overall.signal.aborted ? 504 : 503).json({
+      error: (reason && messages[reason]) || (vision
+        ? 'Image-capable providers are temporarily unavailable. Please retry shortly.'
+        : 'All configured AI providers failed to respond. Your prompt and documents were preserved; please retry shortly.'),
+      ...(reason ? { code: 'openrouter_' + reason } : {}),
+      requestId: providerRequestContext.getStore()?.requestId
+    });
   } finally { res.off('close', onClose); overall.cleanup(); }
 }
 
